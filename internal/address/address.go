@@ -8,6 +8,7 @@ package address
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -42,6 +43,27 @@ func Parse(s string) (Address, error) {
 	}
 	return Address{Local: local, Domain: domain}, nil
 }
+
+// ParseRemote reads an address at another server. Only that server knows what the part
+// before the @ means, so it stays as it is, also in the quoted form.
+func ParseRemote(s string) (Address, error) {
+	at := strings.LastIndexByte(s, '@')
+	if at < 1 {
+		return Address{}, fmt.Errorf("address %q is not complete", s)
+	}
+	domain, err := Domain(s[at+1:])
+	if err != nil {
+		return Address{}, err
+	}
+	local := s[:at]
+	if _, err := localPart(local); err != nil && !quoted.MatchString(local) || len(local) > 64 {
+		return Address{}, fmt.Errorf("address %q is not valid", s)
+	}
+	return Address{Local: local, Domain: domain}, nil
+}
+
+// quoted is the form "a b" (RFC 5321, 4.1.2).
+var quoted = regexp.MustCompile(`^"(?:[ !#-\[\]-~]|\\[ -~])*"$`)
 
 // Domain reads a domain name such as Bücher.example.
 func Domain(s string) (string, error) {

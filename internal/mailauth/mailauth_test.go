@@ -161,7 +161,7 @@ func TestForwarded(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				sealer := arc.Sealer{Hostname: "mx." + domain, Domain: domain, Selector: "s1", Key: private}
+				sealer := arc.Sealer{Hostname: "mx." + domain, Key: arc.Key{Domain: domain, Selector: "s1", Signer: private}}
 				fields, err := sealer.Seal(m.Header, strings.NewReader(body[m.BodyStart:]), chain, test.results, time.Now())
 				if err != nil {
 					t.Fatal(err)

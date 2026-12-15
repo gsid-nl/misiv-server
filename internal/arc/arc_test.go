@@ -10,7 +10,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -32,19 +31,13 @@ var now = time.Unix(1_797_000_000, 0)
 // forwarder makes a sealer and puts its key in dns.
 func forwarder(t testing.TB, dns testdns.Records, domain string, key crypto.Signer) *Sealer {
 	t.Helper()
-	record := ""
-	switch public := key.Public().(type) {
-	case ed25519.PublicKey:
-		record = "v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(public)
-	case *rsa.PublicKey:
-		der, err := x509.MarshalPKIXPublicKey(public)
-		if err != nil {
-			t.Fatal(err)
-		}
-		record = "v=DKIM1; p=" + base64.StdEncoding.EncodeToString(der)
+	sealer := &Sealer{Hostname: "mx." + domain, Key: Key{Domain: domain, Selector: "s1", Signer: key}}
+	record, err := sealer.Key.Record()
+	if err != nil {
+		t.Fatal(err)
 	}
 	dns["s1._domainkey."+domain] = []string{record}
-	return &Sealer{Hostname: "mx." + domain, Domain: domain, Selector: "s1", Key: key}
+	return sealer
 }
 
 func rsaKey(t testing.TB) crypto.Signer {

@@ -50,17 +50,25 @@ func (s *Store) PutBlob(ctx context.Context, spool *blob.Spool) (blob.Ref, error
 // That goes on while the transaction does. Call stored before the transaction ends in any
 // way: it waits until the bytes are safe.
 func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored func() error, err error) {
-	done := func() error { return nil }
 	if m.content == nil {
-		// When it was removed meanwhile, the foreign key of the message says so.
-		_, err := tx.ExecContext(ctx, "UPDATE blobs SET check_after = NULL WHERE hash = ?", m.ref.ID[:])
-		return done, err
+		return s.storeBlob(ctx, tx, m)
 	}
 	// This also locks the row, so RemoveUnusedBlobs is done with this blob or stays off it.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after, content_version, content) VALUES (?, ?, NULL, ?, ?)
 		ON DUPLICATE KEY UPDATE check_after = NULL, content_version = VALUES(content_version), content = VALUES(content)`,
 		m.ref.ID[:], m.ref.Size, message.ContentVersion, m.details); err != nil {
 		return nil, err
+	}
+	return s.storeBlob(ctx, tx, m)
+}
+
+// storeBlob stores the bytes of a blob whose row the transaction holds, as addBlob says.
+func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored func() error, err error) {
+	done := func() error { return nil }
+	if m.content == nil {
+		// When it was removed meanwhile, the foreign key of the message says so.
+		_, err := tx.ExecContext(ctx, "UPDATE blobs SET check_after = NULL WHERE hash = ?", m.ref.ID[:])
+		return done, err
 	}
 	data, small := m.content.Bytes()
 	if !small {
@@ -254,12 +262,14 @@ func (s *Store) blobsToCheck(ctx context.Context, cutoff time.Time) ([]blob.ID, 
 	return list, rows.Err()
 }
 
-// removeIfUnused removes a blob, or marks it as in use when a message has it.
+// removeIfUnused removes a blob, or marks it as in use when a message has it or it is still
+// to be sent.
 func (s *Store) removeIfUnused(ctx context.Context, id blob.ID, cutoff time.Time) (bool, error) {
 	var gone bool
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM blobs WHERE hash = ? AND check_after <= ?
-			AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.blob_hash = blobs.hash)`, id[:], cutoff)
+			AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.blob_hash = blobs.hash)
+			AND NOT EXISTS (SELECT 1 FROM outgoing WHERE outgoing.blob_hash = blobs.hash)`, id[:], cutoff)
 		var n int64
 		// A message that was added meanwhile holds the row with its foreign key.
 		if err == nil {

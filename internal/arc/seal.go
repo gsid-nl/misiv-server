@@ -4,10 +4,6 @@
 package arc
 
 import (
-	"crypto"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/rsa"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -23,10 +19,7 @@ import (
 type Sealer struct {
 	// Hostname is the name of this server in its results.
 	Hostname string
-	// Domain and Selector say where the public key is in DNS.
-	Domain, Selector string
-	// Key is an RSA or an Ed25519 key.
-	Key crypto.Signer
+	Key      Key
 }
 
 // notSigned are the fields that servers on the way add or change.
@@ -45,11 +38,7 @@ func (s *Sealer) Seal(header message.Header, body io.Reader, before Chain, resul
 	if instance > maxInstance {
 		return "", errors.New("arc: the chain is full")
 	}
-	algorithm := "rsa-sha256"
-	if _, ok := s.Key.Public().(ed25519.PublicKey); ok {
-		algorithm = "ed25519-sha256"
-	}
-
+	algorithm := s.Key.algorithm()
 	var names []string
 	for _, f := range slices.Backward(header) {
 		name := strings.ToLower(f.Name)
@@ -62,7 +51,7 @@ func (s *Sealer) Seal(header message.Header, body io.Reader, before Chain, resul
 
 	set := set{resultRaw: fmt.Appendf(nil, "ARC-Authentication-Results: i=%d; %s;\r\n\t%s\r\n", instance, s.Hostname, results)}
 	signature, err := newSignature(fmt.Sprintf("ARC-Message-Signature: i=%d; a=%s; c=relaxed/relaxed;\r\n\td=%s; s=%s; t=%d;\r\n\th=%s;\r\n\tbh=",
-		instance, algorithm, s.Domain, s.Selector, now.Unix(), strings.Join(names, ":\r\n\t ")), "")
+		instance, algorithm, s.Key.Domain, s.Key.Selector, now.Unix(), strings.Join(names, ":\r\n\t ")), "")
 	if err != nil {
 		return "", err
 	}
@@ -77,19 +66,19 @@ func (s *Sealer) Seal(header message.Header, body io.Reader, before Chain, resul
 	if err != nil {
 		return "", err
 	}
-	if set.signature, err = s.sign(set.signature, digest); err != nil {
+	if set.signature, err = sign(s.Key.Signer, set.signature, digest); err != nil {
 		return "", err
 	}
 
 	if set.seal, err = newSignature(fmt.Sprintf("ARC-Seal: i=%d; a=%s; cv=%s; d=%s; s=%s; t=%d",
-		instance, algorithm, cv, s.Domain, s.Selector, now.Unix()), ""); err != nil {
+		instance, algorithm, cv, s.Key.Domain, s.Key.Selector, now.Unix()), ""); err != nil {
 		return "", err
 	}
 	sets, err := collect(header)
 	if err != nil {
 		return "", err
 	}
-	if set.seal, err = s.sign(set.seal, sealDigest(append(sets, set))); err != nil {
+	if set.seal, err = sign(s.Key.Signer, set.seal, sealDigest(append(sets, set))); err != nil {
 		return "", err
 	}
 	return string(set.seal.raw) + string(set.signature.raw) + string(set.resultRaw), nil
@@ -106,21 +95,4 @@ func newSignature(field, value string) (*signature, error) {
 	_, list, _ := strings.Cut(raw, ":")
 	tags, err := parseTags(list)
 	return &signature{raw: []byte(raw), tags: tags}, err
-}
-
-func (s *Sealer) sign(unsigned *signature, digest []byte) (*signature, error) {
-	var value []byte
-	var err error
-	switch key := s.Key.(type) {
-	case ed25519.PrivateKey:
-		value = ed25519.Sign(key, digest)
-	default:
-		if _, ok := s.Key.Public().(*rsa.PublicKey); !ok {
-			return nil, errors.New("arc: the key is not an RSA or an Ed25519 key")
-		}
-		if value, err = s.Key.Sign(rand.Reader, digest, crypto.SHA256); err != nil {
-			return nil, err
-		}
-	}
-	return newSignature(strings.TrimSuffix(string(unsigned.raw), ";\r\n\tb=\r\n"), base64.StdEncoding.EncodeToString(value))
 }
