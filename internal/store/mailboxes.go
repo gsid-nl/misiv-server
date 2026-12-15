@@ -141,6 +141,15 @@ func (s *Store) Mailboxes(ctx context.Context, account uint64) ([]Mailbox, error
 	return list, rows.Err()
 }
 
+// MailboxByName gives the mailbox of an account with a name in another one (0 is the top),
+// or ErrNotFound.
+func (s *Store) MailboxByName(ctx context.Context, account, parent uint64, name string) (uint64, error) {
+	var id uint64
+	err := s.db.QueryRowContext(ctx, "SELECT id FROM mailboxes WHERE account_id = ? AND parent_id = ? AND name = ?",
+		account, parent, norm.NFC.String(name)).Scan(&id)
+	return id, notFound(err)
+}
+
 // MailboxByRole gives the mailbox of an account with a role, or ErrNotFound.
 func (s *Store) MailboxByRole(ctx context.Context, account uint64, role string) (uint64, error) {
 	var id uint64

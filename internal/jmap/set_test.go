@@ -59,7 +59,7 @@ func TestMailboxSet(t *testing.T) {
 		"e": {"name": "a/b"}, "f": {"parentId": "$inbox"}, "g": {"name": "x", "parentId": "#h"}, "h": {"name": "y", "parentId": "#g"}, "i": {"name": "z", "totalEmails": 1},
 		"j": {"name": "k", "parentId": "#c"}, "l": {"name": "m", "role": "inbox"}, "n": {"name": "Templates", "role": "templates"}}}`,
 		`Mailbox/set {"created": {"a": {"role": null, "isSubscribed": true, "totalEmails": 0}, "b": {"sortOrder": 0, "parentId": null}, "n": {}}, "updated": null, "destroyed": null,
-		"notCreated": {"c": {"type": "invalidProperties", "properties": ["name"]}, "d": {"type": "invalidProperties", "properties": ["role"]}, "e": {"properties": ["name"]},
+		"notCreated": {"c": {"type": "alreadyExists", "properties": ["name"], "existingId": "$inbox"}, "d": {"type": "invalidProperties", "properties": ["role"]}, "e": {"properties": ["name"]},
 			"f": {"properties": ["name"]}, "g": {"properties": ["parentId"]}, "h": {"properties": ["parentId"]}, "i": {"properties": ["totalEmails"]},
 			"j": {"properties": ["parentId"]}, "l": {"properties": ["role"]}}}`)
 	f.roles["inside"], f.roles["work"] = path(got, "created", "a", "id").(string), path(got, "created", "b", "id").(string)
@@ -75,6 +75,11 @@ func TestMailboxSet(t *testing.T) {
 		`Mailbox/set {"oldState": "`+got["newState"].(string)+`", "updated": {"$inside": null, "$inbox": null}, "notUpdated": {"$work": {"properties": ["parentId"]},
 		"f999": {"type": "notFound"}, "$trash": {"properties": ["totalEmails"]}, "$sent": {"properties": ["name"]}}}`)
 
+	got = f.one("Mailbox/set", `{"accountId": "a1", "create": {"twin": {"name": "Binnen", "parentId": "$work"}}}`, `Mailbox/set {"created": {"twin": {}}}`)
+	twin := path(got, "created", "twin", "id").(string)
+	f.one("Mailbox/set", `{"accountId": "a1", "update": {"$inside": {"parentId": "$work"}, "`+twin+`": {"parentId": null}}}`,
+		`Mailbox/set {"updated": null, "notUpdated": {"$inside": {"type": "alreadyExists", "existingId": "`+twin+`"}, "`+twin+`": {"type": "alreadyExists", "existingId": "$inside"}}}`)
+	f.one("Mailbox/set", `{"accountId": "a1", "destroy": ["`+twin+`"]}`, `Mailbox/set {"destroyed": ["`+twin+`"]}`)
 	f.one("Mailbox/set", `{"accountId": "a1", "update": {"$inside": {"parentId": "$work"}}}`, `Mailbox/set {"updated": {"$inside": null}}`)
 	f.deliver("Subject: a\n\n")
 	f.one("Email/query", `{"accountId": "a1"}`, `Email/query {"ids": ["m1"]}`)
@@ -239,10 +244,10 @@ func TestImportAndParse(t *testing.T) {
 	f := newFixture(t)
 	raw := strings.ReplaceAll(fullMessage, "Received: from a\n", "Received: from a; Mon, 14 Dec 2026 08:00:00 +0000\n")
 	whole := f.upload(raw, "message/rfc822") // with the line ends of Unix
-	nothing := f.upload("\n\nno header", "message/rfc822")
+	nothing := f.upload("no header,\njust text", "message/rfc822")
 	got := f.one("Email/import", `{"accountId": "a1", "emails": {"a": {"blobId": "`+whole+`", "mailboxIds": {"$archive": true}, "keywords": {"$seen": true}},
 		"b": {"blobId": "b00", "mailboxIds": {"$archive": true}}, "c": {"blobId": "`+whole+`", "mailboxIds": {}}, "d": {"blobId": "`+nothing+`", "mailboxIds": {"$inbox": true}}}}`,
-		`Email/import {"oldState": "1", "newState": "2", "created": {"a": {}}, "notCreated": {"b": {"type": "blobNotFound"}, "c": {"type": "invalidProperties"}, "d": {"type": "invalidEmail"}}}`)
+		`Email/import {"oldState": "1", "newState": "2", "created": {"a": {}}, "notCreated": {"b": {"type": "invalidProperties", "properties": ["blobId"]}, "c": {"type": "invalidProperties"}, "d": {"type": "invalidEmail"}}}`)
 	id := path(got, "created", "a", "id").(string)
 	got = f.one("Email/get", `{"accountId": "a1", "ids": ["`+id+`"], "properties": ["blobId", "receivedAt", "subject", "mailboxIds", "attachments", "bodyStructure"]}`,
 		`Email/get {"list": [{"receivedAt": "2026-12-14T08:00:00Z", "subject": "café in the morning", "mailboxIds": {"$archive": true}}]}`)

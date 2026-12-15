@@ -26,6 +26,8 @@ type setError struct {
 	Properties  []string `json:"properties,omitempty"`
 	// NotFound are the blobs that are not there.
 	NotFound []string `json:"notFound,omitempty"`
+	// ExistingID is what is there already.
+	ExistingID string `json:"existingId,omitempty"`
 }
 
 func invalidProperty(name, format string, args ...any) *setError {
@@ -181,18 +183,27 @@ func compact(b json.RawMessage) []byte {
 	return encode(v)
 }
 
-// mailboxError tells the client what the store said about a mailbox.
-func (c *call) mailboxError(ctx context.Context, err error, u store.MailboxUpdate) (*setError, error) {
+// mailboxError tells the client what the store said about a mailbox. id is 0 for a new one,
+// and u has at least the name and the parent it should get.
+func (c *call) mailboxError(ctx context.Context, err error, id uint64, u store.MailboxUpdate) (*setError, error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return &setError{Type: "notFound"}, nil
 	case errors.Is(err, store.ErrExists):
-		if u.Role != nil && *u.Role != "" {
-			if _, err := c.h.Store.MailboxByRole(ctx, c.user.Account, *u.Role); err == nil {
-				return invalidProperty("role", "Another mailbox has this role."), nil
-			}
+		var parent uint64
+		if u.Parent != nil {
+			parent = *u.Parent
 		}
-		return invalidProperty("name", "Another mailbox in the same place has this name."), nil
+		failed := invalidProperty("name", "Another mailbox in the same place has this name.")
+		switch other, err := c.h.Store.MailboxByName(ctx, c.user.Account, parent, *u.Name); {
+		case err == nil && other != id:
+			failed.Type, failed.ExistingID = "alreadyExists", formatID(mailboxPrefix, other)
+		case err != nil && !errors.Is(err, store.ErrNotFound):
+			return nil, err
+		case u.Role != nil && *u.Role != "":
+			failed = invalidProperty("role", "Another mailbox has this role.")
+		}
+		return failed, nil
 	case errors.Is(err, store.ErrInvalid):
 		if u.Parent != nil && strings.Contains(err.Error(), "parent") {
 			return invalidProperty("parentId", "It is not there, or it is in this mailbox."), nil
@@ -293,7 +304,7 @@ func mailboxSet(ctx context.Context, c *call) (any, error) {
 			continue
 		}
 		if err != nil {
-			failed, err := c.mailboxError(ctx, err, store.MailboxUpdate{})
+			failed, err := c.mailboxError(ctx, err, number, store.MailboxUpdate{})
 			if err != nil {
 				return nil, err
 			}
@@ -327,7 +338,7 @@ func (c *call) createMailbox(ctx context.Context, id string, properties map[stri
 	m.NotSubscribed = u.IsSubscribed != nil && !*u.IsSubscribed
 	number, err := c.h.Store.AddMailbox(ctx, c.user.Account, m)
 	if err != nil {
-		failed, err := c.mailboxError(ctx, err, u)
+		failed, err := c.mailboxError(ctx, err, 0, u)
 		if err == nil {
 			put(&result.NotCreated, id, failed)
 		}
@@ -364,7 +375,13 @@ func (c *call) updateMailbox(ctx context.Context, id string, properties map[stri
 		return failed, nil
 	}
 	if err := c.h.Store.UpdateMailbox(ctx, c.user.Account, number, u); err != nil {
-		return c.mailboxError(ctx, err, u)
+		if u.Name == nil {
+			u.Name = &list[at].Name
+		}
+		if u.Parent == nil {
+			u.Parent = &list[at].Parent
+		}
+		return c.mailboxError(ctx, err, number, u)
 	}
 	return nil, nil
 }
@@ -688,7 +705,7 @@ func (c *call) importEmail(ctx context.Context, blobID string, where place) (obj
 	found, _ := c.real(blobID)
 	spool, header, err := c.readMessage(ctx, found)
 	if isNotFound(err) {
-		return nil, &setError{Type: "blobNotFound", NotFound: []string{blobID}}, nil
+		return nil, invalidProperty("blobId", "It is not there."), nil // RFC 8621, 4.8
 	}
 	if errors.Is(err, blob.ErrTooLarge) {
 		return nil, &setError{Type: "tooLarge"}, nil
@@ -784,7 +801,7 @@ func emailParse(ctx context.Context, c *call) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m.Body.Start-m.Body.Header <= 2 {
+		if m.NoFields {
 			notParsable = append(notParsable, id)
 			continue
 		}

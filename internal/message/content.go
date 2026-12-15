@@ -43,6 +43,8 @@ type Content struct {
 	// Preview is the start of the text, on one line.
 	Preview string `json:"p,omitempty"`
 	Body    *Part  `json:"b"`
+	// NoFields: there is not one field in the header, so this is no message at all.
+	NoFields bool `json:"-"`
 }
 
 // Part is a part of a message. The offsets are in the bytes of the whole message.
@@ -240,6 +242,7 @@ func (p *parser) message(depth int) (*Content, delimiter) {
 	start := p.offset
 	h, d, done := p.header()
 	c.readHeader(h)
+	c.NoFields = len(h) == 0
 	// The text of a message in a message is not the start of the outer one.
 	plain, html := p.plain, p.html
 	p.plain, p.html = nil, nil
