@@ -239,7 +239,9 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 
 	stored := s.Spooler.New(1 << 62)
 	defer stored.Close()
-	if err := s.writeMessage(stored, incoming, header, bodyStart, result, id, received); err != nil {
+	if err := stored.Fill(size, func(w io.Writer) error {
+		return s.writeMessage(w, incoming, header, bodyStart, result, id, received)
+	}); err != nil {
 		return &result, size, err
 	}
 	accounts := make([]uint64, len(s.recipients))

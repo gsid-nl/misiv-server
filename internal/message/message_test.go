@@ -4,8 +4,10 @@
 package message
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -101,5 +103,50 @@ func TestNormalizer(t *testing.T) {
 	r := io.MultiReader(strings.NewReader("half\r"), iotest.ErrReader(broken))
 	if _, err := io.ReadAll(NewNormalizer(r)); !errors.Is(err, broken) {
 		t.Errorf("a connection that breaks: %v", err)
+	}
+}
+
+// Read takes whole lines at once where it can. The result is what it is byte by byte.
+func TestNormalizerAgainstSimple(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	for range 100_000 {
+		in := make([]byte, random.IntN(60))
+		for i := range in {
+			in[i] = "\r\r\nab"[random.IntN(5)]
+			if i > 0 && in[i-1] == '\r' && random.IntN(3) > 0 {
+				in[i] = '\n'
+			}
+		}
+		var want []byte
+		for i, c := range in {
+			switch {
+			case c == '\n':
+				want = append(want, "\r\n"...)
+			case c == '\r' && (i+1 == len(in) || in[i+1] != '\n'):
+				want = append(want, ' ')
+			case c != '\r':
+				want = append(want, c)
+			}
+		}
+		var r io.Reader = bytes.NewReader(in)
+		if random.IntN(2) == 0 {
+			r = iotest.HalfReader(r)
+		}
+		n := NewNormalizer(r)
+		var got []byte
+		for {
+			p := make([]byte, 1+random.IntN(20))
+			count, err := n.Read(p)
+			got = append(got, p[:count]...)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%q: got %q, want %q", in, got, want)
+		}
 	}
 }

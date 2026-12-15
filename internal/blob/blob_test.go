@@ -120,6 +120,34 @@ func TestDiskPutLarge(t *testing.T) {
 	}
 }
 
+func TestSpoolFill(t *testing.T) {
+	for _, size := range []int{100, 3 * spoolMemory} {
+		body := make([]byte, size)
+		rand.Read(body)
+		spool := &Spool{dir: t.TempDir(), limit: 1 << 30}
+		defer spool.Close()
+		err := spool.Fill(int64(size), func(w io.Writer) error {
+			_, err := io.Copy(w, bytes.NewReader(body))
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ref, err := spool.Ref(); err != nil || ref != (Ref{ID: sha256.Sum256(body), Size: int64(size)}) {
+			t.Errorf("%d bytes: ref %v, %v", size, ref, err)
+		}
+		if got, err := io.ReadAll(spool.Reader()); err != nil || !bytes.Equal(got, body) {
+			t.Errorf("%d bytes: read back %d, %v", size, len(got), err)
+		}
+		broken := errors.New("disk is broken")
+		failing := &Spool{dir: t.TempDir(), limit: 1 << 30}
+		defer failing.Close()
+		if err := failing.Fill(int64(size), func(io.Writer) error { return broken }); !errors.Is(err, broken) {
+			t.Errorf("%d bytes: %v", size, err)
+		}
+	}
+}
+
 // After a power failure a file can be there without its bytes. Put does not trust it.
 func TestDiskPutOverBroken(t *testing.T) {
 	d, ctx := newDisk(t), context.Background()

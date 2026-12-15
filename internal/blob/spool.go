@@ -69,6 +69,23 @@ func unnamed(dir string) (*os.File, error) {
 	return f, nil
 }
 
+// Fill writes a whole message to an empty spool with fill, which must write the same bytes
+// each time it is called: for a large message (size says about how large) it is called twice
+// at the same time, once for the spool and once for the hash.
+func (s *Spool) Fill(size int64, fill func(io.Writer) error) error {
+	if size <= spoolMemory {
+		return fill(s)
+	}
+	h := sha256.New()
+	hashed := make(chan error, 1)
+	go func() { hashed <- fill(h) }()
+	if err := errors.Join(fill(s), <-hashed); err != nil {
+		return err
+	}
+	s.ref = &Ref{ID: ID(h.Sum(nil)), Size: s.size}
+	return nil
+}
+
 // Write adds bytes, or returns ErrTooLarge and adds nothing.
 func (s *Spool) Write(p []byte) (int, error) {
 	s.ref = nil

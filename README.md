@@ -90,6 +90,9 @@ Misiv server is available under the [GNU Affero General Public License, version 
 A commercial license is available from GSID for use without the AGPL's obligations, such as
 building it into a closed product.
 
+`third_party/go-smtp` is a changed copy of a library by others, under its own
+[MIT license](third_party/go-smtp/LICENSE).
+
 Because of the dual license, contributions need a contributor license agreement (CLA). It will
 be published here; until then, issues are welcome and pull requests have to wait.
 

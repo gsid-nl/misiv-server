@@ -128,10 +128,16 @@ func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, con
 	if err != nil {
 		return err
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := s.addBlob(ctx, tx, ref, content); err != nil {
+	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
+		stored, err := s.addBlob(ctx, tx, ref, content)
+		if err != nil {
 			return fmt.Errorf("blob %s: %w", ref.ID, err)
 		}
+		defer func() {
+			if failed := stored(); failed != nil && err == nil {
+				err = fmt.Errorf("blob %s: %w", ref.ID, failed)
+			}
+		}()
 		for _, account := range accounts {
 			modseq, err := next(ctx, tx,
 				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", ref.Size, account)

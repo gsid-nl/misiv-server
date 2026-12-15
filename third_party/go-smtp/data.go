@@ -69,6 +69,13 @@ func newDataReader(c *Conn) *dataReader {
 	return dr
 }
 
+// afterCR tells whether the state is stateCR after text, when it was stateData or
+// stateBeginLine before. A CR right after a CR that counts does not count itself, so it is
+// when the number of them at the end is odd.
+func afterCR(text []byte) bool {
+	return (len(text)-len(bytes.TrimRight(text, "\r")))%2 == 1
+}
+
 func (r *dataReader) Read(b []byte) (n int, err error) {
 	if r.limited {
 		if r.n <= 0 {
@@ -93,17 +100,24 @@ func (r *dataReader) Read(b []byte) (n int, err error) {
 		stateEOF              // reached .\r\n end marker line
 	)
 	for n < len(b) && r.state != stateEOF {
-		// Up to the next CR nothing can change, so copy that at once.
-		if r.state == stateData && r.r.Buffered() > 0 {
+		// Only a dot can change anything, so copy up to the next one at once. The state
+		// after that depends on how the text ends.
+		if (r.state == stateData || r.state == stateBeginLine) && r.r.Buffered() > 0 {
 			text, _ := r.r.Peek(r.r.Buffered())
 			if len(text) > len(b)-n {
 				text = text[:len(b)-n]
 			}
-			if i := bytes.IndexByte(text, '\r'); i >= 0 {
+			if i := bytes.IndexByte(text, '.'); i >= 0 {
 				text = text[:i]
 			}
 			if len(text) > 0 {
 				n += copy(b[n:], text)
+				r.state = stateData
+				if afterCR(text) {
+					r.state = stateCR
+				} else if last := len(text) - 1; text[last] == '\n' && afterCR(text[:last]) {
+					r.state = stateBeginLine
+				}
 				r.r.Discard(len(text))
 				continue
 			}

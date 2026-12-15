@@ -142,8 +142,13 @@ func (n *normalizer) Read(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		// Most of a message has nothing to change, so copy up to the next CR or LF.
+		// Most messages have nothing to change, and most of any message has not.
 		text, _ := n.r.Peek(min(n.r.Buffered(), len(p)-count))
+		if normal := normalLines(text); normal > 0 {
+			count += copy(p[count:], text[:normal])
+			n.r.Discard(normal)
+			continue
+		}
 		if i := bytes.IndexByte(text, '\r'); i >= 0 {
 			text = text[:i]
 		}
@@ -174,4 +179,25 @@ func (n *normalizer) Read(p []byte) (int, error) {
 		count++
 	}
 	return count, nil
+}
+
+// normalLines gives the length of the whole lines at the start of text, when CR and LF are
+// only together in all of them, and otherwise 0.
+func normalLines(text []byte) int {
+	length, lines := 0, 0
+	for {
+		i := bytes.IndexByte(text[length:], '\n')
+		if i < 0 {
+			break
+		}
+		if i == 0 || text[length+i-1] != '\r' {
+			return 0
+		}
+		length += i + 1
+		lines++
+	}
+	if bytes.Count(text[:length], []byte{'\r'}) != lines {
+		return 0
+	}
+	return length
 }

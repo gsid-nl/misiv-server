@@ -22,14 +22,27 @@ import (
 // the ones being written.
 type Disk struct {
 	dir string
+	// syncNames: a file that is synced can still lose a name it was given, unless its
+	// directory is synced as well.
+	syncNames bool
 }
 
 // NewDisk opens the store in dir and makes its directories when they are not there. Files
 // that a server that stopped left half written in tmp/ are removed.
 func NewDisk(dir string) (*Disk, error) {
-	d := &Disk{dir: dir}
+	d := &Disk{dir: dir, syncNames: true}
 	if err := os.MkdirAll(d.tmp(), 0o700); err != nil {
 		return nil, err
+	}
+	var fileSystem unix.Statfs_t
+	if err := unix.Statfs(dir, &fileSystem); err != nil {
+		return nil, err
+	}
+	switch uint32(fileSystem.Type) {
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC:
+		// A link changes the file and the directory in one transaction of their journal, and
+		// the sync of the file writes that transaction. Postfix counts on this everywhere.
+		d.syncNames = false
 	}
 	// All at once and synced here, so Put never has to make and sync one.
 	for i := range 256 {
@@ -89,6 +102,9 @@ func (d *Disk) Put(ctx context.Context, content *Spool) error {
 		if err := os.Rename(name, path); err != nil {
 			return err
 		}
+	}
+	if !exists && !d.syncNames {
+		return nil
 	}
 	return syncDir(filepath.Dir(path))
 }

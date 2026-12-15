@@ -44,20 +44,25 @@ func (s *Store) PutBlob(ctx context.Context, spool *blob.Spool) (blob.Ref, error
 // addBlob stores the bytes of a message in the transaction that adds the message. A small
 // one goes to the database, and MovePendingBlobs puts it in the blob store later. A large
 // one goes to the blob store now; when the transaction fails after that, AdoptBlobs finds it.
-func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, ref blob.Ref, content *blob.Spool) error {
+//
+// That goes on while the transaction does. Call stored before the transaction ends in any
+// way: it waits until the bytes are safe.
+func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, ref blob.Ref, content *blob.Spool) (stored func() error, err error) {
 	// This also locks the row, so RemoveUnusedBlobs is done with this blob or stays off it.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, NULL)
 		ON DUPLICATE KEY UPDATE check_after = NULL`, ref.ID[:], ref.Size); err != nil {
-		return err
+		return nil, err
 	}
 	data, small := content.Bytes()
 	if !small {
-		return s.blobs.Put(ctx, content)
+		result := make(chan error, 1)
+		go func() { result <- s.blobs.Put(ctx, content) }()
+		return func() error { return <-result }, nil
 	}
 	// Also when the blob was there already: a server that stopped in PutBlob leaves the row
 	// without the file.
-	_, err := tx.ExecContext(ctx, "INSERT INTO pending_blobs (hash, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE hash = hash", ref.ID[:], data)
-	return err
+	_, err = tx.ExecContext(ctx, "INSERT INTO pending_blobs (hash, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE hash = hash", ref.ID[:], data)
+	return func() error { return nil }, err
 }
 
 // MovePendingBlobs moves a number of the oldest pending blobs to the blob store and returns
