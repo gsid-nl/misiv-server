@@ -101,13 +101,16 @@ func (s *Store) FindAccount(ctx context.Context, a address.Address) (uint64, err
 
 // FindRecipient gives the account that mail for an address goes to: ada+shop@example.com
 // is ada@example.com, unless that whole address exists. It returns ErrNoDomain for a domain
-// that is not ours and ErrNotFound for an address that does not exist in one that is.
-func (s *Store) FindRecipient(ctx context.Context, a address.Address) (uint64, error) {
+// that is not ours, ErrNotFound for an address that does not exist in one that is, and
+// ErrOverQuota when the account is full or has no room for a message of this size (0 when
+// the size is not known).
+func (s *Store) FindRecipient(ctx context.Context, a address.Address, size int64) (uint64, error) {
 	base, _, _ := strings.Cut(a.Local, "+")
-	var account sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT a.account_id FROM domains d
+	var account, used, quota sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT c.id, c.used_bytes, c.quota_bytes FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
-		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).Scan(&account)
+		LEFT JOIN accounts c ON c.id = a.account_id
+		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).Scan(&account, &used, &quota)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNoDomain
 	}
@@ -117,20 +120,10 @@ func (s *Store) FindRecipient(ctx context.Context, a address.Address) (uint64, e
 	if !account.Valid {
 		return 0, ErrNotFound
 	}
+	if quota.Valid && (used.Int64 >= quota.Int64 || used.Int64+size > quota.Int64) {
+		return 0, ErrOverQuota
+	}
 	return uint64(account.Int64), nil
-}
-
-// CheckQuota returns ErrOverQuota when an account is full, or has no room for a message of
-// this size (0 when the size is not known).
-func (s *Store) CheckQuota(ctx context.Context, account uint64, size int64) error {
-	used, quota, _, err := s.Usage(ctx, account)
-	if err != nil {
-		return err
-	}
-	if quota > 0 && (used >= quota || used+size > quota) {
-		return ErrOverQuota
-	}
-	return nil
 }
 
 // Usage gives the bytes an account uses, its quota (0 is no limit) and its MODSEQ.

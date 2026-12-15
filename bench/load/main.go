@@ -1,0 +1,150 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Command load sends messages to a mail server as fast as it takes them and prints how
+// many that was and how long each took, from MAIL to the answer after the content.
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/base64"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:25", "the server")
+	connections := flag.Int("c", 10, "connections at one time")
+	count := flag.Int("n", 1000, "messages")
+	size := flag.Int("size", 4096, "bytes of a message")
+	recipients := flag.Int("rcpt", 1, "recipients of a message")
+	users := flag.Int("users", 100, "the mailboxes are u0 to u99@example.com")
+	flush := flag.String("flush", "", "only measure how long the disk of this directory takes to make 4 KB safe")
+	flag.Parse()
+	if *flush != "" {
+		fmt.Printf("%v\n", flushTime(*flush))
+		return
+	}
+
+	body := text(*size)
+	var next atomic.Int64
+	times := make([][]time.Duration, *connections)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for c := range *connections {
+		wg.Go(func() {
+			conn, err := net.Dial("tcp", *addr)
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer conn.Close()
+			s := &session{w: conn, r: bufio.NewReader(conn)}
+			s.expect("220")
+			s.do("EHLO load.bench.invalid\r\n", "250")
+			for {
+				n := int(next.Add(1)) - 1
+				if n >= *count {
+					s.do("QUIT\r\n", "221")
+					return
+				}
+				content := append(header(n), body...)
+				began := time.Now()
+				s.do("MAIL FROM:<load@bench.invalid>\r\n", "250")
+				for r := range *recipients {
+					s.do(fmt.Sprintf("RCPT TO:<u%d@example.com>\r\n", (n+r)%*users), "250")
+				}
+				s.do("DATA\r\n", "354")
+				s.do(string(content), "250")
+				times[c] = append(times[c], time.Since(began))
+			}
+		})
+	}
+	wg.Wait()
+	total := time.Since(start)
+	all := slices.Concat(times...)
+	slices.Sort(all)
+	at := func(p float64) time.Duration {
+		return all[min(len(all)-1, int(p*float64(len(all))))].Round(10 * time.Microsecond)
+	}
+	fmt.Printf("%d messages in %.2fs: %.0f/s, p50 %v, p99 %v, max %v\n",
+		len(all), total.Seconds(), float64(len(all))/total.Seconds(), at(0.5), at(0.99), at(1))
+}
+
+// flushTime tells how fast the disk is now. Other programs, and the disk itself, can make it
+// twice as slow from one minute to the next, and then results cannot be compared.
+func flushTime(dir string) time.Duration {
+	f, err := os.CreateTemp(dir, "flush-")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	times := make([]time.Duration, 100)
+	for i := range times {
+		began := time.Now()
+		if _, err := f.Write(make([]byte, 4096)); err != nil {
+			log.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			log.Fatal(err)
+		}
+		times[i] = time.Since(began)
+	}
+	slices.Sort(times)
+	return times[len(times)/2].Round(10 * time.Microsecond)
+}
+
+// header makes a header that no other message has, so no two messages are the same.
+func header(n int) []byte {
+	return fmt.Appendf(nil, "From: Load <load@bench.invalid>\r\nTo: list@example.com\r\nSubject: message %d\r\nMessage-ID: <%d.%s@bench.invalid>\r\nDate: %s\r\n\r\n",
+		n, n, rand.Text(), time.Now().Format(time.RFC1123Z))
+}
+
+// text makes the body, as an attachment looks. It is the same for all messages: making it
+// every time takes longer than receiving it.
+func text(size int) []byte {
+	var b []byte
+	line := make([]byte, 57)
+	for len(b) < size {
+		rand.Read(line)
+		b = append(base64.StdEncoding.AppendEncode(b, line), "\r\n"...)
+	}
+	return append(b, ".\r\n"...)
+}
+
+type session struct {
+	w net.Conn
+	r *bufio.Reader
+}
+
+func (s *session) do(send, want string) {
+	if _, err := io.WriteString(s.w, send); err != nil {
+		log.Fatal(err)
+	}
+	s.expect(want)
+}
+
+func (s *session) expect(want string) {
+	for {
+		line, err := s.r.ReadString('\n')
+		if err != nil {
+			log.Fatal(err)
+		}
+		if !strings.HasPrefix(line, want) {
+			log.Fatalf("got %q, want %s", line, want)
+		}
+		if len(line) > 3 && line[3] == ' ' {
+			return
+		}
+	}
+}

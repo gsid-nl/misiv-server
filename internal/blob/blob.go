@@ -6,6 +6,7 @@
 package blob
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,11 +19,33 @@ type ID [sha256.Size]byte
 
 func (id ID) String() string { return hex.EncodeToString(id[:]) }
 
+// ParseID reads the ID that String wrote.
+func ParseID(s string) (ID, error) {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != len(ID{}) {
+		return ID{}, errors.New("not the ID of a blob")
+	}
+	return ID(b), nil
+}
+
 // Ref is a blob that is stored.
 type Ref struct {
 	ID   ID
 	Size int64
 }
+
+// Blob is a blob in memory.
+type Blob struct {
+	ID   ID
+	Data []byte
+}
+
+// File opens it, as a Store does.
+func (b Blob) File() File { return memoryFile{bytes.NewReader(b.Data)} }
+
+type memoryFile struct{ *bytes.Reader }
+
+func (memoryFile) Close() error { return nil }
 
 var (
 	// ErrNotFound: the store has no blob with this ID.
@@ -41,14 +64,20 @@ type File interface {
 // Store keeps blobs. The database knows which ones there are and which are in use, so
 // callers go through internal/store, which keeps the two together.
 type Store interface {
-	// Put stores the bytes of r, which must have the hash id. When it returns nil the blob
-	// survives a power failure: the server answers 250 to a message on that promise.
-	// Storing a blob that is there already does nothing.
-	Put(ctx context.Context, id ID, r io.Reader) error
+	// Put stores what is in the spool, which nobody may write to any more. When it returns
+	// nil the blob survives a power failure: the server answers 250 to a message on that
+	// promise. Storing a blob that is there already does nothing.
+	Put(ctx context.Context, content *Spool) error
+	// PutAll is Put for many small blobs, with the same promise for all of them once it
+	// returns nil.
+	PutAll(ctx context.Context, blobs []Blob) error
 	// Open opens a blob, or returns ErrNotFound.
 	Open(ctx context.Context, id ID) (File, error)
 	// Delete removes a blob. Removing one that is not there is not an error.
 	Delete(ctx context.Context, id ID) error
+	// List gives the blobs whose ID starts with a byte, so all of them in 256 parts. One
+	// can be there that Put never finished.
+	List(ctx context.Context, first byte) ([]Ref, error)
 	// Check tells whether the store can be written to now.
 	Check(ctx context.Context) error
 }

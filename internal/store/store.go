@@ -72,12 +72,12 @@ func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, 
 	return err
 }
 
-// transaction runs fn in a transaction, and again when the database broke a deadlock by
-// rolling it back: two accounts can lock the rows of the same blobs in another order.
+// transaction runs fn in a transaction, and again when the database broke it off for another
+// one: two accounts can lock the rows of the same blobs in another order.
 func (s *Store) transaction(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	for attempt := 1; ; attempt++ {
 		err := s.try(ctx, fn)
-		if !db.IsDeadlock(err) || attempt == 5 {
+		if !db.IsConflict(err) || attempt == 5 {
 			return err
 		}
 	}

@@ -72,6 +72,12 @@ go run ./cmd/misiv-server serve
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:
 the server counts on a file being there after a power failure once it is synced.
 
+A message up to 256 KB is first stored in the database, in the transaction that puts it in the
+mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. That takes one
+write to the disk for a message, and less when many come in together. So leave
+`innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
+one of the messages. `bench/run.sh` measures receiving, and compares it with Postfix and Dovecot.
+
 What it refuses, besides unknown addresses and full mailboxes: a message that fails DMARC when
 the domain in From asks for that (`p=reject`; with `p=quarantine` it goes to Junk), one without
 exactly one valid address in From, one with a malformed header, and one that passed more than

@@ -4,12 +4,15 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/db"
 )
 
 // blobGrace is how long a blob stays that no message uses. AddMessage must follow PutBlob
@@ -24,24 +27,140 @@ const blobGrace = 24 * time.Hour
 // while it removes the file. So a blob that is being removed is either written again here,
 // or not removed, and from then on it is safe for blobGrace.
 func (s *Store) PutBlob(ctx context.Context, spool *blob.Spool) (blob.Ref, error) {
-	ref := spool.Ref()
+	ref, err := spool.Ref()
+	if err != nil {
+		return blob.Ref{}, err
+	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
 		ON DUPLICATE KEY UPDATE check_after = VALUES(check_after)`, ref.ID[:], ref.Size, s.now().Add(blobGrace)); err != nil {
 		return blob.Ref{}, err
 	}
-	if err := s.blobs.Put(ctx, ref.ID, spool.Reader()); err != nil {
+	if err := s.blobs.Put(ctx, spool); err != nil {
 		return blob.Ref{}, fmt.Errorf("blob %s: %w", ref.ID, err)
 	}
 	return ref, nil
 }
 
+// addBlob stores the bytes of a message in the transaction that adds the message. A small
+// one goes to the database, and MovePendingBlobs puts it in the blob store later. A large
+// one goes to the blob store now; when the transaction fails after that, AdoptBlobs finds it.
+func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, ref blob.Ref, content *blob.Spool) error {
+	// This also locks the row, so RemoveUnusedBlobs is done with this blob or stays off it.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, NULL)
+		ON DUPLICATE KEY UPDATE check_after = NULL`, ref.ID[:], ref.Size); err != nil {
+		return err
+	}
+	data, small := content.Bytes()
+	if !small {
+		return s.blobs.Put(ctx, content)
+	}
+	// Also when the blob was there already: a server that stopped in PutBlob leaves the row
+	// without the file.
+	_, err := tx.ExecContext(ctx, "INSERT INTO pending_blobs (hash, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE hash = hash", ref.ID[:], data)
+	return err
+}
+
+// MovePendingBlobs moves a number of the oldest pending blobs to the blob store and returns
+// how many, 0 when there are none. Several servers can run it at the same time.
+func (s *Store) MovePendingBlobs(ctx context.Context) (int, error) {
+	moved := 0
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		// The locks keep RemoveUnusedBlobs from removing one while its file is written.
+		rows, err := tx.QueryContext(ctx, "SELECT id, hash, data FROM pending_blobs ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var ids []any
+		var blobs []blob.Blob
+		for rows.Next() {
+			var id uint64
+			var hash, data []byte
+			if err := rows.Scan(&id, &hash, &data); err != nil {
+				return err
+			}
+			ids, blobs = append(ids, id), append(blobs, blob.Blob{ID: blob.ID(hash), Data: data})
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if moved = len(blobs); moved == 0 {
+			return nil
+		}
+		if err := s.blobs.PutAll(ctx, blobs); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM pending_blobs WHERE id IN (?"+strings.Repeat(", ?", moved-1)+")", ids...)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return moved, nil
+}
+
 // OpenMessage opens the bytes of a message of an account.
 func (s *Store) OpenMessage(ctx context.Context, account, id uint64) (blob.File, error) {
-	m, err := s.Message(ctx, account, id)
+	var hash, pending []byte
+	err := s.db.QueryRowContext(ctx, `SELECT m.blob_hash, p.data FROM messages m LEFT JOIN pending_blobs p ON p.hash = m.blob_hash
+		WHERE m.id = ? AND m.account_id = ?`, id, account).Scan(&hash, &pending)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	// What is not pending is in the blob store: it gets there before it stops being pending.
+	if pending != nil {
+		return blob.Blob{ID: blob.ID(hash), Data: pending}.File(), nil
+	}
+	return s.blobs.Open(ctx, blob.ID(hash))
+}
+
+// AdoptBlobs looks through one of the 256 parts of the blob store for blobs that are not in
+// the database, and adds them, so RemoveUnusedBlobs removes them after a day. A server that
+// stopped while a message came in can leave one. It returns how many.
+func (s *Store) AdoptBlobs(ctx context.Context, part byte) (int, error) {
+	stored, err := s.blobs.List(ctx, part)
+	if err != nil {
+		return 0, err
+	}
+	known, err := s.knownBlobs(ctx, part)
+	if err != nil {
+		return 0, err
+	}
+	adopted := 0
+	for _, ref := range stored {
+		if known[ref.ID] {
+			continue
+		}
+		// It can have been added since, or be added right now.
+		res, err := s.db.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
+			ON DUPLICATE KEY UPDATE hash = hash`, ref.ID[:], ref.Size, s.now().Add(blobGrace))
+		if err != nil {
+			return adopted, err
+		}
+		if n, err := res.RowsAffected(); err == nil && n == 1 {
+			adopted++
+		}
+	}
+	return adopted, nil
+}
+
+func (s *Store) knownBlobs(ctx context.Context, part byte) (map[blob.ID]bool, error) {
+	first, last := blob.ID{part}, blob.ID(bytes.Repeat([]byte{0xff}, len(blob.ID{})))
+	last[0] = part
+	rows, err := s.db.QueryContext(ctx, "SELECT hash FROM blobs WHERE hash BETWEEN ? AND ?", first[:], last[:])
 	if err != nil {
 		return nil, err
 	}
-	return s.blobs.Open(ctx, m.Blob.ID)
+	defer rows.Close()
+	known := map[blob.ID]bool{}
+	for rows.Next() {
+		var hash []byte
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		known[blob.ID(hash)] = true
+	}
+	return known, rows.Err()
 }
 
 // RemoveUnusedBlobs removes the blobs no message has used for a day, and returns how many.
@@ -89,10 +208,13 @@ func (s *Store) removeIfUnused(ctx context.Context, id blob.ID, cutoff time.Time
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM blobs WHERE hash = ? AND check_after <= ?
 			AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.blob_hash = blobs.hash)`, id[:], cutoff)
-		if err != nil {
-			return err
+		var n int64
+		// A message that was added meanwhile holds the row with its foreign key.
+		if err == nil {
+			n, err = res.RowsAffected()
+		} else if db.IsReferenced(err) {
+			err = nil
 		}
-		n, err := res.RowsAffected()
 		if err != nil {
 			return err
 		}

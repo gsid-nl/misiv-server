@@ -129,10 +129,7 @@ func (s *session) find(ctx context.Context, to string) (uint64, error) {
 	if err != nil {
 		return 0, errNoUser
 	}
-	account, err := s.Store.FindRecipient(ctx, a)
-	if err == nil {
-		err = s.Store.CheckQuota(ctx, account, s.size)
-	}
+	account, err := s.Store.FindRecipient(ctx, a, s.size)
 	switch {
 	case err == nil:
 		return account, nil
@@ -197,14 +194,14 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 	defer incoming.Close()
 	if _, err := io.Copy(incoming, message.NewNormalizer(r)); err != nil {
 		if errors.Is(err, smtp.ErrDataTooLarge) || errors.Is(err, blob.ErrTooLarge) {
-			return nil, incoming.Ref().Size, errTooLarge
+			return nil, incoming.Size(), errTooLarge
 		}
 		if errors.Is(err, smtp.ErrTooLongLine) {
-			return nil, incoming.Ref().Size, errLongLine
+			return nil, incoming.Size(), errLongLine
 		}
-		return nil, incoming.Ref().Size, err
+		return nil, incoming.Size(), err
 	}
-	size := incoming.Ref().Size
+	size := incoming.Size()
 	received := time.Now()
 	ctx, cancel := context.WithTimeout(s.ctx, handleTimeout)
 	defer cancel()
@@ -245,15 +242,11 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 	if err := s.writeMessage(stored, incoming, header, bodyStart, result, id, received); err != nil {
 		return &result, size, err
 	}
-	ref, err := s.Store.PutBlob(ctx, stored)
-	if err != nil {
-		return &result, size, err
-	}
 	accounts := make([]uint64, len(s.recipients))
 	for i, r := range s.recipients {
 		accounts[i] = r.account
 	}
-	return &result, size, s.Store.Deliver(ctx, accounts, role, ref, received)
+	return &result, size, s.Store.Deliver(ctx, accounts, role, stored, received)
 }
 
 // writeMessage writes the message as it is stored: the trace of this server on top, and

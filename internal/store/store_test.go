@@ -75,18 +75,44 @@ func (f *fixture) mailbox(account uint64, role string) uint64 {
 	return id
 }
 
-func (f *fixture) put(body string) blob.Ref {
+func (f *fixture) spool(body string) *blob.Spool {
 	f.t.Helper()
 	spool := f.spooler.New(1 << 20)
-	defer spool.Close()
+	f.t.Cleanup(func() { spool.Close() })
 	if _, err := io.WriteString(spool, body); err != nil {
 		f.t.Fatal(err)
 	}
-	ref, err := f.PutBlob(f.ctx, spool)
+	return spool
+}
+
+func (f *fixture) put(body string) blob.Ref {
+	f.t.Helper()
+	ref, err := f.PutBlob(f.ctx, f.spool(body))
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	return ref
+}
+
+// read gives the bytes of a message.
+func (f *fixture) read(account, id uint64) (string, error) {
+	file, err := f.OpenMessage(f.ctx, account, id)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	b, err := io.ReadAll(file)
+	return string(b), err
+}
+
+// onDisk tells whether a blob is in the blob store.
+func (f *fixture) onDisk(id blob.ID) bool {
+	file, err := f.blobs.Open(f.ctx, id)
+	if err != nil {
+		return false
+	}
+	file.Close()
+	return true
 }
 
 func (f *fixture) add(account uint64, ref blob.Ref, mailboxes ...uint64) uint64 {
@@ -417,14 +443,7 @@ func TestExpunge(t *testing.T) {
 
 func TestRemoveUnusedBlobs(t *testing.T) {
 	f := newFixture(t)
-	exists := func(ref blob.Ref) bool {
-		file, err := f.blobs.Open(f.ctx, ref.ID)
-		if err != nil {
-			return false
-		}
-		file.Close()
-		return true
-	}
+	exists := func(ref blob.Ref) bool { return f.onDisk(ref.ID) }
 	clean := func(want int) {
 		t.Helper()
 		if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != want {
@@ -483,6 +502,7 @@ func TestPutBlobWhileRemoving(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		wg.Go(func() {
+			time.Sleep(3 * time.Millisecond)
 			n, err := f.RemoveUnusedBlobs(f.ctx)
 			if err != nil {
 				t.Error(err)
@@ -493,7 +513,7 @@ func TestPutBlobWhileRemoving(t *testing.T) {
 			wg.Go(func() {
 				// A little later every round, so in some the message is first and in some the
 				// removal is.
-				time.Sleep(time.Duration(round) * 200 * time.Microsecond)
+				time.Sleep(time.Duration(round) * 100 * time.Microsecond)
 				ref, err := put(f.Store, body)
 				if err != nil {
 					t.Error(err)
@@ -526,7 +546,7 @@ func TestFindRecipient(t *testing.T) {
 		"ada@example.com": f.account, "ada+news@example.com": f.account, "ada+a+b@example.com": f.account, "ada+shop@example.com": shop,
 	} {
 		a, _ := address.Parse(in)
-		if got, err := f.FindRecipient(f.ctx, a); err != nil || got != want {
+		if got, err := f.FindRecipient(f.ctx, a, 10); err != nil || got != want {
 			t.Errorf("%s: account %d, %v; want %d", in, got, err, want)
 		}
 	}
@@ -537,40 +557,45 @@ func TestFindRecipient(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.FindRecipient(f.ctx, a); !errors.Is(err, want) {
+		if _, err := f.FindRecipient(f.ctx, a, 0); !errors.Is(err, want) {
 			t.Errorf("%s: %v, want %v", in, err, want)
 		}
 	}
-	if err := f.CheckQuota(f.ctx, shop, 10); err != nil {
-		t.Error(err)
+	ada, _ := address.Parse("ada@example.com")
+	if _, err := f.FindRecipient(f.ctx, ada, 1<<40); err != nil {
+		t.Errorf("without a quota: %v", err)
 	}
-	if err := f.CheckQuota(f.ctx, shop, 11); !errors.Is(err, ErrOverQuota) {
+	toShop, _ := address.Parse("ada+shop@example.com")
+	if _, err := f.FindRecipient(f.ctx, toShop, 11); !errors.Is(err, ErrOverQuota) {
 		t.Errorf("too large: %v", err)
 	}
-	if err := f.CheckQuota(f.ctx, f.account, 1<<40); err != nil {
-		t.Error(err)
+	if err := f.Deliver(f.ctx, []uint64{shop}, RoleInbox, f.spool("ten bytes!"), f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.FindRecipient(f.ctx, toShop, 0); !errors.Is(err, ErrOverQuota) {
+		t.Errorf("full: %v", err)
 	}
 }
 
 func TestDeliver(t *testing.T) {
 	f := newFixture(t)
 	grace := f.addAccount("grace@example.com", 5)
-	ref := f.put("a message for two")
+	message := f.spool("a message for two")
 	signal, stop := f.hub.Subscribe(grace)
 	defer stop()
 	// One of the accounts does not exist: nobody gets it, so the sender can send it again.
-	if err := f.Deliver(f.ctx, []uint64{f.account, grace, 999999}, RoleInbox, ref, f.clock); !errors.Is(err, ErrNotFound) {
+	if err := f.Deliver(f.ctx, []uint64{f.account, grace, 999999}, RoleInbox, message, f.clock); !errors.Is(err, ErrNotFound) {
 		t.Errorf("got %v", err)
 	}
 	if used, _ := f.usage(f.account); used != 0 || len(f.list(f.account, f.inbox)) != 0 || len(signal) != 0 {
 		t.Error("a delivery that failed left something")
 	}
-	if err := f.Deliver(f.ctx, []uint64{grace, f.account, grace}, RoleJunk, ref, f.clock); err != nil {
+	if err := f.Deliver(f.ctx, []uint64{grace, f.account, grace}, RoleJunk, message, f.clock); err != nil {
 		t.Fatal(err)
 	}
 	for _, account := range []uint64{f.account, grace} {
 		list := f.list(account, f.mailbox(account, RoleJunk))
-		if used, modseq := f.usage(account); len(list) != 1 || used != ref.Size || list[0].ModSeq != modseq {
+		if used, modseq := f.usage(account); len(list) != 1 || used != message.Size() || list[0].ModSeq != modseq {
 			t.Errorf("account %d: %+v, %d bytes", account, list, used)
 		}
 	}
@@ -580,7 +605,185 @@ func TestDeliver(t *testing.T) {
 	if _, err := f.db.Exec("UPDATE mailboxes SET role = NULL WHERE account_id = ? AND role = 'junk'", f.account); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Deliver(f.ctx, []uint64{f.account}, RoleJunk, ref, f.clock); err != nil || len(f.list(f.account, f.inbox)) != 1 {
+	if err := f.Deliver(f.ctx, []uint64{f.account}, RoleJunk, message, f.clock); err != nil || len(f.list(f.account, f.inbox)) != 1 {
 		t.Errorf("without a junk mailbox: %v", err)
+	}
+}
+
+// Messages for many accounts come in at the same time: they wait for each other, and none
+// of them fails.
+func TestDeliverConcurrently(t *testing.T) {
+	f := newFixture(t)
+	accounts := []uint64{f.account}
+	for i := range 11 {
+		accounts = append(accounts, f.addAccount(fmt.Sprintf("u%d@example.com", i), 0))
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for n := range 10 {
+				to := slices.Clone(accounts[(i+n)%6:][:6])
+				slices.Reverse(to)
+				if err := f.Deliver(f.ctx, to, RoleInbox, f.spool(fmt.Sprintf("message %d from %d", n, i)), f.clock); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	total := 0
+	for _, account := range accounts {
+		total += len(f.list(account, f.mailbox(account, RoleInbox)))
+	}
+	if total != 8*10*6 {
+		t.Errorf("%d messages", total)
+	}
+}
+
+// A small message is in the database until it is moved, and can be read all the time. A
+// large one goes to the disk at once.
+func TestMovePendingBlobs(t *testing.T) {
+	f := newFixture(t)
+	small, large := "small", strings.Repeat("large", 100_000)
+	deliver := func(body string) MailboxMessage {
+		t.Helper()
+		if err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, f.spool(body), f.clock); err != nil {
+			t.Fatal(err)
+		}
+		list := f.list(f.account, f.inbox)
+		return list[len(list)-1]
+	}
+	move := func(want int) {
+		t.Helper()
+		if n, err := f.MovePendingBlobs(f.ctx); err != nil || n != want {
+			t.Errorf("moved %d, %v; want %d", n, err, want)
+		}
+	}
+	first, second := deliver(small), deliver(large)
+	if f.onDisk(first.Blob.ID) || !f.onDisk(second.Blob.ID) {
+		t.Error("the small message is on the disk, or the large one is not")
+	}
+	for range 2 {
+		for body, m := range map[string]MailboxMessage{small: first, large: second} {
+			if got, err := f.read(f.account, m.ID); err != nil || got != body {
+				t.Errorf("read %d bytes, %v; want %d", len(got), err, len(body))
+			}
+		}
+		if _, err := f.MovePendingBlobs(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !f.onDisk(first.Blob.ID) {
+		t.Error("not moved")
+	}
+	move(0)
+
+	// The row of a blob without its file, which PutBlob leaves when the server stops halfway.
+	if err := f.blobs.Delete(f.ctx, first.Blob.ID); err != nil {
+		t.Fatal(err)
+	}
+	deliver(small)
+	move(1)
+	if got, err := f.read(f.account, first.ID); err != nil || got != small {
+		t.Errorf("read %q, %v", got, err)
+	}
+
+	// One that nobody uses any more before it was moved.
+	gone := deliver("gone")
+	if err := f.Expunge(f.ctx, f.account, f.inbox, []uint32{gone.UID}); err != nil {
+		t.Fatal(err)
+	}
+	f.clock = f.clock.Add(blobGrace)
+	if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != 1 {
+		t.Errorf("removed %d, %v", n, err)
+	}
+	move(0)
+}
+
+// A server that stopped while a large message came in leaves a file that is not in the
+// database.
+func TestAdoptBlobs(t *testing.T) {
+	f := newFixture(t)
+	lost, kept := f.spool("lost"), f.put("kept")
+	f.add(f.account, kept, f.inbox)
+	ref, err := lost.Ref()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.blobs.Put(f.ctx, lost); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{1, 0} {
+		total := 0
+		for part := range 256 {
+			n, err := f.AdoptBlobs(f.ctx, byte(part))
+			if err != nil {
+				t.Fatal(err)
+			}
+			total += n
+		}
+		if total != want {
+			t.Errorf("adopted %d, want %d", total, want)
+		}
+	}
+	if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != 0 {
+		t.Errorf("removed %d at once, %v", n, err)
+	}
+	f.clock = f.clock.Add(blobGrace)
+	if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != 1 || f.onDisk(ref.ID) || !f.onDisk(kept.ID) {
+		t.Errorf("removed %d after a day, %v", n, err)
+	}
+}
+
+// Delivering, moving and removing the same messages at the same time never loses one.
+func TestDeliverWhileMovingAndRemoving(t *testing.T) {
+	f := newFixture(t)
+	past := New(f.db, f.blobs, f.hub)
+	past.now = func() time.Time { return f.clock.Add(-2 * blobGrace) }
+	removed, moved := 0, 0
+	for round := range 60 {
+		body := fmt.Sprintf("message %d", round)
+		if round%3 == 0 {
+			body = strings.Repeat(body, 30_000) // too large to be pending
+		}
+		if _, err := past.PutBlob(f.ctx, f.spool(body)); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			time.Sleep(3 * time.Millisecond)
+			n, err := f.RemoveUnusedBlobs(f.ctx)
+			if err != nil {
+				t.Error("removing:", err)
+			}
+			removed += n
+		})
+		wg.Go(func() {
+			for range 5 {
+				n, err := f.MovePendingBlobs(f.ctx)
+				if err != nil {
+					t.Error("moving:", err)
+				}
+				moved += n
+			}
+		})
+		for range 3 {
+			spool := f.spool(body)
+			wg.Go(func() {
+				time.Sleep(time.Duration(round) * 100 * time.Microsecond)
+				if err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, spool, f.clock); err != nil {
+					t.Error("delivering:", err)
+				}
+			})
+		}
+		wg.Wait()
+		for _, m := range f.list(f.account, f.inbox)[round*3:] {
+			if got, err := f.read(f.account, m.ID); err != nil || got != body {
+				t.Errorf("read %.20q, %v; want %.20q", got, err, body)
+			}
+		}
+	}
+	if t.Logf("%d removed, %d moved meanwhile", removed, moved); removed == 0 || moved == 0 {
+		t.Error("nothing was removed or moved, so this tested only half")
 	}
 }

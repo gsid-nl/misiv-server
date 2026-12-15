@@ -12,8 +12,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -26,6 +27,16 @@ func newDisk(t *testing.T) *Disk {
 	return d
 }
 
+func spoolOf(t *testing.T, dir string, body []byte) *Spool {
+	t.Helper()
+	s := &Spool{dir: dir, limit: int64(len(body))}
+	t.Cleanup(func() { s.Close() })
+	if _, err := s.Write(body); err != nil {
+		t.Error(err)
+	}
+	return s
+}
+
 func TestDisk(t *testing.T) {
 	d, ctx := newDisk(t), context.Background()
 	body := []byte("Subject: hello\r\n\r\nhello\r\n")
@@ -35,10 +46,11 @@ func TestDisk(t *testing.T) {
 		t.Fatalf("before Put: %v", err)
 	}
 	// The same message for many accounts arrives at the same time.
+	dir := t.TempDir()
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			if err := d.Put(ctx, id, bytes.NewReader(body)); err != nil {
+			if err := d.Put(ctx, spoolOf(t, dir, body)); err != nil {
 				t.Error(err)
 			}
 		})
@@ -72,28 +84,103 @@ func TestDisk(t *testing.T) {
 	}
 }
 
-// Bytes that are not the ones the hash stands for, or that stop halfway, leave nothing.
-func TestDiskPutFails(t *testing.T) {
+// A large message is not copied when the spool is on the same file system, and is when it is
+// on another one.
+func TestDiskPutLarge(t *testing.T) {
 	d, ctx := newDisk(t), context.Background()
-	id := ID(sha256.Sum256([]byte("one")))
-	if err := d.Put(ctx, id, strings.NewReader("two")); !errors.Is(err, ErrCorrupt) {
-		t.Errorf("other bytes: %v", err)
+	dirs := map[string]string{"same": t.TempDir()}
+	if other, err := os.MkdirTemp("/dev/shm", "misiv-test-"); err == nil {
+		t.Cleanup(func() { os.RemoveAll(other) })
+		dirs["other"] = other
 	}
-	broken := errors.New("connection reset")
-	if err := d.Put(ctx, id, io.MultiReader(strings.NewReader("on"), &failing{broken})); !errors.Is(err, broken) {
-		t.Errorf("half a message: %v", err)
-	}
-	if _, err := d.Open(ctx, id); !errors.Is(err, ErrNotFound) {
-		t.Errorf("a failed Put left a blob: %v", err)
+	for name, dir := range dirs {
+		body := make([]byte, 2*spoolMemory)
+		rand.Read(body)
+		content := spoolOf(t, dir, body)
+		var before, after syscall.Stat_t
+		if err := syscall.Fstat(int(content.file.Fd()), &before); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := d.Put(ctx, content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		content.Close()
+		id := ID(sha256.Sum256(body))
+		if got, err := os.ReadFile(d.path(id)); err != nil || !bytes.Equal(got, body) {
+			t.Errorf("%s file system: read %d bytes, %v", name, len(got), err)
+		}
+		if err := syscall.Stat(d.path(id), &after); err != nil || name == "same" && after.Ino != before.Ino || after.Nlink != 1 {
+			t.Errorf("%s file system: %d links, copied: %v, %v", name, after.Nlink, after.Ino != before.Ino, err)
+		}
 	}
 	if left, _ := os.ReadDir(d.tmp()); len(left) != 0 {
 		t.Errorf("%d files are left in tmp", len(left))
 	}
 }
 
-type failing struct{ err error }
+// After a power failure a file can be there without its bytes. Put does not trust it.
+func TestDiskPutOverBroken(t *testing.T) {
+	d, ctx := newDisk(t), context.Background()
+	body := []byte("a whole message")
+	ref := Ref{ID: sha256.Sum256(body), Size: int64(len(body))}
+	if err := os.WriteFile(d.path(ref.ID), []byte("a who\x00\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := d.Put(ctx, spoolOf(t, t.TempDir(), body)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(d.path(ref.ID)); err != nil || !bytes.Equal(got, body) {
+			t.Errorf("got %q, %v", got, err)
+		}
+	}
+	if list, err := d.List(ctx, ref.ID[0]); err != nil || !slices.Equal(list, []Ref{ref}) {
+		t.Errorf("listed %v, %v", list, err)
+	}
+	if list, err := d.List(ctx, ref.ID[0]+1); err != nil || len(list) != 0 {
+		t.Errorf("listed %v, %v", list, err)
+	}
+	if left, _ := os.ReadDir(d.tmp()); len(left) != 0 {
+		t.Errorf("%d files are left in tmp", len(left))
+	}
+}
 
-func (f *failing) Read([]byte) (int, error) { return 0, f.err }
+func TestDiskPutAll(t *testing.T) {
+	d, ctx := newDisk(t), context.Background()
+	var blobs []Blob
+	for i := range 300 {
+		data := []byte{byte(i), byte(i >> 8)}
+		blobs = append(blobs, Blob{ID: sha256.Sum256(data), Data: data})
+	}
+	blobs = append(blobs, blobs[0])
+	for range 2 {
+		if err := d.PutAll(ctx, blobs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, b := range blobs {
+		f, err := d.Open(ctx, b.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(f); err != nil || !bytes.Equal(got, b.Data) {
+			t.Errorf("got %q, %v", got, err)
+		}
+		f.Close()
+	}
+	other := Blob{ID: ID(sha256.Sum256([]byte("one"))), Data: []byte("one")}
+	if err := d.PutAll(ctx, []Blob{other, {ID: blobs[0].ID, Data: []byte("two")}}); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("other bytes: %v", err)
+	}
+	if _, err := d.Open(ctx, other.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a failed PutAll left a blob: %v", err)
+	}
+	if left, _ := os.ReadDir(d.tmp()); len(left) != 0 {
+		t.Errorf("%d files are left in tmp", len(left))
+	}
+}
 
 func TestSpool(t *testing.T) {
 	dir := t.TempDir()
@@ -111,8 +198,11 @@ func TestSpool(t *testing.T) {
 		if _, err := spool.Write([]byte{0}); !errors.Is(err, ErrTooLarge) {
 			t.Errorf("%d bytes: past the limit: %v", size, err)
 		}
-		if want := (Ref{ID: sha256.Sum256(body), Size: int64(size)}); spool.Ref() != want {
-			t.Errorf("%d bytes: ref %v, want %v", size, spool.Ref(), want)
+		if ref, err := spool.Ref(); err != nil || ref != (Ref{ID: sha256.Sum256(body), Size: int64(size)}) {
+			t.Errorf("%d bytes: ref %v, %v", size, ref, err)
+		}
+		if data, ok := spool.Bytes(); ok != (size <= spoolMemory) || ok && !bytes.Equal(data, body) {
+			t.Errorf("%d bytes: %d in memory, %v", size, len(data), ok)
 		}
 		if got, err := io.ReadAll(spool.Reader()); err != nil || !bytes.Equal(got, body) {
 			t.Errorf("%d bytes: read back %d, %v", size, len(got), err)

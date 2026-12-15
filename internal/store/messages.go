@@ -117,14 +117,21 @@ func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq uint64, m Ne
 // is an error. It goes to the mailbox with the role, or to the inbox when an account has no
 // mailbox with that role.
 //
-// The quota is not looked at. CheckQuota did when the recipient was accepted, and by now
+// The quota is not looked at. FindRecipient did when the recipient was accepted, and by now
 // the message cannot be refused for one of them.
-func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, ref blob.Ref, receivedAt time.Time) error {
+func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, content *blob.Spool, receivedAt time.Time) error {
 	// Always in the same order, so two deliveries never wait for each other.
 	accounts = slices.Clone(accounts)
 	slices.Sort(accounts)
 	accounts = slices.Compact(accounts)
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	ref, err := content.Ref()
+	if err != nil {
+		return err
+	}
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.addBlob(ctx, tx, ref, content); err != nil {
+			return fmt.Errorf("blob %s: %w", ref.ID, err)
+		}
 		for _, account := range accounts {
 			modseq, err := next(ctx, tx,
 				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", ref.Size, account)

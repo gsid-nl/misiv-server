@@ -116,7 +116,7 @@ func (h Header) Author() (string, error) {
 // CR a space. What is stored and sent on then has one reading, so nobody can hide a second
 // message in the first (SMTP smuggling).
 func NewNormalizer(r io.Reader) io.Reader {
-	return &normalizer{r: bufio.NewReader(r)}
+	return &normalizer{r: bufio.NewReaderSize(r, 32<<10)}
 }
 
 type normalizer struct {
@@ -133,21 +133,32 @@ func (n *normalizer) Read(p []byte) (int, error) {
 			n.lf = false
 			continue
 		}
-		// Return what there is instead of waiting for more.
-		if count > 0 && n.r.Buffered() == 0 {
-			return count, nil
-		}
-		c, err := n.r.ReadByte()
-		if err != nil {
-			if count > 0 && errors.Is(err, io.EOF) {
+		if n.r.Buffered() == 0 {
+			// Return what there is instead of waiting for more.
+			if count > 0 {
 				return count, nil
 			}
-			return count, err
+			if _, err := n.r.Peek(1); err != nil {
+				return 0, err
+			}
 		}
-		switch c {
-		case '\n':
+		// Most of a message has nothing to change, so copy up to the next CR or LF.
+		text, _ := n.r.Peek(min(n.r.Buffered(), len(p)-count))
+		if i := bytes.IndexByte(text, '\r'); i >= 0 {
+			text = text[:i]
+		}
+		if i := bytes.IndexByte(text, '\n'); i >= 0 {
+			text = text[:i]
+		}
+		if len(text) > 0 {
+			count += copy(p[count:], text)
+			n.r.Discard(len(text))
+			continue
+		}
+		c, _ := n.r.ReadByte()
+		if c == '\n' {
 			c, n.lf = '\r', true
-		case '\r':
+		} else {
 			next, err := n.r.Peek(1)
 			if err != nil && !errors.Is(err, io.EOF) {
 				return count, err

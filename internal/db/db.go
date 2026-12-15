@@ -7,6 +7,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net"
@@ -27,7 +28,7 @@ func Open(ctx context.Context, databaseURL string, maxConnections int) (*sql.DB,
 	if err != nil {
 		return nil, err
 	}
-	database := sql.OpenDB(connector)
+	database := sql.OpenDB(readCommitted{connector})
 	database.SetMaxOpenConns(maxConnections)
 	database.SetMaxIdleConns(maxConnections / 2)
 	database.SetConnMaxLifetime(5 * time.Minute)
@@ -38,6 +39,26 @@ func Open(ctx context.Context, databaseURL string, maxConnections int) (*sql.DB,
 		return nil, fmt.Errorf("database: %w", err)
 	}
 	return database, nil
+}
+
+// readCommitted sets the isolation level of every connection. The store locks the row of an
+// account before it reads what it changes, so it needs to see what was committed up to then.
+// With the default, REPEATABLE READ, MariaDB 11.6 and newer instead break off a transaction
+// that locks a row somebody else changed since it began.
+type readCommitted struct{ driver.Connector }
+
+func (c readCommitted) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// A statement and not a parameter of the connection: the variable has another name in
+	// MariaDB 10.11 than in MySQL.
+	if _, err := conn.(driver.ExecerContext).ExecContext(ctx, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", nil); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // ParseURL turns mysql://user:password@host:port/name into the configuration of the
@@ -74,6 +95,9 @@ func ParseURL(databaseURL string) (*mysql.Config, error) {
 	cfg.ParseTime = true
 	cfg.Loc = time.UTC
 	cfg.Collation = "utf8mb4_bin"
+	// One round trip for a statement instead of three. The driver escapes the values, which
+	// is safe in UTF-8.
+	cfg.InterpolateParams = true
 	cfg.Params = map[string]string{
 		"time_zone": "'+00:00'",
 		// Whatever the server's default: a value that does not fit is an error.
@@ -85,9 +109,13 @@ func ParseURL(databaseURL string) (*mysql.Config, error) {
 // IsDuplicate tells whether err is a violation of a unique key.
 func IsDuplicate(err error) bool { return isError(err, 1062) }
 
-// IsDeadlock tells whether err means that the database rolled the transaction back to let
-// another one go first, and that it can be run again.
-func IsDeadlock(err error) bool { return isError(err, 1213) }
+// IsConflict tells whether err means that the database broke off the transaction because of
+// another one, and that it can be run again: a deadlock, or a row that changed meanwhile.
+func IsConflict(err error) bool { return isError(err, 1213) || isError(err, 1020) }
+
+// IsReferenced tells whether err means that a row was not deleted because another table
+// refers to it.
+func IsReferenced(err error) bool { return isError(err, 1451) }
 
 func isError(err error, number uint16) bool {
 	var e *mysql.MySQLError

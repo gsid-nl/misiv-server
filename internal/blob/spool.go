@@ -7,11 +7,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"hash"
 	"io"
 	"os"
-	"path/filepath"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // spoolMemory is how much of a message stays in memory; a larger one goes to a file.
@@ -37,7 +37,7 @@ func NewSpooler(dir string) (*Spooler, error) {
 
 // New starts an empty spool that takes at most limit bytes.
 func (s *Spooler) New(limit int64) *Spool {
-	return &Spool{dir: s.dir, limit: limit, hash: sha256.New()}
+	return &Spool{dir: s.dir, limit: limit}
 }
 
 // Spool is one message: written once from start to end, then read as often as needed.
@@ -45,25 +45,39 @@ func (s *Spooler) New(limit int64) *Spool {
 type Spool struct {
 	dir    string
 	limit  int64
-	hash   hash.Hash
 	size   int64
 	memory []byte
 	file   *os.File
+	ref    *Ref
+}
+
+// unnamed makes a file without a name, so it is gone when it is closed, also when the
+// server is killed. Disk can still give it one, unless the file system does not know such
+// files and it had a name before.
+func unnamed(dir string) (*os.File, error) {
+	if f, err := os.OpenFile(dir, unix.O_TMPFILE|os.O_RDWR, 0o600); err == nil {
+		return f, nil
+	}
+	f, err := os.CreateTemp(dir, "message-")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // Write adds bytes, or returns ErrTooLarge and adds nothing.
 func (s *Spool) Write(p []byte) (int, error) {
+	s.ref = nil
 	if s.size+int64(len(p)) > s.limit {
 		return 0, ErrTooLarge
 	}
 	if s.file == nil && s.size+int64(len(p)) > spoolMemory {
-		f, err := os.CreateTemp(s.dir, "message-")
+		f, err := unnamed(s.dir)
 		if err != nil {
-			return 0, err
-		}
-		// Without a name it is gone when it is closed, also when the server is killed.
-		if err := os.Remove(filepath.Clean(f.Name())); err != nil {
-			f.Close()
 			return 0, err
 		}
 		if _, err := f.Write(s.memory); err != nil {
@@ -79,15 +93,27 @@ func (s *Spool) Write(p []byte) (int, error) {
 	} else {
 		s.memory = append(s.memory, p...)
 	}
-	s.hash.Write(p)
 	s.size += int64(len(p))
 	return len(p), nil
 }
 
-// Ref is the hash and the size of what was written.
-func (s *Spool) Ref() Ref {
-	return Ref{ID: ID(s.hash.Sum(nil)), Size: s.size}
+// Size is how many bytes were written.
+func (s *Spool) Size() int64 { return s.size }
+
+// Ref gives the hash and the size of what was written. The first time it reads all of it.
+func (s *Spool) Ref() (Ref, error) {
+	if s.ref == nil {
+		h := sha256.New()
+		if _, err := io.Copy(h, s.Reader()); err != nil {
+			return Ref{}, err
+		}
+		s.ref = &Ref{ID: ID(h.Sum(nil)), Size: s.size}
+	}
+	return *s.ref, nil
 }
+
+// Bytes gives the message when it is small enough to be in memory.
+func (s *Spool) Bytes() (data []byte, ok bool) { return s.memory, s.file == nil }
 
 // Reader reads the message from its start. Several readers can be in use together.
 func (s *Spool) Reader() *io.SectionReader {

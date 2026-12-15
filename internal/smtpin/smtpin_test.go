@@ -6,6 +6,7 @@ package smtpin
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/textproto"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -34,16 +36,17 @@ type brokenDisk struct {
 	err error
 }
 
-func (b *brokenDisk) Put(ctx context.Context, id blob.ID, r io.Reader) error {
+func (b *brokenDisk) Put(ctx context.Context, content *blob.Spool) error {
 	if b.err != nil {
 		return b.err
 	}
-	return b.Store.Put(ctx, id, r)
+	return b.Store.Put(ctx, content)
 }
 
 type fixture struct {
 	t          *testing.T
 	store      *store.Store
+	db         *sql.DB
 	disk       *brokenDisk
 	dns        testdns.Records
 	addr       string
@@ -63,8 +66,8 @@ func newFixture(t *testing.T, change func(*Options)) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, disk: &brokenDisk{Store: disk}, dns: testdns.Records{}, stopped: make(chan error, 1)}
-	f.store = store.New(testdb.New(t), f.disk, changes.NewHub())
+	f := &fixture{t: t, db: testdb.New(t), disk: &brokenDisk{Store: disk}, dns: testdns.Records{}, stopped: make(chan error, 1)}
+	f.store = store.New(f.db, f.disk, changes.NewHub())
 	if err := f.store.AddDomain(ctx, "example.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -197,28 +200,17 @@ func TestReceive(t *testing.T) {
 		"Authentication-Results: mx.example.net; spf=pass\r\n"+hello+"..a dot\r\n",
 		"250", "Ada@Example.com", "grace+news@example.com", "ada+x@example.com")
 
+	// All of it: the recipients do not learn about each other, the Return-Path and the results
+	// that claim to be ours are gone, and those of another server are still there.
+	want := regexp.MustCompile("^" + regexp.QuoteMeta("Return-Path: <ada@example.org>\r\n"+
+		"Authentication-Results: mx.example.com;\r\n\tspf=pass smtp.mailfrom=example.org;\r\n"+
+		"\tdkim=none;\r\n\tdmarc=pass header.from=example.org\r\n"+
+		"Received: from mail.example.org ([127.0.0.1])\r\n\tby mx.example.com with ESMTP id ") +
+		`[0-9A-Za-z_-]+;\r\n\t\w{3}, \d{1,2} \w{3} \d{4} \d\d:\d\d:\d\d [+-]\d{4}\r\n` +
+		regexp.QuoteMeta("Authentication-Results: mx.example.net; spf=pass\r\n"+hello+".a dot\r\n") + "$")
 	for _, account := range []uint64{f.ada, f.grace} {
-		list := f.messages(account, store.RoleInbox)
-		if len(list) != 1 {
-			t.Fatalf("%d messages", len(list))
-		}
-		top, rest, _ := strings.Cut(list[0], "Received: ")
-		if want := "Return-Path: <ada@example.org>\r\nAuthentication-Results: mx.example.com;\r\n\tspf=pass smtp.mailfrom=example.org;\r\n" +
-			"\tdkim=none;\r\n\tdmarc=pass header.from=example.org\r\n"; top != want {
-			t.Errorf("at the top:\n%s", top)
-		}
-		received, message, _ := strings.Cut(rest, " +0")
-		if !strings.HasPrefix(received, "from mail.example.org ([127.0.0.1])\r\n\tby mx.example.com with ESMTP id ") {
-			received, message, _ = strings.Cut(rest, "\r\nAuth")
-			if !strings.HasPrefix(received, "from mail.example.org ([127.0.0.1])\r\n\tby mx.example.com with ESMTP id ") {
-				t.Errorf("received: %s", received)
-			}
-		}
-		if strings.Contains(received, "grace") || strings.Contains(received, "ada+x") {
-			t.Errorf("the recipients learn about each other: %s", received)
-		}
-		if !strings.HasSuffix(message, "entication-Results: mx.example.net; spf=pass\r\n"+hello+".a dot\r\n") || strings.Contains(list[0], "fake@") || strings.Contains(list[0], "(c)") {
-			t.Errorf("the message: %q", list[0])
+		if list := f.messages(account, store.RoleInbox); len(list) != 1 || !want.MatchString(list[0]) {
+			t.Errorf("got %q", list)
 		}
 	}
 
@@ -322,11 +314,22 @@ func TestSmuggling(t *testing.T) {
 func TestStorageFails(t *testing.T) {
 	f := newFixture(t, nil)
 	c := f.connect()
+	large := hello + strings.Repeat("a line of text\r\n", 20_000)
 	f.disk.err = errors.New("no space left on device")
-	c.send(hello, "451 4.3.0", "ada@example.com")
+	c.send(large, "451 4.3.0", "ada@example.com")
 	f.disk.err = nil
+	c.send(large, "250", "ada@example.com")
+
+	// A small one goes to the disk later, so there the database has to fail.
+	if _, err := f.db.Exec("RENAME TABLE pending_blobs TO away"); err != nil {
+		t.Fatal(err)
+	}
+	c.send(hello, "451 4.3.0", "ada@example.com")
+	if _, err := f.db.Exec("RENAME TABLE away TO pending_blobs"); err != nil {
+		t.Fatal(err)
+	}
 	c.send(hello, "250", "ada@example.com")
-	if n := len(f.messages(f.ada, store.RoleInbox)); n != 1 {
+	if n := len(f.messages(f.ada, store.RoleInbox)); n != 2 {
 		t.Errorf("%d messages", n)
 	}
 }

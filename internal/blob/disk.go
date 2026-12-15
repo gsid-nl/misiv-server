@@ -5,6 +5,7 @@ package blob
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -13,23 +14,33 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// Disk is a Store in a directory of a local disk: ab/cd/abcd... for every blob, and tmp/
-// for the ones being written.
+// Disk is a Store in a directory of a local disk: ab/abcd... for every blob, and tmp/ for
+// the ones being written.
 type Disk struct {
 	dir string
 }
 
-// NewDisk opens the store in dir and makes the directory when it is not there. Files that
-// a server that stopped left half written in tmp/ are removed.
+// NewDisk opens the store in dir and makes its directories when they are not there. Files
+// that a server that stopped left half written in tmp/ are removed.
 func NewDisk(dir string) (*Disk, error) {
 	d := &Disk{dir: dir}
 	if err := os.MkdirAll(d.tmp(), 0o700); err != nil {
 		return nil, err
 	}
-	if err := syncDir(dir); err != nil {
-		return nil, err
+	// All at once and synced here, so Put never has to make and sync one.
+	for i := range 256 {
+		if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("%02x", i)), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+	}
+	for _, name := range []string{dir, filepath.Dir(dir)} {
+		if err := syncDir(name); err != nil {
+			return nil, err
+		}
 	}
 	return d, removeOld(d.tmp(), 24*time.Hour)
 }
@@ -38,60 +49,174 @@ func (d *Disk) tmp() string { return filepath.Join(d.dir, "tmp") }
 
 func (d *Disk) path(id ID) string {
 	name := id.String()
-	return filepath.Join(d.dir, name[:2], name[2:4], name)
+	return filepath.Join(d.dir, name[:2], name)
 }
 
-// Put writes to tmp/ first and renames, so a file under its own name is always complete.
-func (d *Disk) Put(ctx context.Context, id ID, r io.Reader) error {
-	path := d.path(id)
-	if _, err := os.Stat(path); err == nil {
-		// The server that wrote it may have stopped between the rename and the sync.
-		return syncDir(filepath.Dir(path))
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	f, err := os.CreateTemp(d.tmp(), "put-")
+// Put gives the file its own name before the sync, not after it: the file and its name then
+// get to the disk in one write. So after a power failure a file can be there without all of
+// its bytes, and Put never trusts one it finds.
+func (d *Disk) Put(ctx context.Context, content *Spool) error {
+	ref, err := content.Ref()
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, hash), &contextReader{ctx, r}); err != nil {
+	path := d.path(ref.ID)
+	if ok, err := d.keep(ctx, path, ref.ID); ok || err != nil {
 		return err
 	}
-	if ID(hash.Sum(nil)) != id {
-		return ErrCorrupt
+	f, name, err := d.temporary(ctx, content)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	defer os.Remove(name)
+	err = os.Link(name, path)
+	exists := errors.Is(err, fs.ErrExist)
+	if err != nil && !exists {
+		return err
 	}
 	if err := f.Sync(); err != nil {
+		// Linux reports this once, and then believes that the bytes are on the disk.
+		if ours, _ := f.Stat(); !exists {
+			if there, err := os.Stat(path); err == nil && os.SameFile(ours, there) {
+				os.Remove(path)
+			}
+		}
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := d.makeDirs(path); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
+	if exists {
+		// Somebody else was first, or it is a broken one: this one is complete and synced.
+		if err := os.Rename(name, path); err != nil {
+			return err
+		}
 	}
 	return syncDir(filepath.Dir(path))
 }
 
-// makeDirs makes ab/ and ab/cd/ for a path, and syncs the directories above them: without
-// that a power failure can take a new directory away with the file in it.
-func (d *Disk) makeDirs(path string) error {
-	second := filepath.Dir(path)
-	first := filepath.Dir(second)
-	for _, dir := range []string{first, second} {
-		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+// temporary gives the content a name in tmp/: the file of the spool itself when it has one
+// on the same file system, and otherwise a copy.
+func (d *Disk) temporary(ctx context.Context, content *Spool) (*os.File, string, error) {
+	if content.file != nil {
+		name := filepath.Join(d.tmp(), "put-"+rand.Text())
+		if err := link(content.file, name); err == nil {
+			f, err := os.Open(name)
+			if err != nil {
+				os.Remove(name)
+			}
+			return f, name, err
+		}
+	}
+	f, err := os.CreateTemp(d.tmp(), "put-")
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := io.Copy(f, &contextReader{ctx, content.Reader()}); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, "", err
+	}
+	return f, f.Name(), nil
+}
+
+// link gives an open file that has no name a name.
+func link(f *os.File, name string) error {
+	return unix.Linkat(unix.AT_FDCWD, fmt.Sprintf("/proc/self/fd/%d", f.Fd()), unix.AT_FDCWD, name, unix.AT_SYMLINK_FOLLOW)
+}
+
+// keep tells whether a blob is there already with the right bytes, and syncs it then.
+func (d *Disk) keep(ctx context.Context, path string, id ID) (bool, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, &contextReader{ctx, f}); err != nil {
+		return false, err
+	}
+	if ID(hash.Sum(nil)) != id {
+		return false, nil
+	}
+	if err := f.Sync(); err != nil {
+		return false, err
+	}
+	return true, syncDir(filepath.Dir(path))
+}
+
+// List gives the blobs whose ID starts with first.
+func (d *Disk) List(ctx context.Context, first byte) ([]Ref, error) {
+	entries, err := os.ReadDir(filepath.Join(d.dir, fmt.Sprintf("%02x", first)))
+	if err != nil {
+		return nil, err
+	}
+	var list []Ref
+	for _, entry := range entries {
+		id, err := ParseID(entry.Name())
+		if err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, Ref{ID: id, Size: info.Size()})
+	}
+	return list, ctx.Err()
+}
+
+// PutAll does what Put does, but waits for the disk twice for all blobs together, where Put
+// waits twice for each: it syncs the whole file system.
+func (d *Disk) PutAll(ctx context.Context, blobs []Blob) (err error) {
+	written := map[string]string{} // from the name in tmp/ to the own name
+	defer func() {
+		if err != nil {
+			for name := range written {
+				os.Remove(name)
+			}
+		}
+	}()
+	for _, b := range blobs {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := syncDir(filepath.Dir(dir)); err != nil {
+		if sha256.Sum256(b.Data) != b.ID {
+			return ErrCorrupt
+		}
+		f, err := os.CreateTemp(d.tmp(), "put-")
+		if err != nil {
+			return err
+		}
+		written[f.Name()] = d.path(b.ID)
+		_, err = f.Write(b.Data)
+		if err := errors.Join(err, f.Close()); err != nil {
 			return err
 		}
 	}
-	return nil
+	if err := d.syncAll(); err != nil {
+		return err
+	}
+	for name, path := range written {
+		if err := os.Rename(name, path); err != nil {
+			return err
+		}
+	}
+	return d.syncAll()
+}
+
+// syncAll syncs the file system the store is on. Since Linux 5.8 it reports a write that
+// failed.
+func (d *Disk) syncAll() error {
+	f, err := os.Open(d.dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(unix.Syncfs(int(f.Fd())), f.Close())
 }
 
 func (d *Disk) Open(_ context.Context, id ID) (File, error) {
