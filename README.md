@@ -3,7 +3,7 @@
 An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
 Status: early development. It receives mail for its own domains and stores it, after checking
-SPF, DKIM, DMARC and ARC. There is no way to read that mail yet (JMAP is next), and it does not send.
+SPF, DKIM, DMARC and ARC, and a JMAP client can read it. It does not change or send mail yet.
 
 ## Why
 
@@ -49,6 +49,7 @@ export MISIV_DATABASE_URL=mysql://misiv:secret@127.0.0.1:3306/misiv
 export MISIV_DATA_DIR=$HOME/misiv-data
 export MISIV_HOSTNAME=mail.example.com
 export MISIV_SMTP_LISTEN=127.0.0.1:2525
+export MISIV_JMAP_LISTEN=127.0.0.1:8080
 go run ./cmd/misiv-server domain:add example.com
 go run ./cmd/misiv-server account:add ada@example.com "Ada Lovelace"
 go run ./cmd/misiv-server serve
@@ -62,11 +63,12 @@ go run ./cmd/misiv-server serve
 | `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |
 | `MISIV_SMTP_MAX_CONNECTIONS`, `MISIV_SMTP_MAX_CONNECTIONS_PER_IP` | `1000`, `50` | connections from other servers at one time |
+| `MISIV_JMAP_LISTEN` | `:443` | where mail clients connect with JMAP. It uses the certificate below; on an address of this machine only, such as `127.0.0.1:8080`, it speaks plain HTTP for a reverse proxy, which must pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto` on |
 | `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | files in PEM, read again when they change; without them mail comes in unencrypted |
 | `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |
 | `MISIV_TRUSTED_ARC_SEALERS` | | domains of forwarders to believe, such as `google.com`, separated by commas: a message that fails DMARC because they forwarded it is accepted when they say it passed before (ARC) |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
-| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `worker`) |
+| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `jmap`, `worker`) |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:
@@ -77,6 +79,10 @@ mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. Th
 write to the disk for a message, and less when many come in together. So leave
 `innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
 one of the messages. `bench/run.sh` measures receiving, and compares it with Postfix and Dovecot.
+
+A JMAP client needs the name of the server, the address of the account and its password; it
+starts at `https://mail.example.com/.well-known/jmap`. With a DNS record
+`_jmap._tcp.example.com. SRV 0 1 443 mail.example.com.` the address and the password are enough.
 
 What it refuses, besides unknown addresses and full mailboxes: a message that fails DMARC when
 the domain in From asks for that (`p=reject`; with `p=quarantine` it goes to Junk), one without

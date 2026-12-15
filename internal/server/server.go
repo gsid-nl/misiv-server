@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,11 +19,13 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
+	"github.com/gsid-nl/misiv-server/internal/jmap"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -49,6 +52,7 @@ type role struct {
 
 var roles = []role{
 	{"smtp-in", startSMTPIn},
+	{"jmap", startJMAP},
 	{"worker", func(s *Server) (func(context.Context) error, error) {
 		return func(ctx context.Context) error { return worker.Run(ctx, s.Store, s.log) }, nil
 	}},
@@ -77,6 +81,31 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 		return nil, err
 	}
 	return func(ctx context.Context) error { return smtpin.Serve(ctx, listener, options) }, nil
+}
+
+func startJMAP(s *Server) (func(context.Context) error, error) {
+	listener, err := net.Listen("tcp", s.config.JMAPListen)
+	if err != nil {
+		return nil, err
+	}
+	log := s.log.With("role", "jmap")
+	var encryption *tls.Config
+	if addr, ok := listener.Addr().(*net.TCPAddr); ok && addr.IP.IsLoopback() {
+		log.Info("only for this machine, so without encryption: put a reverse proxy in front of it", "address", addr.String())
+	} else if s.config.TLSCertificate == "" {
+		return nil, errors.Join(errors.New("MISIV_TLS_CERTIFICATE is not set, and passwords are not read without encryption: "+
+			"set it, or make MISIV_JMAP_LISTEN an address of this machine only, for a reverse proxy"), listener.Close())
+	} else if encryption, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+		return nil, errors.Join(err, listener.Close())
+	}
+	spooler, err := blob.NewSpooler(filepath.Join(s.config.DataDir, "spool"))
+	if err != nil {
+		return nil, errors.Join(err, listener.Close())
+	}
+	handler := jmap.New(jmap.Options{
+		Store: s.Store, Hub: s.Hub, Auth: auth.New(s.Store, log), Spooler: spooler, MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
+	})
+	return func(ctx context.Context) error { return jmap.Serve(ctx, listener, encryption, handler) }, nil
 }
 
 // Open connects to the database, brings its schema up to date and opens the messages.

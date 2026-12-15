@@ -433,10 +433,18 @@ func hasKeyword(table, keyword string) (string, any) {
 
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
 
-// searchWords gives the words of a search as patterns for LIKE. What is in quotes is one
-// word.
+// searchWords gives the words of a search as patterns for LIKE.
 func searchWords(text string) []string {
-	var patterns []string
+	words := SearchWords(text)
+	for i, word := range words {
+		words[i] = "%" + escapeLike(searchText(word, 200)) + "%"
+	}
+	return words
+}
+
+// SearchWords gives the words that Query looks for. What is in quotes is one word.
+func SearchWords(text string) []string {
+	var list []string
 	for i, part := range strings.Split(text, `"`) {
 		words := strings.Fields(part)
 		if i%2 == 1 {
@@ -444,11 +452,11 @@ func searchWords(text string) []string {
 		}
 		for _, word := range words {
 			if word != "" {
-				patterns = append(patterns, "%"+escapeLike(searchText(word, 200))+"%")
+				list = append(list, word)
 			}
 		}
 	}
-	return patterns
+	return list
 }
 
 func (q *query) order(sort []SortKey) (string, error) {

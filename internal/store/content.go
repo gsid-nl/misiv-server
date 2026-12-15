@@ -44,10 +44,11 @@ func addressText(list []message.Address) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		if a.Name != "" {
-			b.WriteString(a.Name + " ")
+		if a.Name == "" {
+			b.WriteString(a.Email)
+		} else {
+			b.WriteString(a.Name + " <" + a.Email + ">")
 		}
-		b.WriteString("<" + a.Email + ">")
 	}
 	return b.String()
 }

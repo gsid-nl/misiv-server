@@ -41,6 +41,9 @@ type Config struct {
 	// SMTPMaxConnections and SMTPMaxConnectionsPerIP bound the connections from other
 	// servers at one time.
 	SMTPMaxConnections, SMTPMaxConnectionsPerIP int
+	// JMAPListen is the address for mail clients over HTTP: with TLS, unless it is only for
+	// this machine, where a reverse proxy does that.
+	JMAPListen string
 	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS.
 	TLSCertificate, TLSKey string
 	// MaxMessageBytes is the size of the largest message that is accepted.
@@ -64,6 +67,7 @@ const (
 	smtpListen             = "MISIV_SMTP_LISTEN"
 	smtpMaxConnections     = "MISIV_SMTP_MAX_CONNECTIONS"
 	smtpMaxPerIP           = "MISIV_SMTP_MAX_CONNECTIONS_PER_IP"
+	jmapListen             = "MISIV_JMAP_LISTEN"
 	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
 	tlsKey                 = "MISIV_TLS_KEY"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
@@ -81,6 +85,7 @@ var defaults = map[string]string{
 	smtpListen:             ":25",
 	smtpMaxConnections:     "1000",
 	smtpMaxPerIP:           "50",
+	jmapListen:             ":443",
 	tlsCertificate:         "",
 	tlsKey:                 "",
 	maxMessageMB:           "50",
@@ -157,6 +162,7 @@ func parse(values map[string]string) (Config, error) {
 		HTTPListen:  values[httpListen],
 		Hostname:    values[hostname],
 		SMTPListen:  values[smtpListen],
+		JMAPListen:  values[jmapListen],
 
 		TLSCertificate: values[tlsCertificate],
 		TLSKey:         values[tlsKey],

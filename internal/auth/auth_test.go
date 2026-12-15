@@ -1,0 +1,96 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testdb"
+)
+
+func TestLogin(t *testing.T) {
+	database := testdb.New(t)
+	blobs, err := blob.NewDisk(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(database, blobs, changes.NewHub())
+	ctx := context.Background()
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name, hash string) uint64 {
+		id, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: name, Domain: "example.com"}, PasswordHash: hash})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	ada := add("ada", password.Hash("correct horse"))
+	add("none", "")
+	a := New(s, slog.New(slog.DiscardHandler))
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	home, elsewhere := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")
+	login := func(from netip.Addr, username, pw string, want error) {
+		t.Helper()
+		user, err := a.Login(ctx, from, username, pw)
+		if !errors.Is(err, want) || err == nil && user.Account != ada {
+			t.Errorf("%s with %q: %+v, %v; want %v", username, pw, user, err, want)
+		}
+	}
+
+	login(home, "Ada@Example.com", "correct horse", nil)
+	login(home, "ada@example.com", "battery staple", ErrWrong)
+	login(home, "nobody@example.com", "correct horse", ErrWrong)
+	login(home, "not an address", "", ErrWrong)
+	login(home, "none@example.com", "", ErrWrong)
+	// The same mistake again and again is one.
+	for range 50 {
+		login(home, "ada@example.com", "battery staple", ErrWrong)
+	}
+	for i := range maxFailures - 4 {
+		login(netip.MustParseAddr(fmt.Sprintf("2001:db8::%d", i+2)), "ada@example.com", fmt.Sprint("guess ", i), ErrWrong)
+	}
+	login(home, "ada@example.com", "another guess", ErrTooMany)
+	login(elsewhere, "ada@example.com", "another guess", ErrWrong)
+	login(home, "ada@example.com", "correct horse", nil) // was right before
+	now = now.Add(failureWindow)
+	login(home, "ada@example.com", "a guess later", ErrWrong)
+
+	if _, err := database.Exec("UPDATE accounts SET password_hash = ? WHERE id = ?", password.Hash("battery staple"), ada); err != nil {
+		t.Fatal(err)
+	}
+	login(home, "ada@example.com", "correct horse", ErrWrong)
+	login(home, "ada@example.com", "battery staple", nil)
+
+	var group sync.WaitGroup
+	for i := range 50 {
+		group.Go(func() {
+			if _, err := a.Login(ctx, elsewhere, "ada@example.com", []string{"battery staple", "wrong"}[i%2]); (err == nil) != (i%2 == 0) {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	for range 3 {
+		now = now.Add(cacheTime)
+		login(home, "ada@example.com", "battery staple", nil)
+	}
+	if len(a.older)+len(a.answers) > 2 {
+		t.Errorf("%d answers are kept", len(a.older)+len(a.answers))
+	}
+}

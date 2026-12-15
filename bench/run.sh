@@ -38,7 +38,7 @@ else
   wait_for docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -e 'SELECT 1'
   ADDR=127.0.0.1:2526
   export MISIV_DATABASE_URL=mysql://root:bench@127.0.0.1:33063/misiv MISIV_DATA_DIR=$TMP/data MISIV_HOSTNAME=mx.example.com
-  export MISIV_SMTP_LISTEN=$ADDR MISIV_HTTP_LISTEN=127.0.0.1:8099 MISIV_LOG_LEVEL=${BENCH_LOG_LEVEL:-info}
+  export MISIV_SMTP_LISTEN=$ADDR MISIV_JMAP_LISTEN=127.0.0.1:8098 MISIV_HTTP_LISTEN=127.0.0.1:8099 MISIV_LOG_LEVEL=${BENCH_LOG_LEVEL:-info}
   export MISIV_SMTP_MAX_CONNECTIONS_PER_IP=1000
   "$TMP/misiv-server" domain:add example.com 2>/dev/null
   seq 0 99 | xargs -P 8 -I{} sh -c "echo testtest | '$TMP/misiv-server' account:add u{}@example.com"

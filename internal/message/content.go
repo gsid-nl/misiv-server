@@ -224,6 +224,16 @@ func (p *parser) header() (h Header, d delimiter, done bool) {
 	return h, p.end(), true
 }
 
+// ParseHeader reads a header as Parse does: a line that is no field is skipped.
+func ParseHeader(r io.Reader) (Header, error) {
+	p := &parser{r: bufio.NewReaderSize(r, 64<<10), atStart: true}
+	h, _, _ := p.header()
+	if p.err != nil && !errors.Is(p.err, io.EOF) {
+		return nil, p.err
+	}
+	return h, nil
+}
+
 // message reads a message: the outer one, or one in a part.
 func (p *parser) message(depth int) (*Content, delimiter) {
 	c := &Content{}
