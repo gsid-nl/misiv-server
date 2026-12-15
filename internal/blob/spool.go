@@ -48,7 +48,9 @@ type Spool struct {
 	size   int64
 	memory []byte
 	file   *os.File
-	ref    *Ref
+	// started is how much of the file is on its way to the disk.
+	started int64
+	ref     *Ref
 }
 
 // unnamed makes a file without a name, so it is gone when it is closed, also when the
@@ -111,6 +113,12 @@ func (s *Spool) Write(p []byte) (int, error) {
 		s.memory = append(s.memory, p...)
 	}
 	s.size += int64(len(p))
+	if s.file != nil && s.size-s.started >= spoolMemory {
+		// Nearly every message is kept, so the disk can begin while the rest comes in. Whoever
+		// syncs the file waits for it, and hears of errors.
+		unix.SyncFileRange(int(s.file.Fd()), s.started, s.size-s.started, unix.SYNC_FILE_RANGE_WRITE)
+		s.started = s.size
+	}
 	return len(p), nil
 }
 

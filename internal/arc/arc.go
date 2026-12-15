@@ -459,10 +459,49 @@ type bodyWriter struct {
 	out     []byte
 	lines   int  // line ends that are not written yet
 	space   bool // a space that is not written yet
+	inLine  bool // the last part stopped in a line
 	content bool
 }
 
 func (w *bodyWriter) Write(p []byte) (int, error) {
+	size := len(p)
+	// A line that is whole here and needs no change goes at once. That is nearly all of them.
+	for {
+		n := bytes.IndexByte(p, '\n') + 1
+		if n == 0 || w.inLine {
+			// The rest of a line that started in an earlier part, or the start of one.
+			if n == 0 {
+				n = len(p)
+			}
+			w.bytes(p[:n])
+		} else if line := bytes.TrimSuffix(p[:n-1], []byte("\r")); len(line) == 0 {
+			w.lines++
+		} else if !w.relaxed || line[len(line)-1] != ' ' && bytes.IndexByte(line, '\t') < 0 && !bytes.Contains(line, []byte("  ")) {
+			w.ends()
+			w.out = append(w.out, line...)
+			w.content = true
+			w.lines = 1
+		} else {
+			w.bytes(p[:n])
+		}
+		if len(w.out) > 8<<10 {
+			w.flush()
+		}
+		if p = p[n:]; len(p) == 0 {
+			return size, nil
+		}
+	}
+}
+
+// ends writes the line ends from before something that is not one.
+func (w *bodyWriter) ends() {
+	for ; w.lines > 0; w.lines-- {
+		w.out = append(w.out, '\r', '\n')
+	}
+}
+
+// bytes takes a part of a line, at most up to its end.
+func (w *bodyWriter) bytes(p []byte) {
 	for _, c := range p {
 		switch {
 		case c == '\r':
@@ -473,9 +512,7 @@ func (w *bodyWriter) Write(p []byte) (int, error) {
 		case w.relaxed && (c == ' ' || c == '\t'):
 			w.space = true
 		default:
-			for ; w.lines > 0; w.lines-- {
-				w.out = append(w.out, '\r', '\n')
-			}
+			w.ends()
 			if w.space {
 				w.out = append(w.out, ' ')
 				w.space = false
@@ -483,11 +520,10 @@ func (w *bodyWriter) Write(p []byte) (int, error) {
 			w.out = append(w.out, c)
 			w.content = true
 		}
-		if len(w.out) > 4<<10 {
-			w.flush()
-		}
 	}
-	return len(p), nil
+	if len(p) > 0 {
+		w.inLine = p[len(p)-1] != '\n'
+	}
 }
 
 func (w *bodyWriter) flush() {
