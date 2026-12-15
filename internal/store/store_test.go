@@ -1,0 +1,520 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/testdb"
+)
+
+type fixture struct {
+	*Store
+	t       *testing.T
+	ctx     context.Context
+	spooler *blob.Spooler
+	account uint64
+	inbox   uint64
+	clock   time.Time
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{Store: New(testdb.New(t), disk, changes.NewHub()), t: t, ctx: context.Background(), spooler: spooler}
+	f.clock = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	f.now = func() time.Time { return f.clock }
+	if err := f.AddDomain(f.ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	f.account = f.addAccount("ada@example.com", 0)
+	f.inbox = f.mailbox(f.account, RoleInbox)
+	return f
+}
+
+func (f *fixture) addAccount(addr string, quota int64) uint64 {
+	f.t.Helper()
+	a, err := address.Parse(addr)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	id, err := f.AddAccount(f.ctx, NewAccount{Address: a, Quota: quota})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *fixture) mailbox(account uint64, role string) uint64 {
+	f.t.Helper()
+	id, err := f.MailboxByRole(f.ctx, account, role)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *fixture) put(body string) blob.Ref {
+	f.t.Helper()
+	spool := f.spooler.New(1 << 20)
+	defer spool.Close()
+	if _, err := io.WriteString(spool, body); err != nil {
+		f.t.Fatal(err)
+	}
+	ref, err := f.PutBlob(f.ctx, spool)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return ref
+}
+
+func (f *fixture) add(account uint64, ref blob.Ref, mailboxes ...uint64) uint64 {
+	f.t.Helper()
+	id, err := f.AddMessage(f.ctx, account, NewMessage{Blob: ref, Mailboxes: mailboxes, ReceivedAt: f.clock})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *fixture) list(account, mailbox uint64) []MailboxMessage {
+	f.t.Helper()
+	list, err := f.MailboxMessages(f.ctx, account, mailbox, 0, 1000)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return list
+}
+
+func (f *fixture) usage(account uint64) (used int64, modseq uint64) {
+	f.t.Helper()
+	used, _, modseq, err := f.Usage(f.ctx, account)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return used, modseq
+}
+
+func TestAccounts(t *testing.T) {
+	f := newFixture(t)
+	if err := f.AddDomain(f.ctx, "example.com"); !errors.Is(err, ErrExists) {
+		t.Errorf("the same domain: %v", err)
+	}
+	ada, _ := address.Parse("ada@example.com")
+	if _, err := f.AddAccount(f.ctx, NewAccount{Address: ada}); !errors.Is(err, ErrExists) {
+		t.Errorf("the same address: %v", err)
+	}
+	other, _ := address.Parse("ada@example.org")
+	if _, err := f.AddAccount(f.ctx, NewAccount{Address: other}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a domain that is not ours: %v", err)
+	}
+	alias, _ := address.Parse("Lovelace@example.com")
+	if err := f.AddAddress(f.ctx, f.account, alias); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.FindAccount(f.ctx, alias); err != nil || got != f.account {
+		t.Errorf("the alias is of account %d, %v; want %d", got, err, f.account)
+	}
+	if _, err := f.FindAccount(f.ctx, other); !errors.Is(err, ErrNotFound) {
+		t.Errorf("an unknown address: %v", err)
+	}
+}
+
+func TestMailboxes(t *testing.T) {
+	f := newFixture(t)
+	work, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Name: "Work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same name is free below another mailbox, and taken next to it.
+	if _, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Name: "Work", Parent: work}); err != nil {
+		t.Error(err)
+	}
+	if _, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Name: "Work"}); !errors.Is(err, ErrExists) {
+		t.Errorf("the same name: %v", err)
+	}
+	other := f.addAccount("grace@example.com", 0)
+	if _, err := f.AddMailbox(f.ctx, other, NewMailbox{Name: "Work", Parent: work}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("below a mailbox of another account: %v", err)
+	}
+	for _, name := range []string{"", " x", "a/b", "a\nb", "\xff", strings.Repeat("x", 256)} {
+		if _, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Name: name}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("name %q: %v", name, err)
+		}
+	}
+	list, err := f.Mailboxes(f.ctx, f.account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != len(defaultMailboxes)+2 {
+		t.Errorf("%d mailboxes", len(list))
+	}
+	seen := map[uint32]bool{}
+	for _, m := range list {
+		if m.UIDValidity == 0 || seen[m.UIDValidity] || m.UIDNext != 1 {
+			t.Errorf("mailbox %s: UIDVALIDITY %d, UIDNEXT %d", m.Name, m.UIDValidity, m.UIDNext)
+		}
+		seen[m.UIDValidity] = true
+	}
+}
+
+func TestAddMessage(t *testing.T) {
+	f := newFixture(t)
+	archive := f.mailbox(f.account, RoleArchive)
+	signal, stop := f.hub.Subscribe(f.account)
+	defer stop()
+
+	const body = "Subject: hello\r\n\r\nhello\r\n"
+	_, before := f.usage(f.account)
+	ref := f.put(body)
+	id, err := f.AddMessage(f.ctx, f.account, NewMessage{
+		Blob: ref, Mailboxes: []uint64{f.inbox, archive, f.inbox}, ReceivedAt: f.clock,
+		Flags: Seen | Flagged, Keywords: []string{"$Forwarded", "work", "$forwarded"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-signal:
+	default:
+		t.Error("no signal")
+	}
+	used, modseq := f.usage(f.account)
+	if used != int64(len(body)) || modseq != before+1 {
+		t.Errorf("used %d bytes, MODSEQ %d after %d", used, modseq, before)
+	}
+	for _, mailbox := range []uint64{f.inbox, archive} {
+		list := f.list(f.account, mailbox)
+		if len(list) != 1 {
+			t.Fatalf("%d messages", len(list))
+		}
+		m := list[0]
+		if m.ID != id || m.UID != 1 || m.Blob != ref || m.Flags != Seen|Flagged || m.ModSeq != modseq ||
+			!m.ReceivedAt.Equal(f.clock) || !slices.Equal(m.Keywords, []string{"$forwarded", "work"}) {
+			t.Errorf("got %+v", m)
+		}
+	}
+	file, err := f.OpenMessage(f.ctx, f.account, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if got, err := io.ReadAll(file); err != nil || string(got) != body {
+		t.Errorf("read back %q, %v", got, err)
+	}
+
+	// What another account has does not exist for this one.
+	other := f.addAccount("grace@example.com", 0)
+	if _, err := f.OpenMessage(f.ctx, other, id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the message of another account: %v", err)
+	}
+	if list := f.list(other, f.inbox); len(list) != 0 {
+		t.Errorf("the mailbox of another account shows %d messages", len(list))
+	}
+	if _, err := f.AddMessage(f.ctx, other, NewMessage{Blob: ref, Mailboxes: []uint64{f.inbox}, ReceivedAt: f.clock}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("into the mailbox of another account: %v", err)
+	}
+	if used, _ := f.usage(other); used != 0 {
+		t.Errorf("a message that was refused takes %d bytes", used)
+	}
+	for _, m := range []NewMessage{
+		{Blob: ref},
+		{Blob: ref, Mailboxes: []uint64{f.inbox}, Flags: 1 << 9},
+		{Blob: ref, Mailboxes: []uint64{f.inbox}, Keywords: []string{"two words"}},
+		{Blob: ref, Mailboxes: []uint64{f.inbox}, Keywords: []string{strings.Repeat("x", 1025)}},
+	} {
+		if _, err := f.AddMessage(f.ctx, f.account, m); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%+v: %v", m, err)
+		}
+	}
+}
+
+func TestQuota(t *testing.T) {
+	f := newFixture(t)
+	account := f.addAccount("grace@example.com", 10)
+	inbox := f.mailbox(account, RoleInbox)
+	f.add(account, f.put("123456"), inbox)
+	_, err := f.AddMessage(f.ctx, account, NewMessage{Blob: f.put("12345"), Mailboxes: []uint64{inbox}})
+	if !errors.Is(err, ErrOverQuota) {
+		t.Errorf("got %v", err)
+	}
+	f.add(account, f.put("1234"), inbox)
+	f.add(account, f.put(""), inbox)
+	if err := f.Expunge(f.ctx, account, inbox, []uint32{1}); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := f.usage(account); used != 4 {
+		t.Errorf("used %d bytes", used)
+	}
+}
+
+// Many connections deliver at once: every message gets a UID and a MODSEQ of its own, and
+// a reader that sees a UID has seen all the ones before it.
+func TestAddMessageConcurrently(t *testing.T) {
+	f := newFixture(t)
+	const senders, each = 8, 15
+	ref := f.put("the same newsletter for everybody")
+	other := f.addAccount("grace@example.com", 0)
+	otherInbox := f.mailbox(other, RoleInbox)
+	_, before := f.usage(f.account)
+
+	done := make(chan struct{})
+	var reader, writers sync.WaitGroup
+	reader.Go(func() {
+		for {
+			list, err := f.MailboxMessages(f.ctx, f.account, f.inbox, 0, 1000)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if n := len(list); n > 0 && list[n-1].UID != uint32(n) {
+				t.Errorf("UID %d is there with %d messages", list[n-1].UID, n)
+				return
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	})
+	for range senders {
+		writers.Go(func() {
+			for range each {
+				for account, inbox := range map[uint64]uint64{f.account: f.inbox, other: otherInbox} {
+					if _, err := f.AddMessage(f.ctx, account, NewMessage{Blob: ref, Mailboxes: []uint64{inbox}, ReceivedAt: f.clock}); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		})
+	}
+	writers.Wait()
+	close(done)
+	reader.Wait()
+
+	list := f.list(f.account, f.inbox)
+	if len(list) != senders*each {
+		t.Fatalf("%d messages", len(list))
+	}
+	for i, m := range list {
+		if m.UID != uint32(i+1) || m.ModSeq != before+uint64(i+1) {
+			t.Fatalf("message %d has UID %d and MODSEQ %d", i, m.UID, m.ModSeq)
+		}
+	}
+}
+
+func TestChangeFlags(t *testing.T) {
+	f := newFixture(t)
+	archive := f.mailbox(f.account, RoleArchive)
+	one, two := f.add(f.account, f.put("one"), f.inbox, archive), f.add(f.account, f.put("two"), f.inbox)
+	_, before := f.usage(f.account)
+
+	change := FlagChange{Add: Seen, AddKeywords: []string{"$Junk"}}
+	if err := f.ChangeFlags(f.ctx, f.account, []uint64{one, 999999}, change); err != nil {
+		t.Fatal(err)
+	}
+	_, after := f.usage(f.account)
+	if after != before+1 {
+		t.Errorf("MODSEQ %d after %d", after, before)
+	}
+	for _, mailbox := range []uint64{f.inbox, archive} {
+		if m := f.list(f.account, mailbox)[0]; m.Flags != Seen || !slices.Equal(m.Keywords, []string{"$junk"}) || m.ModSeq != after {
+			t.Errorf("got %+v", m)
+		}
+	}
+	if m, err := f.Message(f.ctx, f.account, two); err != nil || m.ModSeq >= after || m.Flags != 0 {
+		t.Errorf("the other message: %+v, %v", m, err)
+	}
+
+	// Nothing to change is no change: no new MODSEQ and no signal.
+	signal, stop := f.hub.Subscribe(f.account)
+	defer stop()
+	if err := f.ChangeFlags(f.ctx, f.account, []uint64{one}, change); err != nil {
+		t.Fatal(err)
+	}
+	if _, now := f.usage(f.account); now != after || len(signal) != 0 {
+		t.Errorf("MODSEQ %d after %d, %d signals", now, after, len(signal))
+	}
+	if err := f.ChangeFlags(f.ctx, f.account, []uint64{one}, FlagChange{Remove: Seen, RemoveKeywords: []string{"$JUNK"}}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := f.Message(f.ctx, f.account, one); err != nil || m.Flags != 0 || len(m.Keywords) != 0 {
+		t.Errorf("got %+v, %v", m, err)
+	}
+	other := f.addAccount("grace@example.com", 0)
+	if err := f.ChangeFlags(f.ctx, other, []uint64{one}, change); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := f.Message(f.ctx, f.account, one); m.Flags != 0 {
+		t.Error("another account changed the flags")
+	}
+}
+
+func TestExpunge(t *testing.T) {
+	f := newFixture(t)
+	archive := f.mailbox(f.account, RoleArchive)
+	id := f.add(f.account, f.put("one"), f.inbox, archive)
+	other := f.addAccount("grace@example.com", 0)
+	if err := f.Expunge(f.ctx, other, f.inbox, []uint32{1}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.list(f.account, f.inbox)) != 1 {
+		t.Fatal("another account removed the message")
+	}
+
+	if err := f.Expunge(f.ctx, f.account, f.inbox, []uint32{1, 7}); err != nil {
+		t.Fatal(err)
+	}
+	_, modseq := f.usage(f.account)
+	if m, err := f.Message(f.ctx, f.account, id); err != nil || m.ModSeq != modseq {
+		t.Errorf("still in the archive: %+v, %v", m, err)
+	}
+	if err := f.Expunge(f.ctx, f.account, archive, []uint32{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Message(f.ctx, f.account, id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("in no mailbox any more: %v", err)
+	}
+	if used, _ := f.usage(f.account); used != 0 {
+		t.Errorf("used %d bytes", used)
+	}
+	var uids, destroyed int
+	if err := f.db.QueryRow("SELECT (SELECT COUNT(*) FROM expunged_uids), (SELECT COUNT(*) FROM destroyed WHERE object_id = ? AND modseq = ?)",
+		id, modseq+1).Scan(&uids, &destroyed); err != nil {
+		t.Fatal(err)
+	}
+	if uids != 2 || destroyed != 1 {
+		t.Errorf("recorded %d UIDs and %d messages", uids, destroyed)
+	}
+	// A UID is never given again.
+	f.add(f.account, f.put("two"), f.inbox)
+	if list := f.list(f.account, f.inbox); len(list) != 1 || list[0].UID != 2 {
+		t.Errorf("got %+v", list)
+	}
+}
+
+func TestRemoveUnusedBlobs(t *testing.T) {
+	f := newFixture(t)
+	exists := func(ref blob.Ref) bool {
+		file, err := f.blobs.Open(f.ctx, ref.ID)
+		if err != nil {
+			return false
+		}
+		file.Close()
+		return true
+	}
+	clean := func(want int) {
+		t.Helper()
+		if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != want {
+			t.Errorf("removed %d, %v; want %d", n, err, want)
+		}
+	}
+	used, shared, refused := f.put("used"), f.put("shared"), f.put("refused")
+	other := f.addAccount("grace@example.com", 0)
+	f.add(f.account, used, f.inbox)
+	f.add(f.account, shared, f.inbox)
+	f.add(other, shared, f.mailbox(other, RoleInbox))
+
+	clean(0)
+	f.clock = f.clock.Add(blobGrace)
+	clean(1)
+	if exists(refused) || !exists(used) || !exists(shared) {
+		t.Error("the wrong blob is gone")
+	}
+
+	if err := f.Expunge(f.ctx, f.account, f.inbox, []uint32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	clean(0)
+	f.clock = f.clock.Add(blobGrace)
+	clean(1)
+	if exists(used) || !exists(shared) {
+		t.Error("the wrong blob is gone")
+	}
+	// The same message comes in again after its blob was removed.
+	f.add(f.account, f.put("used"), f.inbox)
+	if !exists(used) {
+		t.Error("the blob was not written again")
+	}
+	if _, err := f.AddMessage(f.ctx, f.account, NewMessage{Blob: refused, Mailboxes: []uint64{f.inbox}}); err == nil {
+		t.Error("a message without its blob is accepted")
+	}
+}
+
+// A message comes in again, for several accounts, while its old blob is being removed: it
+// is always accepted, and its bytes are always on the disk.
+func TestPutBlobWhileRemoving(t *testing.T) {
+	f := newFixture(t)
+	past := New(f.db, f.blobs, f.hub)
+	past.now = func() time.Time { return f.clock.Add(-2 * blobGrace) }
+	put := func(s *Store, body string) (blob.Ref, error) {
+		spool := f.spooler.New(1 << 20)
+		defer spool.Close()
+		io.WriteString(spool, body)
+		return s.PutBlob(f.ctx, spool)
+	}
+	removed := 0
+	for round := range 60 {
+		body := fmt.Sprintf("message %d", round)
+		if _, err := put(past, body); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			n, err := f.RemoveUnusedBlobs(f.ctx)
+			if err != nil {
+				t.Error(err)
+			}
+			removed += n
+		})
+		for range 3 {
+			wg.Go(func() {
+				// A little later every round, so in some the message is first and in some the
+				// removal is.
+				time.Sleep(time.Duration(round) * 200 * time.Microsecond)
+				ref, err := put(f.Store, body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				id, err := f.AddMessage(f.ctx, f.account, NewMessage{Blob: ref, Mailboxes: []uint64{f.inbox}, ReceivedAt: f.clock})
+				if err != nil {
+					t.Error("the message is refused:", err)
+					return
+				}
+				file, err := f.OpenMessage(f.ctx, f.account, id)
+				if err != nil {
+					t.Error("a message without its blob:", err)
+					return
+				}
+				file.Close()
+			})
+		}
+		wg.Wait()
+	}
+	if t.Logf("%d of 60 blobs were removed and written again", removed); removed == 0 {
+		t.Error("no blob was removed, so this tested only half")
+	}
+}

@@ -1,0 +1,151 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package server runs the roles of one server in one process.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/config"
+	"github.com/gsid-nl/misiv-server/internal/db"
+	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/worker"
+)
+
+// Server is what the roles share.
+type Server struct {
+	Store *store.Store
+	Hub   *changes.Hub
+	log   *slog.Logger
+	close func() error
+}
+
+// A role is a part of the server that can run in a process of its own, on another server.
+// run returns nil once the context is done; an error stops the whole process, so that
+// systemd starts it again.
+type role struct {
+	name string
+	run  func(ctx context.Context, s *Server) error
+}
+
+var roles = []role{
+	{"worker", func(ctx context.Context, s *Server) error { return worker.Run(ctx, s.Store, s.log) }},
+}
+
+// Open connects to the database, brings its schema up to date and opens the messages.
+func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, error) {
+	blobs, err := blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
+	if err != nil {
+		return nil, err
+	}
+	database, err := db.Open(ctx, c.DatabaseURL, c.DatabaseMaxConnections)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Migrate(ctx, database, log); err != nil {
+		database.Close()
+		return nil, err
+	}
+	hub := changes.NewHub()
+	return &Server{Store: store.New(database, blobs, hub), Hub: hub, log: log, close: database.Close}, nil
+}
+
+// Close closes the database.
+func (s *Server) Close() error { return s.close() }
+
+// Run runs the roles of the configuration until the context is done.
+func Run(ctx context.Context, c config.Config, version string, log *slog.Logger) error {
+	selected, err := selectRoles(c.Roles)
+	if err != nil {
+		return err
+	}
+	s, err := Open(ctx, c, log)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	listener, err := net.Listen("tcp", c.HTTPListen)
+	if err != nil {
+		return err
+	}
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error { return serveHTTP(ctx, listener, s.handler()) })
+	names := make([]string, 0, len(selected))
+	for _, r := range selected {
+		names = append(names, r.name)
+		group.Go(func() error {
+			if err := r.run(ctx, s); err != nil {
+				return fmt.Errorf("role %s: %w", r.name, err)
+			}
+			return nil
+		})
+	}
+	log.Info("started", "version", version, "roles", strings.Join(names, ","), "http", listener.Addr().String())
+	err = group.Wait()
+	log.Info("stopped")
+	return err
+}
+
+func selectRoles(names []string) ([]role, error) {
+	if len(names) == 0 {
+		return roles, nil
+	}
+	var selected []role
+	for _, name := range names {
+		i := slices.IndexFunc(roles, func(r role) bool { return r.name == name })
+		if i < 0 {
+			known := make([]string, len(roles))
+			for j, r := range roles {
+				known[j] = r.name
+			}
+			return nil, fmt.Errorf("unknown role %q; the roles are %s", name, strings.Join(known, ", "))
+		}
+		selected = append(selected, roles[i])
+	}
+	return selected, nil
+}
+
+func serveHTTP(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	stopped := make(chan error, 1)
+	go func() {
+		<-ctx.Done()
+		deadline, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer cancel()
+		stopped <- srv.Shutdown(deadline)
+	}()
+	if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return <-stopped
+}
+
+func (s *Server) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if err := s.Store.Check(ctx); err != nil {
+			s.log.Error("not healthy", "error", err)
+			http.Error(w, "the database or the disk is not available", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok")
+	})
+	return mux
+}

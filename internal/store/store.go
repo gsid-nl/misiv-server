@@ -1,0 +1,130 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package store holds the accounts, mailboxes and messages: rows in the database and the
+// messages themselves in a blob store. Every protocol reads and writes through it.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/db"
+)
+
+var (
+	// ErrNotFound: there is no such domain, account, address, mailbox or message, or not in
+	// this account.
+	ErrNotFound = errors.New("not found")
+	// ErrExists: the name is taken.
+	ErrExists = errors.New("already exists")
+	// ErrOverQuota: the message does not fit in the account.
+	ErrOverQuota = errors.New("account is over quota")
+	// ErrInvalid: a value that is not allowed.
+	ErrInvalid = errors.New("not valid")
+)
+
+// Store is safe for use by many connections at once.
+type Store struct {
+	db    *sql.DB
+	blobs blob.Store
+	hub   *changes.Hub
+	now   func() time.Time
+}
+
+// New makes a store. Every change is signalled on hub after it is committed.
+func New(database *sql.DB, blobs blob.Store, hub *changes.Hub) *Store {
+	return &Store{db: database, blobs: blobs, hub: hub, now: func() time.Time { return time.Now().UTC() }}
+}
+
+// Check tells whether the store can accept a message now.
+func (s *Store) Check(ctx context.Context) error {
+	return errors.Join(s.db.PingContext(ctx), s.blobs.Check(ctx))
+}
+
+// errUnchanged makes change roll back without an error: there was nothing to do.
+var errUnchanged = errors.New("unchanged")
+
+// change runs fn as one change of an account. It gives fn the MODSEQ of the change, which
+// every row that fn changes must get. The account's row stays locked until the commit, so
+// the changes of one account happen one after the other, in the order of their MODSEQ.
+// fn may run more than once and must not keep anything from a run before.
+func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, modseq uint64) error) error {
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		modseq, err := next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account)
+		if err != nil {
+			return err
+		}
+		return fn(tx, modseq)
+	})
+	if errors.Is(err, errUnchanged) {
+		return nil
+	}
+	if err == nil {
+		s.hub.Changed(account)
+	}
+	return err
+}
+
+// transaction runs fn in a transaction, and again when the database broke a deadlock by
+// rolling it back: two accounts can lock the rows of the same blobs in another order.
+func (s *Store) transaction(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	for attempt := 1; ; attempt++ {
+		err := s.try(ctx, fn)
+		if !db.IsDeadlock(err) || attempt == 5 {
+			return err
+		}
+	}
+}
+
+func (s *Store) try(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// next runs an UPDATE of one row that passes a number to LAST_INSERT_ID, and returns that
+// number. It returns ErrNotFound when there is no such row.
+func next(ctx context.Context, tx *sql.Tx, query string, args ...any) (uint64, error) {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return 0, err
+	} else if n == 0 {
+		return 0, ErrNotFound
+	}
+	id, err := res.LastInsertId()
+	return uint64(id), err
+}
+
+// insert runs an INSERT and returns the id of the row.
+func insert(ctx context.Context, tx *sql.Tx, query string, args ...any) (uint64, error) {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if db.IsDuplicate(err) {
+		return 0, ErrExists
+	}
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	return uint64(id), err
+}
+
+func notFound(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}

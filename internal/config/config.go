@@ -1,0 +1,153 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package config reads the configuration: a file of NAME=value lines, overridden by
+// environment variables with the same names.
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// DefaultFile is read when it exists and no --config is given.
+const DefaultFile = "/etc/misiv-server/misiv-server.conf"
+
+// Config is the configuration of one server.
+type Config struct {
+	// DatabaseURL is the MariaDB or MySQL database:
+	// mysql://user:password@host:3306/name, or with ?socket=/run/mysqld/mysqld.sock.
+	DatabaseURL string
+	// DatabaseMaxConnections bounds the connection pool.
+	DatabaseMaxConnections int
+	// DataDir holds the messages (blobs/) and messages being received (spool/).
+	DataDir string
+	// HTTPListen is the address of the HTTP server, with /healthz.
+	HTTPListen string
+	// Roles are the parts of the server this process runs; empty means all of them.
+	Roles []string
+	// LogLevel is debug, info, warn or error.
+	LogLevel slog.Level
+}
+
+// The settings, by the name they have in the file and in the environment.
+const (
+	databaseURL            = "MISIV_DATABASE_URL"
+	databaseMaxConnections = "MISIV_DATABASE_MAX_CONNECTIONS"
+	dataDir                = "MISIV_DATA_DIR"
+	httpListen             = "MISIV_HTTP_LISTEN"
+	roles                  = "MISIV_ROLES"
+	logLevel               = "MISIV_LOG_LEVEL"
+)
+
+var defaults = map[string]string{
+	databaseURL:            "",
+	databaseMaxConnections: "32",
+	dataDir:                "/var/lib/misiv-server",
+	httpListen:             "127.0.0.1:8090",
+	roles:                  "all",
+	logLevel:               "info",
+}
+
+// Load reads the file at path, or DefaultFile when path is empty and that file exists,
+// and then the environment.
+func Load(path string) (Config, error) {
+	values := map[string]string{}
+	for name, value := range defaults {
+		values[name] = value
+	}
+	file := path
+	if file == "" {
+		file = DefaultFile
+	}
+	if err := readFile(file, values); err != nil && (path != "" || !errors.Is(err, fs.ErrNotExist)) {
+		return Config{}, err
+	}
+	for name := range defaults {
+		if value, set := os.LookupEnv(name); set {
+			values[name] = value
+		}
+	}
+	return parse(values)
+}
+
+// readFile adds the NAME=value lines of a file to values. Blank lines and lines that start
+// with # are skipped; a value in matching quotes loses them, and nothing else in it is
+// special.
+func readFile(path string, values map[string]string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	seen := map[string]bool{}
+	scanner := bufio.NewScanner(f)
+	for n := 1; scanner.Scan(); n++ {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(line, "=")
+		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+		if !ok {
+			return fmt.Errorf("%s:%d: expected NAME=value", path, n)
+		}
+		if _, known := defaults[name]; !known {
+			return fmt.Errorf("%s:%d: unknown setting %s", path, n, name)
+		}
+		if seen[name] {
+			return fmt.Errorf("%s:%d: %s is set twice", path, n, name)
+		}
+		seen[name] = true
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		values[name] = value
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+func parse(values map[string]string) (Config, error) {
+	c := Config{
+		DatabaseURL: values[databaseURL],
+		DataDir:     values[dataDir],
+		HTTPListen:  values[httpListen],
+	}
+	if c.DatabaseURL == "" {
+		return c, fmt.Errorf("%s is not set", databaseURL)
+	}
+	if !filepath.IsAbs(c.DataDir) {
+		return c, fmt.Errorf("%s: %q is not an absolute path", dataDir, c.DataDir)
+	}
+	n, err := strconv.Atoi(values[databaseMaxConnections])
+	if err != nil || n < 2 {
+		return c, fmt.Errorf("%s: %q is not a number of at least 2", databaseMaxConnections, values[databaseMaxConnections])
+	}
+	c.DatabaseMaxConnections = n
+	if err := c.LogLevel.UnmarshalText([]byte(values[logLevel])); err != nil {
+		return c, fmt.Errorf("%s: %q is not debug, info, warn or error", logLevel, values[logLevel])
+	}
+	if list := strings.TrimSpace(values[roles]); list != "all" {
+		for _, role := range strings.Split(list, ",") {
+			role = strings.TrimSpace(role)
+			if role == "" {
+				return c, fmt.Errorf("%s: %q has an empty role", roles, list)
+			}
+			if !slices.Contains(c.Roles, role) {
+				c.Roles = append(c.Roles, role)
+			}
+		}
+	}
+	return c, nil
+}

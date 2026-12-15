@@ -1,0 +1,60 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package testdb gives every test an empty database of its own, with the schema, on the
+// server in MISIV_TEST_DATABASE_URL (scripts/test-db.sh starts one).
+package testdb
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"log/slog"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/gsid-nl/misiv-server/internal/db"
+)
+
+// New makes a database that is dropped when the test ends.
+func New(t testing.TB) *sql.DB {
+	t.Helper()
+	server := os.Getenv("MISIV_TEST_DATABASE_URL")
+	if server == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("MISIV_TEST_DATABASE_URL is not set")
+		}
+		t.Skip("MISIV_TEST_DATABASE_URL is not set: start a database with scripts/test-db.sh")
+	}
+	ctx := context.Background()
+	root, err := db.Open(ctx, server, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "misiv_test_" + strings.ToLower(rand.Text()[:12])
+	if _, err := root.ExecContext(ctx, "CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := root.Exec("DROP DATABASE " + name); err != nil {
+			t.Error(err)
+		}
+		root.Close()
+	})
+	u, err := url.Parse(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	database, err := db.Open(ctx, u.String(), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	if err := db.Migrate(ctx, database, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	return database
+}

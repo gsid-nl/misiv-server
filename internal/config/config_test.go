@@ -1,0 +1,71 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package config
+
+import (
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func write(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "misiv-server.conf")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoad(t *testing.T) {
+	path := write(t, `
+# a comment
+MISIV_DATABASE_URL = "mysql://misiv:a#b=c@127.0.0.1/misiv"
+MISIV_ROLES = smtp-in, imap,imap
+MISIV_LOG_LEVEL=warn
+`)
+	t.Setenv("MISIV_LOG_LEVEL", "debug")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DatabaseURL != "mysql://misiv:a#b=c@127.0.0.1/misiv" {
+		t.Errorf("database url: %q", c.DatabaseURL)
+	}
+	if !slices.Equal(c.Roles, []string{"smtp-in", "imap"}) {
+		t.Errorf("roles: %q", c.Roles)
+	}
+	if c.LogLevel != slog.LevelDebug {
+		t.Errorf("the environment does not override the file: %v", c.LogLevel)
+	}
+	if c.DataDir != "/var/lib/misiv-server" || c.DatabaseMaxConnections != 32 {
+		t.Errorf("defaults: %+v", c)
+	}
+}
+
+func TestLoadRefuses(t *testing.T) {
+	const db = "MISIV_DATABASE_URL=mysql://misiv@127.0.0.1/misiv\n"
+	for name, test := range map[string]struct{ file, want string }{
+		"no database":     {"", "MISIV_DATABASE_URL is not set"},
+		"unknown setting": {db + "MISIV_ROLE=imap", ":2: unknown setting MISIV_ROLE"},
+		"set twice":       {db + db, "set twice"},
+		"no value":        {db + "MISIV_ROLES", "expected NAME=value"},
+		"empty role":      {db + "MISIV_ROLES=imap,,jmap", "empty role"},
+		"relative path":   {db + "MISIV_DATA_DIR=data", "not an absolute path"},
+		"log level":       {db + "MISIV_LOG_LEVEL=loud", "not debug, info, warn or error"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(write(t, test.file))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Errorf("got %v, want %q", err, test.want)
+			}
+		})
+	}
+	if _, err := Load("/nonexistent/misiv-server.conf"); err == nil {
+		t.Error("a file that was asked for and is missing is not an error")
+	}
+}

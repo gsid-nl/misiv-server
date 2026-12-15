@@ -1,0 +1,111 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/testdb"
+)
+
+// The commands and the server as an administrator uses them, with a configuration file.
+func TestServer(t *testing.T) {
+	database := testdb.New(t)
+	var name string
+	if err := database.QueryRow("SELECT DATABASE()").Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(os.Getenv("MISIV_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	free.Close()
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "misiv-server.conf")
+	lines := "MISIV_DATABASE_URL=" + u.String() + "\nMISIV_DATA_DIR=" + dir + "\nMISIV_HTTP_LISTEN=" + addr + "\nMISIV_LOG_LEVEL=error\n"
+	if err := os.WriteFile(conf, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	command := func(in string, args ...string) error {
+		return run(ctx, append([]string{"--config", conf}, args...), strings.NewReader(in), io.Discard)
+	}
+	for _, test := range []struct {
+		in   string
+		args []string
+		want string // empty when it must work
+	}{
+		{"", []string{"migrate"}, ""},
+		{"", []string{"domain:add", "Example.com"}, ""},
+		{"", []string{"domain:add", "example.com"}, "already exists"},
+		{"short\n", []string{"account:add", "ada@example.com"}, "at least 8 characters"},
+		{"correct horse\n", []string{"account:add", "ada@example.com", "Ada Lovelace"}, ""},
+		{"correct horse\n", []string{"account:add", "ada@example.org"}, "domain example.org: not found"},
+		{"", []string{"address:add", "ada@example.com", "info@example.com"}, ""},
+		{"", []string{"address:add", "bob@example.com", "sales@example.com"}, "address bob@example.com: not found"},
+		{"", []string{"address:add", "ada@example.com"}, "wrong number of arguments"},
+		{"", []string{"frobnicate"}, "unknown command"},
+	} {
+		err := command(test.in, test.args...)
+		if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
+			t.Errorf("%q: got %v, want %q", test.args, err, test.want)
+		}
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- command("", "serve") }()
+	body := ""
+	for range 100 {
+		res, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			got, _ := io.ReadAll(res.Body)
+			res.Body.Close()
+			body = res.Status + " " + strings.TrimSpace(string(got))
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if body != "200 OK ok" {
+		t.Errorf("healthz: %q", body)
+	}
+	stop()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Errorf("stopping: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server does not stop")
+	}
+
+	t.Setenv("MISIV_ROLES", "worker,teapot")
+	if err := run(context.Background(), []string{"--config", conf}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), `unknown role "teapot"`) {
+		t.Errorf("an unknown role: %v", err)
+	}
+}
+
+func TestVersionNeedsNoConfiguration(t *testing.T) {
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"version"}, nil, &out); err != nil || out.String() != "dev\n" {
+		t.Errorf("%q, %v", out.String(), err)
+	}
+}
