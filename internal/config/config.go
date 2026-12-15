@@ -38,10 +38,16 @@ type Config struct {
 	Hostname string
 	// SMTPListen is the address mail from other servers comes in on.
 	SMTPListen string
+	// SMTPMaxConnections and SMTPMaxConnectionsPerIP bound the connections from other
+	// servers at one time.
+	SMTPMaxConnections, SMTPMaxConnectionsPerIP int
 	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS.
 	TLSCertificate, TLSKey string
 	// MaxMessageBytes is the size of the largest message that is accepted.
 	MaxMessageBytes int64
+	// TrustedARCSealers are domains whose servers are believed when they forward a message
+	// and say that it passed DMARC.
+	TrustedARCSealers []string
 	// Roles are the parts of the server this process runs; empty means all of them.
 	Roles []string
 	// LogLevel is debug, info, warn or error.
@@ -56,9 +62,12 @@ const (
 	httpListen             = "MISIV_HTTP_LISTEN"
 	hostname               = "MISIV_HOSTNAME"
 	smtpListen             = "MISIV_SMTP_LISTEN"
+	smtpMaxConnections     = "MISIV_SMTP_MAX_CONNECTIONS"
+	smtpMaxPerIP           = "MISIV_SMTP_MAX_CONNECTIONS_PER_IP"
 	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
 	tlsKey                 = "MISIV_TLS_KEY"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
+	trustedARCSealers      = "MISIV_TRUSTED_ARC_SEALERS"
 	roles                  = "MISIV_ROLES"
 	logLevel               = "MISIV_LOG_LEVEL"
 )
@@ -70,9 +79,12 @@ var defaults = map[string]string{
 	httpListen:             "127.0.0.1:8090",
 	hostname:               "",
 	smtpListen:             ":25",
+	smtpMaxConnections:     "1000",
+	smtpMaxPerIP:           "50",
 	tlsCertificate:         "",
 	tlsKey:                 "",
 	maxMessageMB:           "50",
+	trustedARCSealers:      "",
 	roles:                  "all",
 	logLevel:               "info",
 }
@@ -155,11 +167,20 @@ func parse(values map[string]string) (Config, error) {
 	if !filepath.IsAbs(c.DataDir) {
 		return c, fmt.Errorf("%s: %q is not an absolute path", dataDir, c.DataDir)
 	}
-	n, err := strconv.Atoi(values[databaseMaxConnections])
-	if err != nil || n < 2 {
-		return c, fmt.Errorf("%s: %q is not a number of at least 2", databaseMaxConnections, values[databaseMaxConnections])
+	var err error
+	for _, n := range []struct {
+		name  string
+		least int
+		value *int
+	}{
+		{databaseMaxConnections, 2, &c.DatabaseMaxConnections},
+		{smtpMaxConnections, 1, &c.SMTPMaxConnections},
+		{smtpMaxPerIP, 1, &c.SMTPMaxConnectionsPerIP},
+	} {
+		if *n.value, err = strconv.Atoi(values[n.name]); err != nil || *n.value < n.least {
+			return c, fmt.Errorf("%s: %q is not a number of at least %d", n.name, values[n.name], n.least)
+		}
 	}
-	c.DatabaseMaxConnections = n
 	if c.Hostname != "" {
 		if c.Hostname, err = address.Domain(c.Hostname); err != nil {
 			return c, fmt.Errorf("%s: %w", hostname, err)
@@ -175,6 +196,16 @@ func parse(values map[string]string) (Config, error) {
 	c.MaxMessageBytes = mb << 20
 	if err := c.LogLevel.UnmarshalText([]byte(values[logLevel])); err != nil {
 		return c, fmt.Errorf("%s: %q is not debug, info, warn or error", logLevel, values[logLevel])
+	}
+	for name := range strings.SplitSeq(values[trustedARCSealers], ",") {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		domain, err := address.Domain(name)
+		if err != nil {
+			return c, fmt.Errorf("%s: %w", trustedARCSealers, err)
+		}
+		c.TrustedARCSealers = append(c.TrustedARCSealers, domain)
 	}
 	if list := strings.TrimSpace(values[roles]); list != "all" {
 		for _, role := range strings.Split(list, ",") {

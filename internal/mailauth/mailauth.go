@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package mailauth checks whether a message comes from the domain it says: SPF, DKIM and
-// DMARC.
+// DMARC, and ARC for a message that was forwarded.
 package mailauth
 
 import (
@@ -13,14 +13,19 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
 	"blitiri.com.ar/go/spf"
+	"github.com/emersion/go-msgauth/authres"
 	"github.com/emersion/go-msgauth/dkim"
 	"github.com/emersion/go-msgauth/dmarc"
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/gsid-nl/misiv-server/internal/arc"
+	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
 // Resolver is what the checks ask DNS; *net.Resolver has it all.
@@ -70,8 +75,11 @@ type Message struct {
 	MailFrom string
 	// Author is the address in From.
 	Author string
-	// Content is the message as it came in, with CRLF line ends.
-	Content io.Reader
+	// Header and Content are the message as it came in, with CRLF line ends. BodyStart is
+	// where the body starts in Content.
+	Header    message.Header
+	Content   io.ReadSeeker
+	BodyStart int64
 }
 
 // SPF is the result for the envelope sender, or for Helo when there is none.
@@ -92,7 +100,11 @@ type DKIM struct {
 type DMARC struct {
 	Result string
 	Domain string
+	// Action is what to do with the message.
 	Action Action
+	// Forwarded tells that it failed, but that servers we trust forwarded it and say that it
+	// passed when they got it. Action is Accept then.
+	Forwarded bool
 }
 
 // Result is the result of all checks.
@@ -100,15 +112,18 @@ type Result struct {
 	SPF   SPF
 	DKIM  []DKIM
 	DMARC DMARC
+	ARC   arc.Chain
 }
 
 // Checker checks messages.
 type Checker struct {
-	dns Resolver
+	dns     Resolver
+	trusted []string
 }
 
-// New makes a checker.
-func New(dns Resolver) *Checker { return &Checker{dns: dns} }
+// New makes a checker. trusted are the domains whose servers are believed in what they say
+// about a message they forward (ARC).
+func New(dns Resolver, trusted ...string) *Checker { return &Checker{dns: dns, trusted: trusted} }
 
 // Check checks a message. An error means the message could not be read; what DNS does not
 // answer is a result.
@@ -121,8 +136,43 @@ func (c *Checker) Check(ctx context.Context, m Message) (Result, error) {
 	if r.DKIM, err = c.dkim(ctx, m.Content); err != nil {
 		return r, err
 	}
+	if _, err := m.Content.Seek(m.BodyStart, io.SeekStart); err != nil {
+		return r, err
+	}
+	if r.ARC, err = arc.Verify(ctx, m.Header, m.Content, c.dns.LookupTXT, time.Now()); err != nil {
+		return r, err
+	}
 	r.DMARC = c.dmarc(ctx, m.Author, r)
+	if r.DMARC.Action != Accept && c.vouched(r.ARC, r.DMARC.Domain) {
+		if r.ARC.Result == arc.TempError {
+			r.DMARC.Action = Defer
+		} else {
+			r.DMARC.Action, r.DMARC.Forwarded = Accept, true
+		}
+	}
 	return r, nil
+}
+
+// vouched tells whether the servers that forwarded a message say that DMARC passed for the
+// domain when they got it. They must all be trusted: whoever makes the first set of a chain
+// can write in it what they like.
+func (c *Checker) vouched(chain arc.Chain, domain string) bool {
+	passed := false
+	for _, set := range chain.Sets {
+		if !slices.ContainsFunc(c.trusted, func(t string) bool { return strings.EqualFold(set.Sealer, t) }) {
+			return false
+		}
+		_, results, err := authres.Parse(set.Results)
+		if err != nil {
+			continue
+		}
+		for _, r := range results {
+			if d, ok := r.(*authres.DMARCResult); ok && d.Value == authres.ResultPass && strings.EqualFold(d.From, domain) {
+				passed = true
+			}
+		}
+	}
+	return passed
 }
 
 func (c *Checker) spf(ctx context.Context, m Message) SPF {
@@ -304,7 +354,14 @@ func (r Result) Header(hostname string) string {
 	for _, s := range r.DKIM {
 		add("dkim", s.Result, "header.d", s.Domain)
 	}
-	add("dmarc", r.DMARC.Result, "header.from", r.DMARC.Domain)
+	result := r.DMARC.Result
+	if r.DMARC.Forwarded {
+		result += ` reason="passed before it was forwarded (ARC)"`
+	}
+	add("dmarc", result, "header.from", r.DMARC.Domain)
+	if r.ARC.Result != arc.None {
+		add("arc", r.ARC.Result, "", "")
+	}
 	return "Authentication-Results: " + strings.Join(lines, ";\r\n\t") + "\r\n"
 }
 

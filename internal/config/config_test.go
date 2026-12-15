@@ -27,6 +27,7 @@ func TestLoad(t *testing.T) {
 MISIV_DATABASE_URL = "mysql://misiv:a#b=c@127.0.0.1/misiv"
 MISIV_ROLES = smtp-in, imap,imap
 MISIV_LOG_LEVEL=warn
+MISIV_TRUSTED_ARC_SEALERS=Google.com, example.org
 `)
 	t.Setenv("MISIV_LOG_LEVEL", "debug")
 	c, err := Load(path)
@@ -38,6 +39,9 @@ MISIV_LOG_LEVEL=warn
 	}
 	if !slices.Equal(c.Roles, []string{"smtp-in", "imap"}) {
 		t.Errorf("roles: %q", c.Roles)
+	}
+	if !slices.Equal(c.TrustedARCSealers, []string{"google.com", "example.org"}) {
+		t.Errorf("trusted sealers: %q", c.TrustedARCSealers)
 	}
 	if c.LogLevel != slog.LevelDebug {
 		t.Errorf("the environment does not override the file: %v", c.LogLevel)

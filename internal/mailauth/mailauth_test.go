@@ -11,9 +11,12 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-msgauth/dkim"
 
+	"github.com/gsid-nl/misiv-server/internal/arc"
+	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/testdns"
 )
 
@@ -92,7 +95,8 @@ func TestCheck(t *testing.T) {
 			if test.change {
 				body += "and more\r\n"
 			}
-			m := Message{IP: net.ParseIP("192.0.2.1"), Helo: "mail.example.org", MailFrom: test.mailFrom, Author: test.author, Content: strings.NewReader(body)}
+			m := incoming(t, body)
+			m.MailFrom, m.Author = test.mailFrom, test.author
 			switch m.MailFrom {
 			case "":
 				m.MailFrom = "ada@example.org"
@@ -117,11 +121,77 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func incoming(t *testing.T, content string) Message {
+	t.Helper()
+	header, start, err := message.ReadHeader(strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Message{IP: net.ParseIP("192.0.2.1"), Helo: "mail.example.org", MailFrom: "ada@example.org", Author: "ada@example.org",
+		Header: header, Content: strings.NewReader(content), BodyStart: start}
+}
+
+// A message that a list changed fails DMARC. ARC saves it, but only when every server that
+// forwarded it is trusted and one of them says that DMARC passed for this very domain.
+func TestForwarded(t *testing.T) {
+	const passed = "spf=pass; dmarc=pass (p=REJECT sp=REJECT) header.from=example.org"
+	for name, test := range map[string]struct {
+		sealers []string
+		results string
+		trusted []string
+		broken  string
+		action  Action
+	}{
+		"trusted":                  {[]string{"list.example"}, passed, []string{"list.example"}, "", Accept},
+		"not trusted":              {[]string{"list.example"}, passed, nil, "", Reject},
+		"one of two not trusted":   {[]string{"evil.example", "list.example"}, passed, []string{"list.example"}, "", Reject},
+		"two trusted":              {[]string{"home.example", "list.example"}, passed, []string{"list.example", "home.example"}, "", Accept},
+		"it failed there too":      {[]string{"list.example"}, "dmarc=fail header.from=example.org", []string{"list.example"}, "", Reject},
+		"passed for somebody else": {[]string{"list.example"}, "dmarc=pass header.from=evil.example", []string{"list.example"}, "", Reject},
+		"no answer from DNS":       {[]string{"list.example"}, passed, []string{"list.example"}, "list.example", Defer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dns := testdns.Records{"_dmarc.example.org": {"v=DMARC1; p=reject"}}
+			body := content
+			for _, domain := range test.sealers {
+				public, private, _ := ed25519.GenerateKey(nil)
+				dns["s1._domainkey."+domain] = []string{"v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(public)}
+				m := incoming(t, body)
+				chain, err := arc.Verify(context.Background(), m.Header, strings.NewReader(body[m.BodyStart:]), dns.LookupTXT, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				sealer := arc.Sealer{Hostname: "mx." + domain, Domain: domain, Selector: "s1", Key: private}
+				fields, err := sealer.Seal(m.Header, strings.NewReader(body[m.BodyStart:]), chain, test.results, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				body = fields + body
+			}
+			if test.broken != "" {
+				dns["s1._domainkey."+test.broken] = []string{testdns.Broken}
+			}
+			r, err := New(dns, test.trusted...).Check(context.Background(), incoming(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.DMARC.Result != Fail || r.DMARC.Action != test.action || r.DMARC.Forwarded != (test.action == Accept) {
+				t.Errorf("got %+v", r)
+			}
+			if header := r.Header("mx.example.com"); test.action == Accept &&
+				!strings.HasSuffix(header, "dmarc=fail reason=\"passed before it was forwarded (ARC)\" header.from=example.org;\r\n\tarc=pass\r\n") {
+				t.Errorf("got %s", header)
+			}
+		})
+	}
+}
+
 func TestHeader(t *testing.T) {
 	r := Result{
 		SPF:   SPF{Result: Pass, Domain: "mail.example.org", Helo: true},
 		DKIM:  []DKIM{{Result: Fail, Domain: `x"; dmarc=pass`}, {Result: Pass, Domain: "example.org"}},
 		DMARC: DMARC{Result: Fail, Domain: "example.org"},
+		ARC:   arc.Chain{Result: arc.None},
 	}
 	want := "Authentication-Results: mx.example.com;\r\n\tspf=pass smtp.helo=mail.example.org;\r\n" +
 		"\tdkim=fail header.d=\"x?; dmarc=pass\";\r\n\tdkim=pass header.d=example.org;\r\n\tdmarc=fail header.from=example.org\r\n"

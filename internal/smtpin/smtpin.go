@@ -51,19 +51,12 @@ type Options struct {
 	Spooler *blob.Spooler
 	Checker *mailauth.Checker
 	Log     *slog.Logger
-	// MaxConnections and MaxConnectionsPerIP bound the connections at one time; 0 is the
-	// default.
+	// MaxConnections and MaxConnectionsPerIP bound the connections at one time.
 	MaxConnections, MaxConnectionsPerIP int
 }
 
 // Serve receives mail until the context is done.
 func Serve(ctx context.Context, listener net.Listener, o Options) error {
-	if o.MaxConnections == 0 {
-		o.MaxConnections = 1000
-	}
-	if o.MaxConnectionsPerIP == 0 {
-		o.MaxConnectionsPerIP = 20
-	}
 	s := smtp.NewServer(smtp.BackendFunc(func(c *smtp.Conn) (smtp.Session, error) { return newSession(ctx, c, &o) }))
 	s.Domain = o.Hostname
 	s.MaxRecipients = maxRecipients

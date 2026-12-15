@@ -3,7 +3,7 @@
 An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
 Status: early development. It receives mail for its own domains and stores it, after checking
-SPF, DKIM and DMARC. There is no way to read that mail yet (JMAP is next), and it does not send.
+SPF, DKIM, DMARC and ARC. There is no way to read that mail yet (JMAP is next), and it does not send.
 
 ## Why
 
@@ -61,8 +61,10 @@ go run ./cmd/misiv-server serve
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
 | `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |
+| `MISIV_SMTP_MAX_CONNECTIONS`, `MISIV_SMTP_MAX_CONNECTIONS_PER_IP` | `1000`, `50` | connections from other servers at one time |
 | `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | files in PEM, read again when they change; without them mail comes in unencrypted |
 | `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |
+| `MISIV_TRUSTED_ARC_SEALERS` | | domains of forwarders to believe, such as `google.com`, separated by commas: a message that fails DMARC because they forwarded it is accepted when they say it passed before (ARC) |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
 | `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `worker`) |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |

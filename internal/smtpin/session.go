@@ -160,7 +160,10 @@ func (s *session) Data(r io.Reader) error {
 	result, size, err := s.receive(r, id)
 	log = log.With("size", size)
 	if result != nil {
-		log = log.With("spf", result.SPF.Result, "dkim", dkimResults(result.DKIM), "dmarc", result.DMARC.Result)
+		log = log.With("spf", result.SPF.Result, "dkim", dkimResults(result.DKIM), "dmarc", result.DMARC.Result, "arc", result.ARC.Result)
+		if result.ARC.Reason != "" {
+			log = log.With("arc_reason", result.ARC.Reason)
+		}
 	}
 	var answer *smtp.SMTPError
 	switch {
@@ -221,7 +224,8 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 		return nil, size, errAuthor
 	}
 	result, err := s.Checker.Check(ctx, mailauth.Message{
-		IP: s.ip, Helo: s.conn.Hostname(), MailFrom: s.from, Author: author, Content: incoming.Reader(),
+		IP: s.ip, Helo: s.conn.Hostname(), MailFrom: s.from, Author: author,
+		Header: header, Content: incoming.Reader(), BodyStart: bodyStart,
 	})
 	if err != nil {
 		return nil, size, err

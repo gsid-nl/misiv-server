@@ -88,6 +88,7 @@ func newFixture(t *testing.T, change func(*Options)) *fixture {
 	o := Options{
 		Hostname: "mx.example.com", MaxMessageBytes: 1 << 20, TLS: config,
 		Store: f.store, Spooler: spooler, Checker: mailauth.New(f.dns), Log: log,
+		MaxConnections: 100, MaxConnectionsPerIP: 100,
 	}
 	if change != nil {
 		change(&o)

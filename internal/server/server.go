@@ -60,7 +60,8 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	}
 	options := smtpin.Options{
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes,
-		Store: s.Store, Checker: mailauth.New(net.DefaultResolver), Log: s.log.With("role", "smtp-in"),
+		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"),
+		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
 	var err error
 	if options.Spooler, err = blob.NewSpooler(filepath.Join(s.config.DataDir, "spool")); err != nil {
