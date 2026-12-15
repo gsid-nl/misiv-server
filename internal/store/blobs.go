@@ -33,7 +33,7 @@ func (s *Store) PutBlob(ctx context.Context, spool *blob.Spool) (blob.Ref, error
 	if err != nil {
 		return blob.Ref{}, err
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
+	if _, err := s.exec(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
 		ON DUPLICATE KEY UPDATE check_after = VALUES(check_after)`, ref.ID[:], ref.Size, s.now().Add(blobGrace)); err != nil {
 		return blob.Ref{}, err
 	}
@@ -161,7 +161,7 @@ func (s *Store) Upload(ctx context.Context, account uint64, content *blob.Spool)
 	if err != nil {
 		return blob.Ref{}, err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO uploads (account_id, hash, created_at) VALUES (?, ?, ?)
+	_, err = s.exec(ctx, `INSERT INTO uploads (account_id, hash, created_at) VALUES (?, ?, ?)
 		ON DUPLICATE KEY UPDATE created_at = VALUES(created_at)`, account, ref.ID[:], s.now())
 	return ref, err
 }
@@ -184,7 +184,7 @@ func (s *Store) AdoptBlobs(ctx context.Context, part byte) (int, error) {
 			continue
 		}
 		// It can have been added since, or be added right now.
-		res, err := s.db.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
+		res, err := s.exec(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
 			ON DUPLICATE KEY UPDATE hash = hash`, ref.ID[:], ref.Size, s.now().Add(blobGrace))
 		if err != nil {
 			return adopted, err

@@ -112,11 +112,11 @@ func (s *Store) content(ctx context.Context, id blob.ID, version int, stored []b
 	}
 	// The messages first: when that fails, the blob still has the old version and it is done
 	// again.
-	if _, err := s.db.ExecContext(ctx, "UPDATE messages SET "+strings.Join(textColumns, " = ?, ")+" = ? WHERE blob_hash = ?",
+	if _, err := s.exec(ctx, "UPDATE messages SET "+strings.Join(textColumns, " = ?, ")+" = ? WHERE blob_hash = ?",
 		append(textValues(c), id[:])...); err != nil {
 		return nil, err
 	}
-	_, err = s.db.ExecContext(ctx, "UPDATE blobs SET content_version = ?, content = ? WHERE hash = ?", message.ContentVersion, details, id[:])
+	_, err = s.exec(ctx, "UPDATE blobs SET content_version = ?, content = ? WHERE hash = ?", message.ContentVersion, details, id[:])
 	return c, err
 }
 
@@ -157,7 +157,7 @@ func (s *Store) ReadOldMessages(ctx context.Context, after blob.ID) (last blob.I
 	if len(ids) > 0 {
 		return after, false, nil
 	}
-	_, err = s.db.ExecContext(ctx, "INSERT INTO finished_work (name, version) VALUES (?, ?) ON DUPLICATE KEY UPDATE version = VALUES(version)",
+	_, err = s.exec(ctx, "INSERT INTO finished_work (name, version) VALUES (?, ?) ON DUPLICATE KEY UPDATE version = VALUES(version)",
 		contentWork, message.ContentVersion)
 	return after, err == nil, err
 }

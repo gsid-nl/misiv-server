@@ -110,9 +110,21 @@ func (o *Own) After(state State) State {
 // transaction runs fn in a transaction, and again when the database broke it off for another
 // one: two accounts can lock the rows of the same blobs in another order.
 func (s *Store) transaction(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	return again(func() error { return s.try(ctx, fn) })
+}
+
+// exec runs one statement that is a transaction by itself. Those are broken off as well.
+func (s *Store) exec(ctx context.Context, query string, args ...any) (result sql.Result, err error) {
+	err = again(func() error {
+		result, err = s.db.ExecContext(ctx, query, args...)
+		return err
+	})
+	return result, err
+}
+
+func again(try func() error) error {
 	for attempt := 1; ; attempt++ {
-		err := s.try(ctx, fn)
-		if !db.IsConflict(err) || attempt == 5 {
+		if err := try(); !db.IsConflict(err) || attempt == 5 {
 			return err
 		}
 	}
