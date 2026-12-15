@@ -19,31 +19,63 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
+	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/worker"
 )
 
 // Server is what the roles share.
 type Server struct {
-	Store *store.Store
-	Hub   *changes.Hub
-	log   *slog.Logger
-	close func() error
+	Store  *store.Store
+	Hub    *changes.Hub
+	config config.Config
+	log    *slog.Logger
+	close  func() error
 }
 
 // A role is a part of the server that can run in a process of its own, on another server.
-// run returns nil once the context is done; an error stops the whole process, so that
-// systemd starts it again.
+// start opens what it listens on and returns the function that runs it. That one returns
+// nil once the context is done; an error stops the whole process, so that systemd starts it
+// again.
 type role struct {
-	name string
-	run  func(ctx context.Context, s *Server) error
+	name  string
+	start func(s *Server) (run func(ctx context.Context) error, err error)
 }
 
 var roles = []role{
-	{"worker", func(ctx context.Context, s *Server) error { return worker.Run(ctx, s.Store, s.log) }},
+	{"smtp-in", startSMTPIn},
+	{"worker", func(s *Server) (func(context.Context) error, error) {
+		return func(ctx context.Context) error { return worker.Run(ctx, s.Store, s.log) }, nil
+	}},
+}
+
+func startSMTPIn(s *Server) (func(context.Context) error, error) {
+	if s.config.Hostname == "" {
+		return nil, errors.New("MISIV_HOSTNAME is not set: it is the name of this server in the MX records")
+	}
+	options := smtpin.Options{
+		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes,
+		Store: s.Store, Checker: mailauth.New(net.DefaultResolver), Log: s.log.With("role", "smtp-in"),
+	}
+	var err error
+	if options.Spooler, err = blob.NewSpooler(filepath.Join(s.config.DataDir, "spool")); err != nil {
+		return nil, err
+	}
+	if s.config.TLSCertificate == "" {
+		s.log.Warn("MISIV_TLS_CERTIFICATE is not set: mail comes in without encryption")
+	} else if options.TLS, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+		return nil, err
+	}
+	listener, err := net.Listen("tcp", s.config.SMTPListen)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error { return smtpin.Serve(ctx, listener, options) }, nil
 }
 
 // Open connects to the database, brings its schema up to date and opens the messages.
@@ -61,7 +93,7 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		return nil, err
 	}
 	hub := changes.NewHub()
-	return &Server{Store: store.New(database, blobs, hub), Hub: hub, log: log, close: database.Close}, nil
+	return &Server{Store: store.New(database, blobs, hub), Hub: hub, config: c, log: log, close: database.Close}, nil
 }
 
 // Close closes the database.
@@ -83,14 +115,20 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
+	names := make([]string, len(selected))
+	runs := make([]func(context.Context) error, len(selected))
+	for i, r := range selected {
+		names[i] = r.name
+		if runs[i], err = r.start(s); err != nil {
+			return fmt.Errorf("role %s: %w", r.name, err)
+		}
+	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return serveHTTP(ctx, listener, s.handler()) })
-	names := make([]string, 0, len(selected))
-	for _, r := range selected {
-		names = append(names, r.name)
+	for i, run := range runs {
 		group.Go(func() error {
-			if err := r.run(ctx, s); err != nil {
-				return fmt.Errorf("role %s: %w", r.name, err)
+			if err := run(ctx); err != nil {
+				return fmt.Errorf("role %s: %w", names[i], err)
 			}
 			return nil
 		})

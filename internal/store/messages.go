@@ -84,26 +84,71 @@ func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (u
 		} else if n == 0 && m.Blob.Size > 0 {
 			return ErrOverQuota
 		}
-		id, err = insert(ctx, tx, `INSERT INTO messages
-			(account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			account, m.Blob.ID[:], m.Blob.Size, m.ReceivedAt.UTC(), m.Flags, keywords, modseq, modseq)
+		id, err = insertMessage(ctx, tx, account, modseq, m, mailboxes, keywords)
+		return err
+	})
+	return id, err
+}
+
+// insertMessage adds the rows of a message that was checked and counted.
+func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq uint64, m NewMessage, mailboxes []uint64, keywords string) (uint64, error) {
+	id, err := insert(ctx, tx, `INSERT INTO messages
+		(account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		account, m.Blob.ID[:], m.Blob.Size, m.ReceivedAt.UTC(), m.Flags, keywords, modseq, modseq)
+	if err != nil {
+		return 0, err
+	}
+	for _, mailbox := range mailboxes {
+		uid, err := next(ctx, tx,
+			"UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1 WHERE id = ? AND account_id = ?", mailbox, account)
 		if err != nil {
-			return err
+			return 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
 		}
-		for _, mailbox := range mailboxes {
-			uid, err := next(ctx, tx,
-				"UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1 WHERE id = ? AND account_id = ?", mailbox, account)
+		if _, err := tx.ExecContext(ctx, "INSERT INTO mailbox_messages (mailbox_id, uid, message_id, modseq) VALUES (?, ?, ?, ?)",
+			mailbox, uid, id, modseq); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
+}
+
+// Deliver puts a message that came in for several accounts in all of them, or in none: the
+// sender gets one answer for the whole message, and sends it again to everybody when that
+// is an error. It goes to the mailbox with the role, or to the inbox when an account has no
+// mailbox with that role.
+//
+// The quota is not looked at. CheckQuota did when the recipient was accepted, and by now
+// the message cannot be refused for one of them.
+func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, ref blob.Ref, receivedAt time.Time) error {
+	// Always in the same order, so two deliveries never wait for each other.
+	accounts = slices.Clone(accounts)
+	slices.Sort(accounts)
+	accounts = slices.Compact(accounts)
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		for _, account := range accounts {
+			modseq, err := next(ctx, tx,
+				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", ref.Size, account)
 			if err != nil {
-				return fmt.Errorf("mailbox %d: %w", mailbox, err)
+				return fmt.Errorf("account %d: %w", account, err)
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO mailbox_messages (mailbox_id, uid, message_id, modseq) VALUES (?, ?, ?, ?)",
-				mailbox, uid, id, modseq); err != nil {
-				return err
+			var mailbox uint64
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE account_id = ? AND role IN (?, 'inbox')
+				ORDER BY role = ? DESC LIMIT 1`, account, role, role).Scan(&mailbox); err != nil {
+				return fmt.Errorf("account %d: mailbox %s: %w", account, role, notFound(err))
+			}
+			if _, err := insertMessage(ctx, tx, account, modseq, NewMessage{Blob: ref, ReceivedAt: receivedAt}, []uint64{mailbox}, ""); err != nil {
+				return fmt.Errorf("account %d: %w", account, err)
 			}
 		}
 		return nil
 	})
-	return id, err
+	if err != nil {
+		return err
+	}
+	for _, account := range accounts {
+		s.hub.Changed(account)
+	}
+	return nil
 }
 
 // FlagChange says which flags and keywords to add and which to remove.

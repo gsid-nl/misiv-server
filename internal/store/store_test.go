@@ -518,3 +518,69 @@ func TestPutBlobWhileRemoving(t *testing.T) {
 		t.Error("no blob was removed, so this tested only half")
 	}
 }
+
+func TestFindRecipient(t *testing.T) {
+	f := newFixture(t)
+	shop := f.addAccount("ada+shop@example.com", 10)
+	for in, want := range map[string]uint64{
+		"ada@example.com": f.account, "ada+news@example.com": f.account, "ada+a+b@example.com": f.account, "ada+shop@example.com": shop,
+	} {
+		a, _ := address.Parse(in)
+		if got, err := f.FindRecipient(f.ctx, a); err != nil || got != want {
+			t.Errorf("%s: account %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for in, want := range map[string]error{
+		"bob@example.com": ErrNotFound, "+ada@example.com": ErrNotFound, "ada@example.org": ErrNoDomain,
+	} {
+		a, err := address.Parse(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.FindRecipient(f.ctx, a); !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", in, err, want)
+		}
+	}
+	if err := f.CheckQuota(f.ctx, shop, 10); err != nil {
+		t.Error(err)
+	}
+	if err := f.CheckQuota(f.ctx, shop, 11); !errors.Is(err, ErrOverQuota) {
+		t.Errorf("too large: %v", err)
+	}
+	if err := f.CheckQuota(f.ctx, f.account, 1<<40); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestDeliver(t *testing.T) {
+	f := newFixture(t)
+	grace := f.addAccount("grace@example.com", 5)
+	ref := f.put("a message for two")
+	signal, stop := f.hub.Subscribe(grace)
+	defer stop()
+	// One of the accounts does not exist: nobody gets it, so the sender can send it again.
+	if err := f.Deliver(f.ctx, []uint64{f.account, grace, 999999}, RoleInbox, ref, f.clock); !errors.Is(err, ErrNotFound) {
+		t.Errorf("got %v", err)
+	}
+	if used, _ := f.usage(f.account); used != 0 || len(f.list(f.account, f.inbox)) != 0 || len(signal) != 0 {
+		t.Error("a delivery that failed left something")
+	}
+	if err := f.Deliver(f.ctx, []uint64{grace, f.account, grace}, RoleJunk, ref, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range []uint64{f.account, grace} {
+		list := f.list(account, f.mailbox(account, RoleJunk))
+		if used, modseq := f.usage(account); len(list) != 1 || used != ref.Size || list[0].ModSeq != modseq {
+			t.Errorf("account %d: %+v, %d bytes", account, list, used)
+		}
+	}
+	if len(signal) != 1 {
+		t.Error("no signal")
+	}
+	if _, err := f.db.Exec("UPDATE mailboxes SET role = NULL WHERE account_id = ? AND role = 'junk'", f.account); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Deliver(f.ctx, []uint64{f.account}, RoleJunk, ref, f.clock); err != nil || len(f.list(f.account, f.inbox)) != 1 {
+		t.Errorf("without a junk mailbox: %v", err)
+	}
+}

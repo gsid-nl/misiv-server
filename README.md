@@ -2,8 +2,8 @@
 
 An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
-Status: early development. The base is there (configuration, database, storage of messages); it
-does not receive or send mail yet.
+Status: early development. It receives mail for its own domains and stores it, after checking
+SPF, DKIM and DMARC. There is no way to read that mail yet (JMAP is next), and it does not send.
 
 ## Why
 
@@ -47,6 +47,8 @@ To run the server, give it a database and a directory, in the environment or in
 ```sh
 export MISIV_DATABASE_URL=mysql://misiv:secret@127.0.0.1:3306/misiv
 export MISIV_DATA_DIR=$HOME/misiv-data
+export MISIV_HOSTNAME=mail.example.com
+export MISIV_SMTP_LISTEN=127.0.0.1:2525
 go run ./cmd/misiv-server domain:add example.com
 go run ./cmd/misiv-server account:add ada@example.com "Ada Lovelace"
 go run ./cmd/misiv-server serve
@@ -57,12 +59,22 @@ go run ./cmd/misiv-server serve
 | `MISIV_DATABASE_URL` | | `mysql://user:password@host:3306/name`, or `?socket=/run/mysqld/mysqld.sock` |
 | `MISIV_DATABASE_MAX_CONNECTIONS` | `32` | size of the connection pool |
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
+| `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
+| `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |
+| `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | files in PEM, read again when they change; without them mail comes in unencrypted |
+| `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
-| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `worker`) |
+| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `worker`) |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:
 the server counts on a file being there after a power failure once it is synced.
+
+What it refuses, besides unknown addresses and full mailboxes: a message that fails DMARC when
+the domain in From asks for that (`p=reject`; with `p=quarantine` it goes to Junk), one without
+exactly one valid address in From, one with a malformed header, and one that passed more than
+100 servers. Every check is in the log, as JSON. A caching DNS resolver on the same machine is
+recommended: each message takes several lookups.
 
 ## License
 

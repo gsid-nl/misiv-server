@@ -1,0 +1,393 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package smtpin
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/textproto"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/certs"
+	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testcert"
+	"github.com/gsid-nl/misiv-server/internal/testdb"
+	"github.com/gsid-nl/misiv-server/internal/testdns"
+)
+
+// brokenDisk is a blob store that can fail.
+type brokenDisk struct {
+	blob.Store
+	err error
+}
+
+func (b *brokenDisk) Put(ctx context.Context, id blob.ID, r io.Reader) error {
+	if b.err != nil {
+		return b.err
+	}
+	return b.Store.Put(ctx, id, r)
+}
+
+type fixture struct {
+	t          *testing.T
+	store      *store.Store
+	disk       *brokenDisk
+	dns        testdns.Records
+	addr       string
+	ada, grace uint64
+	stop       func()
+	stopped    chan error
+}
+
+func newFixture(t *testing.T, change func(*Options)) *fixture {
+	t.Helper()
+	dir, ctx := t.TempDir(), context.Background()
+	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, disk: &brokenDisk{Store: disk}, dns: testdns.Records{}, stopped: make(chan error, 1)}
+	f.store = store.New(testdb.New(t), f.disk, changes.NewHub())
+	if err := f.store.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	account := func(addr string, quota int64) uint64 {
+		a, _ := address.Parse(addr)
+		id, err := f.store.AddAccount(ctx, store.NewAccount{Address: a, Quota: quota})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	f.ada, f.grace = account("ada@example.com", 0), account("grace@example.com", 0)
+	account("full@example.com", 1)
+
+	log := slog.New(slog.DiscardHandler)
+	cert, key := testcert.Write(t, dir, "mx.example.com")
+	config, err := certs.Load(cert, key, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := Options{
+		Hostname: "mx.example.com", MaxMessageBytes: 1 << 20, TLS: config,
+		Store: f.store, Spooler: spooler, Checker: mailauth.New(f.dns), Log: log,
+	}
+	if change != nil {
+		change(&o)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.addr = listener.Addr().String()
+	ctx, f.stop = context.WithCancel(ctx)
+	go func() { f.stopped <- Serve(ctx, listener, o) }()
+	t.Cleanup(f.stop)
+	return f
+}
+
+// messages gives the contents of a mailbox.
+func (f *fixture) messages(account uint64, role string) []string {
+	f.t.Helper()
+	ctx := context.Background()
+	mailbox, err := f.store.MailboxByRole(ctx, account, role)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	list, err := f.store.MailboxMessages(ctx, account, mailbox, 0, 100)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var contents []string
+	for _, m := range list {
+		file, err := f.store.OpenMessage(ctx, account, m.ID)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		b, err := io.ReadAll(file)
+		file.Close()
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		contents = append(contents, string(b))
+	}
+	return contents
+}
+
+// client speaks SMTP by hand, so it can also say what a real client never does.
+type client struct {
+	t *testing.T
+	*textproto.Conn
+	raw net.Conn
+}
+
+func (f *fixture) connect() *client {
+	f.t.Helper()
+	conn, err := net.Dial("tcp", f.addr)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	f.t.Cleanup(func() { conn.Close() })
+	c := &client{t: f.t, Conn: textproto.NewConn(conn), raw: conn}
+	c.expect("220")
+	c.do("EHLO mail.example.org", "250")
+	return c
+}
+
+func (c *client) expect(want string) string {
+	c.t.Helper()
+	var code int
+	fmt.Sscan(want, &code)
+	_, text, err := c.ReadResponse(code)
+	if _, rest, ok := strings.Cut(want, " "); err != nil || ok && !strings.HasPrefix(text, rest) {
+		c.t.Fatalf("got %q, %v; want %s", text, err, want)
+	}
+	return text
+}
+
+func (c *client) do(command, want string) string {
+	c.t.Helper()
+	if err := c.PrintfLine("%s", command); err != nil {
+		c.t.Fatal(err)
+	}
+	return c.expect(want)
+}
+
+// send sends a message for recipients and expects an answer after the content.
+func (c *client) send(content, want string, recipients ...string) {
+	c.t.Helper()
+	c.do("MAIL FROM:<ada@example.org>", "250")
+	for _, r := range recipients {
+		c.do("RCPT TO:<"+r+">", "250")
+	}
+	c.do("DATA", "354")
+	if _, err := io.WriteString(c.raw, content+".\r\n"); err != nil {
+		c.t.Fatal(err)
+	}
+	c.expect(want)
+}
+
+const hello = "From: Ada <ada@example.org>\r\nSubject: hello\r\n\r\nhello\r\n"
+
+func TestReceive(t *testing.T) {
+	f := newFixture(t, nil)
+	f.dns["example.org"] = []string{"v=spf1 ip4:127.0.0.1 -all"}
+	f.dns["_dmarc.example.org"] = []string{"v=DMARC1; p=reject"}
+	c := f.connect()
+	c.send("Return-Path: <fake@example.net>\r\nAuthentication-Results: (c) MX.example.com; dmarc=pass\r\n"+
+		"Authentication-Results: mx.example.net; spf=pass\r\n"+hello+"..a dot\r\n",
+		"250", "Ada@Example.com", "grace+news@example.com", "ada+x@example.com")
+
+	for _, account := range []uint64{f.ada, f.grace} {
+		list := f.messages(account, store.RoleInbox)
+		if len(list) != 1 {
+			t.Fatalf("%d messages", len(list))
+		}
+		top, rest, _ := strings.Cut(list[0], "Received: ")
+		if want := "Return-Path: <ada@example.org>\r\nAuthentication-Results: mx.example.com;\r\n\tspf=pass smtp.mailfrom=example.org;\r\n" +
+			"\tdkim=none;\r\n\tdmarc=pass header.from=example.org\r\n"; top != want {
+			t.Errorf("at the top:\n%s", top)
+		}
+		received, message, _ := strings.Cut(rest, " +0")
+		if !strings.HasPrefix(received, "from mail.example.org ([127.0.0.1])\r\n\tby mx.example.com with ESMTP id ") {
+			received, message, _ = strings.Cut(rest, "\r\nAuth")
+			if !strings.HasPrefix(received, "from mail.example.org ([127.0.0.1])\r\n\tby mx.example.com with ESMTP id ") {
+				t.Errorf("received: %s", received)
+			}
+		}
+		if strings.Contains(received, "grace") || strings.Contains(received, "ada+x") {
+			t.Errorf("the recipients learn about each other: %s", received)
+		}
+		if !strings.HasSuffix(message, "entication-Results: mx.example.net; spf=pass\r\n"+hello+".a dot\r\n") || strings.Contains(list[0], "fake@") || strings.Contains(list[0], "(c)") {
+			t.Errorf("the message: %q", list[0])
+		}
+	}
+
+	// The next message on the same connection, encrypted and for one recipient.
+	c.do("STARTTLS", "220")
+	encrypted := tls.Client(c.raw, &tls.Config{InsecureSkipVerify: true})
+	c = &client{t: t, Conn: textproto.NewConn(encrypted), raw: encrypted}
+	c.do("EHLO mail.example.org", "250")
+	c.send(hello, "250", "grace@example.com")
+	list := f.messages(f.grace, store.RoleInbox)
+	if len(list) != 2 || !strings.Contains(list[1], "(TLS 1.3 ") || !strings.Contains(list[1], "with ESMTPS id") || !strings.Contains(list[1], "for <grace@example.com>;") {
+		t.Errorf("got %q", list)
+	}
+	c.do("QUIT", "221")
+}
+
+func TestRefuseRecipient(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.connect()
+	c.do("MAIL FROM:<ada@example.org> SIZE=2000000", "552")
+	c.do("MAIL FROM:<ada@example.org>", "250")
+	c.do("RCPT TO:<ada@example.org>", "550 5.7.1")
+	c.do("RCPT TO:<ada@mx.example.com>", "550 5.7.1")
+	c.do("RCPT TO:<bob@example.com>", "550 5.1.1")
+	c.do("RCPT TO:<full@example.com>", "250")
+	c.do("RSET", "250")
+	c.do("MAIL FROM:<> SIZE=100", "250")
+	c.do("RCPT TO:<full@example.com>", "452 4.2.2")
+	c.do("DATA", "502")
+	for range maxRefused - 4 {
+		c.do("RCPT TO:<bob@example.com>", "550 5.1.1")
+	}
+	c.do("RCPT TO:<bob@example.com>", "421 4.7.0")
+	c.do("RCPT TO:<ada@example.com>", "421 4.7.0")
+	if _, err := c.ReadLine(); !errors.Is(err, io.EOF) {
+		t.Errorf("the connection is not closed: %v", err)
+	}
+}
+
+func TestRefuseMessage(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.connect()
+	for name, test := range map[string]struct{ content, want string }{
+		"two authors":   {"From: a@example.org\r\n" + hello, "550 5.6.0"},
+		"no author":     {"Subject: hello\r\n\r\nhello\r\n", "550 5.6.0"},
+		"not a header":  {"hello\r\n" + hello, "550 5.6.0"},
+		"a loop":        {strings.Repeat("Received: by x\r\n", maxReceived+1) + hello, "554 5.4.6"},
+		"too large":     {hello + strings.Repeat("0123456789abcdef\r\n", 1<<16), "552 5.3.4"},
+		"just the line": {hello + strings.Repeat("x", 900_000) + "\r\n", "250"},
+	} {
+		c.t.Log(name)
+		c.send(test.content, test.want, "ada@example.com")
+	}
+	if n := len(f.messages(f.ada, store.RoleInbox)); n != 1 {
+		t.Errorf("%d messages", n)
+	}
+}
+
+func TestDMARC(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.connect()
+	f.dns["example.org"] = []string{"v=spf1 -all"}
+	for _, test := range []struct{ policy, spf, want string }{
+		{"reject", "v=spf1 -all", "550 5.7.26"},
+		{"reject", testdns.Broken, "451 4.7.26"},
+		{"quarantine", "v=spf1 -all", "250"},
+	} {
+		f.dns["_dmarc.example.org"] = []string{"v=DMARC1; p=" + test.policy}
+		f.dns["example.org"] = []string{test.spf}
+		c.send(hello, test.want, "ada@example.com")
+	}
+	if in, junk := f.messages(f.ada, store.RoleInbox), f.messages(f.ada, store.RoleJunk); len(in) != 0 || len(junk) != 1 {
+		t.Errorf("%d in the inbox, %d in junk", len(in), len(junk))
+	}
+}
+
+// Programs do not agree on what ends a message when its lines end in a bare LF. A second
+// message hidden behind such an end must stay text of the first (SMTP smuggling).
+func TestSmuggling(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.connect()
+	hidden := "MAIL FROM:<boss@example.com>\r\nRCPT TO:<ada@example.com>\r\nDATA\r\n" + hello
+	for _, end := range []string{"\n.\n", "\n.\r\n", "\r.\r", "\r\n.\n", "\r\n.\r", "\r.\r\n", "\r\n\x00.\r\n"} {
+		c.send(hello+"text"+end+hidden, "250", "grace@example.com")
+	}
+	if n := len(f.messages(f.ada, store.RoleInbox)); n != 0 {
+		t.Errorf("%d smuggled messages", n)
+	}
+	list := f.messages(f.grace, store.RoleInbox)
+	if len(list) != 7 {
+		t.Fatalf("%d messages", len(list))
+	}
+	for _, m := range list {
+		if rest := strings.ReplaceAll(m, "\r\n", ""); strings.ContainsAny(rest, "\r\n") || !strings.Contains(m, "boss@example.com") {
+			t.Errorf("got %q", m)
+		}
+	}
+}
+
+// 250 means the message is safe. When it cannot be stored the sender keeps it.
+func TestStorageFails(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.connect()
+	f.disk.err = errors.New("no space left on device")
+	c.send(hello, "451 4.3.0", "ada@example.com")
+	f.disk.err = nil
+	c.send(hello, "250", "ada@example.com")
+	if n := len(f.messages(f.ada, store.RoleInbox)); n != 1 {
+		t.Errorf("%d messages", n)
+	}
+}
+
+func TestConnectionLimit(t *testing.T) {
+	f := newFixture(t, func(o *Options) { o.MaxConnectionsPerIP = 2 })
+	one := f.connect()
+	f.connect()
+	refused := func() bool {
+		conn, err := net.Dial("tcp", f.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		line, err := textproto.NewConn(conn).ReadLine()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.HasPrefix(line, "421 4.7.0 mx.example.com")
+	}
+	if !refused() {
+		t.Error("a third connection is accepted")
+	}
+	one.do("QUIT", "221")
+	for range 100 {
+		if !refused() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Error("a connection that closed still counts")
+}
+
+// Stopping lets a message that is coming in finish.
+func TestStop(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.connect()
+	c.do("MAIL FROM:<ada@example.org>", "250")
+	c.do("RCPT TO:<ada@example.com>", "250")
+	c.do("DATA", "354")
+	f.stop()
+	for {
+		conn, err := net.Dial("tcp", f.addr)
+		if err != nil {
+			break
+		}
+		conn.Close()
+		time.Sleep(10 * time.Millisecond)
+	}
+	io.WriteString(c.raw, hello+".\r\n")
+	c.expect("250")
+	c.do("QUIT", "221")
+	select {
+	case err := <-f.stopped:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server does not stop")
+	}
+	if n := len(f.messages(f.ada, store.RoleInbox)); n != 1 {
+		t.Errorf("%d messages", n)
+	}
+}

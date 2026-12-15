@@ -22,6 +22,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrExists: the name is taken.
 	ErrExists = errors.New("already exists")
+	// ErrNoDomain: the address is in a domain the server does not receive mail for.
+	ErrNoDomain = errors.New("not a domain of this server")
 	// ErrOverQuota: the message does not fit in the account.
 	ErrOverQuota = errors.New("account is over quota")
 	// ErrInvalid: a value that is not allowed.

@@ -56,6 +56,9 @@ func TestLoadRefuses(t *testing.T) {
 		"no value":        {db + "MISIV_ROLES", "expected NAME=value"},
 		"empty role":      {db + "MISIV_ROLES=imap,,jmap", "empty role"},
 		"relative path":   {db + "MISIV_DATA_DIR=data", "not an absolute path"},
+		"hostname":        {db + "MISIV_HOSTNAME=mail", "MISIV_HOSTNAME"},
+		"no key":          {db + "MISIV_TLS_CERTIFICATE=/etc/ssl/mail.pem", "set both or none"},
+		"message size":    {db + "MISIV_MAX_MESSAGE_MB=0", "not a number from 1 to 1024"},
 		"log level":       {db + "MISIV_LOG_LEVEL=loud", "not debug, info, warn or error"},
 	} {
 		t.Run(name, func(t *testing.T) {

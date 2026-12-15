@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
 )
 
 // DefaultFile is read when it exists and no --config is given.
@@ -32,6 +34,14 @@ type Config struct {
 	DataDir string
 	// HTTPListen is the address of the HTTP server, with /healthz.
 	HTTPListen string
+	// Hostname is the name of this server in the MX records; the server greets with it.
+	Hostname string
+	// SMTPListen is the address mail from other servers comes in on.
+	SMTPListen string
+	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS.
+	TLSCertificate, TLSKey string
+	// MaxMessageBytes is the size of the largest message that is accepted.
+	MaxMessageBytes int64
 	// Roles are the parts of the server this process runs; empty means all of them.
 	Roles []string
 	// LogLevel is debug, info, warn or error.
@@ -44,6 +54,11 @@ const (
 	databaseMaxConnections = "MISIV_DATABASE_MAX_CONNECTIONS"
 	dataDir                = "MISIV_DATA_DIR"
 	httpListen             = "MISIV_HTTP_LISTEN"
+	hostname               = "MISIV_HOSTNAME"
+	smtpListen             = "MISIV_SMTP_LISTEN"
+	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
+	tlsKey                 = "MISIV_TLS_KEY"
+	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
 	roles                  = "MISIV_ROLES"
 	logLevel               = "MISIV_LOG_LEVEL"
 )
@@ -53,6 +68,11 @@ var defaults = map[string]string{
 	databaseMaxConnections: "32",
 	dataDir:                "/var/lib/misiv-server",
 	httpListen:             "127.0.0.1:8090",
+	hostname:               "",
+	smtpListen:             ":25",
+	tlsCertificate:         "",
+	tlsKey:                 "",
+	maxMessageMB:           "50",
 	roles:                  "all",
 	logLevel:               "info",
 }
@@ -123,6 +143,11 @@ func parse(values map[string]string) (Config, error) {
 		DatabaseURL: values[databaseURL],
 		DataDir:     values[dataDir],
 		HTTPListen:  values[httpListen],
+		Hostname:    values[hostname],
+		SMTPListen:  values[smtpListen],
+
+		TLSCertificate: values[tlsCertificate],
+		TLSKey:         values[tlsKey],
 	}
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("%s is not set", databaseURL)
@@ -135,6 +160,19 @@ func parse(values map[string]string) (Config, error) {
 		return c, fmt.Errorf("%s: %q is not a number of at least 2", databaseMaxConnections, values[databaseMaxConnections])
 	}
 	c.DatabaseMaxConnections = n
+	if c.Hostname != "" {
+		if c.Hostname, err = address.Domain(c.Hostname); err != nil {
+			return c, fmt.Errorf("%s: %w", hostname, err)
+		}
+	}
+	if (c.TLSCertificate == "") != (c.TLSKey == "") {
+		return c, fmt.Errorf("%s and %s belong together: set both or none", tlsCertificate, tlsKey)
+	}
+	mb, err := strconv.ParseInt(values[maxMessageMB], 10, 64)
+	if err != nil || mb < 1 || mb > 1024 {
+		return c, fmt.Errorf("%s: %q is not a number from 1 to 1024", maxMessageMB, values[maxMessageMB])
+	}
+	c.MaxMessageBytes = mb << 20
 	if err := c.LogLevel.UnmarshalText([]byte(values[logLevel])); err != nil {
 		return c, fmt.Errorf("%s: %q is not debug, info, warn or error", logLevel, values[logLevel])
 	}
