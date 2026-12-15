@@ -8,6 +8,19 @@ postconf -e myhostname=mx.example.com mydestination= inet_interfaces=127.0.0.1 i
   virtual_mailbox_domains=example.com virtual_mailbox_maps=texthash:/etc/postfix/users \
   virtual_transport=lmtp:unix:private/dovecot-lmtp maillog_file=/var/log/postfix.log compatibility_level=3.10
 for i in $(seq 0 99); do echo "u$i@example.com x"; done > /etc/postfix/users
+# To measure sending: everything for other domains goes to this server.
+[ -z "${RELAYHOST:-}" ] || postconf -e "relayhost=$RELAYHOST"
+if [ -n "${DKIM:-}" ]; then
+  # A socket in the queue directory, which is all that smtpd sees. Over TCP every message
+  # waits 80 ms, because the two ends wait for each other's acknowledgements.
+  mkdir -p /etc/dkimkeys /run/opendkim /srv/spool/opendkim
+  opendkim-genkey -b 2048 -d example.com -s bench -D /etc/dkimkeys
+  chown -R opendkim:opendkim /etc/dkimkeys /run/opendkim /srv/spool/opendkim
+  echo 'UMask 000' > /etc/opendkim.conf
+  opendkim -x /etc/opendkim.conf -u opendkim -s bench -d example.com -k /etc/dkimkeys/bench.private -b s -c relaxed/relaxed \
+    -p local:/srv/spool/opendkim/socket -P /run/opendkim/pid
+  postconf -e smtpd_milters=unix:opendkim/socket
+fi
 postconf -M -X smtp/inet
 postconf -M '127.0.0.1:2526/inet=127.0.0.1:2526 inet n - y - - smtpd'
 mkdir -p /srv/spool && postconf -e queue_directory=/srv/spool

@@ -7,6 +7,11 @@
 # With BENCH_READ=100000 it measures reading a mailbox of that many messages instead, over
 # JMAP or over IMAP. See bench/read.
 #
+# With BENCH_SEND=1 it measures sending instead: from a mail program that logs in, until the
+# message is at a server that throws it away (bench/sink). That needs the source of LessorMQ,
+# in ../lessormq or in BENCH_LESSORMQ. Misiv signs what it sends, and Postfix only with
+# BENCH_DKIM=1.
+#
 # Needs Docker. Everything it makes is in a temporary directory and two volumes, and gone
 # when it ends.
 set -euo pipefail
@@ -15,7 +20,7 @@ WHAT=${1:?misiv or postfix}
 TMP=$(mktemp -d "${BENCH_DIR:-$HOME/.cache}/misiv-bench.XXXXXX")
 cleanup() {
   set +e
-  [ -n "${SERVER:-}" ] && kill "$SERVER" 2>/dev/null && wait "$SERVER" 2>/dev/null
+  for pid in ${SERVER:-} ${QUEUE:-} ${SINK:-}; do kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; done
   [ -f "$TMP/log" ] && grep '"level":"ERROR"' "$TMP/log" | head -3 | cut -c1-600 >&2
   docker rm -fv misiv-bench >/dev/null 2>&1
   rm -rf "$TMP"
@@ -23,6 +28,14 @@ cleanup() {
 trap cleanup EXIT
 go build -o "$TMP/load" ./bench/load
 go build -o "$TMP/misiv-server" ./cmd/misiv-server
+
+if [ -n "${BENCH_SEND:-}" ]; then
+  go build -o "$TMP/sink" ./bench/sink
+  "$TMP/sink" -delay "${BENCH_SINK_DELAY:-0}" &
+  SINK=$!
+  LESSORMQ=$(realpath "${BENCH_LESSORMQ:-../lessormq}")
+  [ "$WHAT" = postfix ] || (cd "$LESSORMQ/server" && go build -o "$TMP/lessormq" ./cmd/lessormq)
+fi
 
 wait_for() { # a command that works once it is ready
   for _ in $(seq 1 120); do "$@" >/dev/null 2>&1 && return; sleep 0.5; done
@@ -32,7 +45,7 @@ wait_for() { # a command that works once it is ready
 
 if [ "$WHAT" = postfix ]; then
   docker build -q -t misiv-bench-postfix bench/postfix >/dev/null
-  docker run -d --name misiv-bench --network host -v /srv misiv-bench-postfix >/dev/null
+  docker run -d --name misiv-bench --network host -v /srv ${BENCH_SEND:+-e RELAYHOST=[127.0.0.1]:2600} ${BENCH_DKIM:+-e DKIM=1} misiv-bench-postfix >/dev/null
   ADDR=127.0.0.1:2526
   delivered() { docker exec misiv-bench sh -c 'find /srv/mail -path "*/new/*" -type f | wc -l'; }
 else
@@ -45,22 +58,44 @@ else
   export MISIV_SMTP_MAX_CONNECTIONS_PER_IP=1000
   "$TMP/misiv-server" domain:add example.com 2>/dev/null
   seq 0 99 | xargs -P 8 -I{} sh -c "echo testtest | '$TMP/misiv-server' account:add u{}@example.com"
+  if [ -n "${BENCH_SEND:-}" ]; then
+    docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench -e 'CREATE DATABASE lessormq'
+    export DATABASE_QUEUE_URL=mysql://root:bench@127.0.0.1:33063/lessormq LISTEN=127.0.0.1:18097
+    "$TMP/lessormq" migrate >/dev/null 2>&1
+    OPERATOR=$("$TMP/lessormq" operator-key:create 2>/dev/null | tail -n 1)
+    "$TMP/lessormq" serve >"$TMP/lessormq.log" 2>&1 &
+    QUEUE=$!
+    wait_for curl -sf http://127.0.0.1:18097/healthz
+    MISIV_LESSORMQ_KEY=$(curl -sS -X POST http://127.0.0.1:18097/v1/tenants -H "Authorization: Bearer $OPERATOR" -H 'Content-Type: application/json' \
+      -d '{"name": "misiv"}' | sed 's/.*"secret": *"\([^"]*\)".*/\1/')
+    ADDR=127.0.0.1:2587
+    export MISIV_LESSORMQ_KEY MISIV_LESSORMQ_URL=http://127.0.0.1:18097 MISIV_RELAY=smtp://127.0.0.1:2600 MISIV_RECIPIENTS_PER_HOUR=0
+    export MISIV_SUBMISSION_LISTEN=$ADDR MISIV_SUBMISSION_TLS_LISTEN=
+  fi
   "$TMP/misiv-server" serve 2>"$TMP/log" &
   SERVER=$!
   delivered() { docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -N -e 'SELECT COUNT(*) FROM messages'; }
+fi
+LOAD=()
+if [ -n "${BENCH_SEND:-}" ]; then
+  LOAD=(-from u0@example.com -domain example.org)
+  [ "$WHAT" = postfix ] || LOAD+=(-login testtest)
+  delivered() { curl -s http://127.0.0.1:2601/; }
 fi
 wait_for bash -c "exec 3<>/dev/tcp/${ADDR%:*}/${ADDR#*:} && head -c 3 <&3 | grep -q 220"
 
 total=0
 measure() { # connections, messages, bytes, recipients
-  total=$((total + $2 * $4))
-  local began ended
+  local began ended copies=$4
+  # What goes to several recipients in one domain is one message for the next server.
+  [ -z "${BENCH_SEND:-}" ] || copies=1
+  total=$((total + $2 * copies))
   printf '%-8s c=%-4s %8s bytes, %s rcpt, flush %s: ' "$WHAT" "$1" "$3" "$4" "$("$TMP/load" -flush "$TMP")"
   began=$(date +%s.%N)
-  "$TMP/load" -addr "$ADDR" -c "$1" -n "$2" -size "$3" -rcpt "$4"
+  "$TMP/load" -addr "$ADDR" -c "$1" -n "$2" -size "$3" -rcpt "$4" "${LOAD[@]}"
   while [ "$(delivered)" -lt "$total" ]; do sleep 0.1; done
   ended=$(date +%s.%N)
-  awk -v b="$began" -v e="$ended" -v n="$2" 'BEGIN { printf "%42s in the mailbox after %.2fs: %.0f/s\n", "", e - b, n / (e - b) }'
+  awk -v b="$began" -v e="$ended" -v n="$2" 'BEGIN { printf "%42s all delivered after %.2fs: %.0f/s\n", "", e - b, n / (e - b) }'
 }
 if [ -n "${BENCH_READ:-}" ]; then
   go build -o "$TMP/read" ./bench/read
@@ -92,12 +127,15 @@ PERL
   exit
 fi
 N=${BENCH_N:-3000}
-# Warm up. The large ones go through the whole log of a new database (96 MB), which is slower
-# the first time than it ever is again.
-"$TMP/load" -addr "$ADDR" -c 10 -n 200 >/dev/null
-"$TMP/load" -addr "$ADDR" -c 10 -n 600 -size 240000 >/dev/null
-total=800
+# Warm up, so it is a server that runs for a while. A new database makes its files larger bit
+# by bit, and everybody waits for that. The large ones go through its whole log (96 MB), which
+# is slower the first time than it ever is again.
+WARM=${BENCH_WARM:-20000}
+"$TMP/load" -addr "$ADDR" -c 50 -n "$WARM" "${LOAD[@]}" >/dev/null
+"$TMP/load" -addr "$ADDR" -c 10 -n 600 -size 240000 "${LOAD[@]}" >/dev/null
+total=$((WARM + 600))
 while [ "$(delivered)" -lt "$total" ]; do sleep 0.1; done
+sleep 8 # until the worker moved them
 if [ -z "${BENCH_ONLY_MANY:-}" ]; then
   measure 1 $((N / 5)) 4096 1
   measure 10 "$N" 4096 1

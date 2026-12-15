@@ -28,7 +28,10 @@ func main() {
 	count := flag.Int("n", 1000, "messages")
 	size := flag.Int("size", 4096, "bytes of a message")
 	recipients := flag.Int("rcpt", 1, "recipients of a message")
-	users := flag.Int("users", 100, "the mailboxes are u0 to u99@example.com")
+	users := flag.Int("users", 100, "the recipients are u0 to u99")
+	from := flag.String("from", "load@bench.invalid", "who sends")
+	domain := flag.String("domain", "example.com", "the domain of the recipients")
+	login := flag.String("login", "", "the password to log in with, for the address in -from")
 	flush := flag.String("flush", "", "only measure how long the disk of this directory takes to make 4 KB safe")
 	flag.Parse()
 	if *flush != "" {
@@ -51,17 +54,20 @@ func main() {
 			s := &session{w: conn, r: bufio.NewReader(conn)}
 			s.expect("220")
 			s.do("EHLO load.bench.invalid\r\n", "250")
+			if *login != "" {
+				s.do("AUTH PLAIN "+base64.StdEncoding.EncodeToString([]byte("\x00"+*from+"\x00"+*login))+"\r\n", "235")
+			}
 			for {
 				n := int(next.Add(1)) - 1
 				if n >= *count {
 					s.do("QUIT\r\n", "221")
 					return
 				}
-				content := append(header(n), body...)
+				content := append(header(*from, n), body...)
 				began := time.Now()
-				s.do("MAIL FROM:<load@bench.invalid>\r\n", "250")
+				s.do("MAIL FROM:<"+*from+">\r\n", "250")
 				for r := range *recipients {
-					s.do(fmt.Sprintf("RCPT TO:<u%d@example.com>\r\n", (n+r)%*users), "250")
+					s.do(fmt.Sprintf("RCPT TO:<u%d@%s>\r\n", (n+r)%*users, *domain), "250")
 				}
 				s.do("DATA\r\n", "354")
 				s.do(string(content), "250")
@@ -105,9 +111,9 @@ func flushTime(dir string) time.Duration {
 }
 
 // header makes a header that no other message has, so no two messages are the same.
-func header(n int) []byte {
-	return fmt.Appendf(nil, "From: Load <load@bench.invalid>\r\nTo: list@example.com\r\nSubject: message %d\r\nMessage-ID: <%d.%s@bench.invalid>\r\nDate: %s\r\n\r\n",
-		n, n, rand.Text(), time.Now().Format(time.RFC1123Z))
+func header(from string, n int) []byte {
+	return fmt.Appendf(nil, "From: Load <%s>\r\nTo: list@example.com\r\nSubject: message %d\r\nMessage-ID: <%d.%s@bench.invalid>\r\nDate: %s\r\n\r\n",
+		from, n, n, rand.Text(), time.Now().Format(time.RFC1123Z))
 }
 
 // text makes the body, as an attachment looks. It is the same for all messages: making it
