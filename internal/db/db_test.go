@@ -37,6 +37,24 @@ func TestParseURL(t *testing.T) {
 	}
 }
 
+// DDL commits by itself, so a server that stops during a migration leaves half of it.
+func TestMigrateAfterHalf(t *testing.T) {
+	database := testdb.New(t)
+	for _, statement := range []string{
+		"DELETE FROM schema_migrations WHERE version >= 3", "DROP TABLE uploads", "ALTER TABLE destroyed DROP COLUMN thread_id",
+	} {
+		if _, err := database.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Migrate(context.Background(), database, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec("SELECT d.thread_id FROM destroyed d JOIN uploads u ON u.account_id = d.account_id"); err != nil {
+		t.Error(err)
+	}
+}
+
 // testdb.New migrated already: a second run does nothing, and a database of a newer server
 // is refused instead of used with a schema this one does not know.
 func TestMigrateAgain(t *testing.T) {

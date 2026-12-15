@@ -1,0 +1,497 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/message"
+)
+
+// Email is a message with everything a client shows in a list.
+type Email struct {
+	Message
+	// Mailboxes are the mailboxes it is in.
+	Mailboxes []uint64
+	// Content is nil when it was not asked for.
+	Content *message.Content
+}
+
+// Emails gives messages of an account. One that is not there is not in the result.
+func (s *Store) Emails(ctx context.Context, account uint64, ids []uint64, withContent bool) (map[uint64]Email, error) {
+	type unread struct {
+		version int
+		stored  []byte
+	}
+	emails := map[uint64]Email{}
+	contents := map[uint64]unread{}
+	for part := range slices.Chunk(ids, chunk) {
+		columns, join := ", 0, NULL", ""
+		if withContent {
+			columns, join = ", b.content_version, b.content", " JOIN blobs b ON b.hash = m.blob_hash"
+		}
+		rows, err := s.db.QueryContext(ctx, "SELECT "+messageColumns+", m.modseq"+columns+" FROM messages m"+join+
+			" WHERE m.account_id = ? AND m.id IN ("+marks(len(part), "?")+")", append([]any{account}, values(part)...)...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanAll(rows, func() error {
+			var e Email
+			var c unread
+			if err := e.scan(rows, &e.ModSeq, &c.version, &c.stored); err != nil {
+				return err
+			}
+			emails[e.ID], contents[e.ID] = e, c
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		in, err := s.db.QueryContext(ctx, "SELECT message_id, mailbox_id FROM mailbox_messages WHERE message_id IN ("+marks(len(part), "?")+
+			") ORDER BY message_id, mailbox_id", values(part)...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanAll(in, func() error {
+			var id, mailbox uint64
+			if err := in.Scan(&id, &mailbox); err != nil {
+				return err
+			}
+			if e, ok := emails[id]; ok {
+				e.Mailboxes = append(e.Mailboxes, mailbox)
+				emails[id] = e
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for id, e := range emails {
+		if len(e.Mailboxes) == 0 {
+			// Destroyed between the two queries.
+			delete(emails, id)
+			continue
+		}
+		if withContent {
+			c, err := s.content(ctx, e.Blob.ID, contents[id].version, contents[id].stored)
+			if err != nil {
+				return nil, fmt.Errorf("message %d: %w", id, err)
+			}
+			e.Content = c
+			emails[id] = e
+		}
+	}
+	return emails, nil
+}
+
+// Filter selects messages: a Condition or an Operator.
+type Filter interface {
+	// where writes the filter as SQL for q.
+	where(q *query) (string, error)
+}
+
+// Condition selects the messages for which all of its fields are true. A field that is zero
+// is not looked at.
+type Condition struct {
+	Mailbox       uint64
+	NotMailboxes  []uint64 // is in a mailbox that is none of these
+	Before, After time.Time
+	MinSize       int64
+	SmallerThan   int64
+	// Keywords of the message, or of the thread it is in. These include $seen, $flagged,
+	// $answered and $draft.
+	HasKeyword, NotKeyword                              string
+	AllInThreadHave, SomeInThreadHave, NoneInThreadHave string
+	HasAttachment                                       *bool
+	Text, From, To, Cc, Bcc, Subject                    string
+}
+
+// Operator is AND, OR or NOT over other filters. NOT is true when none of them is.
+type Operator struct {
+	Name    string
+	Filters []Filter
+}
+
+// SortKey is something to sort by.
+type SortKey struct {
+	// By is receivedAt, sentAt, size, from, to, subject or hasKeyword.
+	By         string
+	Keyword    string
+	Descending bool
+}
+
+// Query is a search for messages.
+type Query struct {
+	Filter Filter
+	// Sort is empty for the newest first.
+	Sort []SortKey
+	// CollapseThreads leaves only the first message of each thread.
+	CollapseThreads bool
+	// Position is where the result starts; negative is from the end. With an Anchor it starts
+	// at that message plus AnchorOffset instead.
+	Position     int
+	Anchor       uint64
+	AnchorOffset int
+	Limit        int
+	// CountTotal asks for the number of messages without the limit.
+	CountTotal bool
+}
+
+// Result is what a Query found.
+type Result struct {
+	IDs      []uint64
+	Position int
+	// Total is -1 when it was not asked for and not found out on the way.
+	Total int
+}
+
+// ErrAnchorNotFound: the anchor of a Query is not in its result.
+var ErrAnchorNotFound = errors.New("the anchor is not in the result")
+
+// query builds the SQL of a Query. t is the table that is read: mailbox_messages when only
+// one mailbox is looked in, which has an index for that, and otherwise messages. Both have
+// the columns a list needs.
+type query struct {
+	account           uint64
+	id                string
+	messages, content bool // these tables are needed as well
+	args              []any
+}
+
+func (q *query) arg(v ...any) { q.args = append(q.args, v...) }
+
+// Query searches the messages of an account.
+func (s *Store) Query(ctx context.Context, account uint64, request Query) (Result, error) {
+	q := &query{account: account}
+	from, filter := "messages t", request.Filter
+	var conditions []string
+	if mailbox, rest, ok := singleMailbox(filter); ok {
+		// The mailbox has to be of the account, because nothing else looks at that here.
+		var one int
+		if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM mailboxes WHERE id = ? AND account_id = ?", mailbox, account).Scan(&one); err != nil {
+			return Result{}, notFound(err)
+		}
+		from, filter, q.id = "mailbox_messages t", rest, "t.message_id"
+		conditions = append(conditions, "t.mailbox_id = ?")
+		q.arg(mailbox)
+	} else {
+		q.id = "t.id"
+		conditions = append(conditions, "t.account_id = ?")
+		q.arg(account)
+	}
+	if filter != nil {
+		where, err := filter.where(q)
+		if err != nil {
+			return Result{}, err
+		}
+		conditions = append(conditions, where)
+	}
+	whereArgs := slices.Clone(q.args)
+	order, err := q.order(request.Sort)
+	if err != nil {
+		return Result{}, err
+	}
+	if q.content || q.messages {
+		if from == "mailbox_messages t" {
+			from += " JOIN messages m ON m.id = t.message_id"
+		} else {
+			from += " JOIN messages m ON m.id = t.id"
+		}
+	}
+	if q.content {
+		from += " JOIN blobs b ON b.hash = m.blob_hash"
+	}
+	tail := " FROM " + from + " WHERE " + strings.Join(conditions, " AND ")
+
+	result := Result{Total: -1}
+	if request.CountTotal || request.Position < 0 && request.Anchor == 0 {
+		count := "COUNT(*)"
+		if request.CollapseThreads {
+			count = "COUNT(DISTINCT t.thread_id)"
+		}
+		if err := s.db.QueryRowContext(ctx, "SELECT "+count+tail, whereArgs...).Scan(&result.Total); err != nil {
+			return Result{}, err
+		}
+	}
+	start := request.Position
+	if request.Anchor != 0 {
+		start = 0
+	} else if start < 0 {
+		start = max(0, result.Total+start)
+	}
+	if request.Limit <= 0 && request.Anchor == 0 {
+		result.Position = start
+		return result, nil
+	}
+
+	// The order also has the ID, so it is the same every time.
+	statement := "SELECT " + q.id + ", t.thread_id" + tail + " ORDER BY " + order + " LIMIT ? OFFSET ?"
+	read := func(limit, offset int) ([][2]uint64, error) {
+		rows, err := s.db.QueryContext(ctx, statement, append(slices.Clone(q.args), limit, offset)...)
+		if err != nil {
+			return nil, err
+		}
+		var list [][2]uint64
+		return list, scanAll(rows, func() error {
+			var r [2]uint64
+			err := rows.Scan(&r[0], &r[1])
+			list = append(list, r)
+			return err
+		})
+	}
+	if !request.CollapseThreads && request.Anchor == 0 {
+		rows, err := read(request.Limit, start)
+		if err != nil {
+			return Result{}, err
+		}
+		for _, r := range rows {
+			result.IDs = append(result.IDs, r[0])
+		}
+		result.Position = start
+		return result, nil
+	}
+
+	// Otherwise the result is counted from its start.
+	var ids []uint64
+	seen := map[uint64]bool{}
+	anchor, end := -1, start+request.Limit
+	for offset, size := 0, max(2*request.Limit+start, 200); ; offset, size = offset+size, min(4*size, 20000) {
+		rows, err := read(size, offset)
+		if err != nil {
+			return Result{}, err
+		}
+		for _, r := range rows {
+			if request.CollapseThreads {
+				if seen[r[1]] {
+					continue
+				}
+				seen[r[1]] = true
+			}
+			if r[0] == request.Anchor && request.Anchor != 0 {
+				anchor = len(ids)
+				start = max(0, anchor+request.AnchorOffset)
+				end = start + request.Limit
+			}
+			ids = append(ids, r[0])
+		}
+		found := request.Anchor == 0 || anchor >= 0
+		if len(rows) < size {
+			if !found {
+				return Result{}, ErrAnchorNotFound
+			}
+			break
+		}
+		if found && len(ids) >= end {
+			break
+		}
+	}
+	result.Position = start
+	if start < len(ids) {
+		result.IDs = ids[start:min(end, len(ids))]
+	}
+	return result, nil
+}
+
+// singleMailbox finds a mailbox that every message has to be in, and gives the filter
+// without it.
+func singleMailbox(f Filter) (mailbox uint64, rest Filter, ok bool) {
+	switch f := f.(type) {
+	case Condition:
+		if f.Mailbox != 0 {
+			mailbox = f.Mailbox
+			f.Mailbox = 0
+			return mailbox, f, true
+		}
+	case Operator:
+		if f.Name != "AND" {
+			break
+		}
+		for i, child := range f.Filters {
+			if mailbox, rest, ok := singleMailbox(child); ok {
+				filters := slices.Clone(f.Filters)
+				filters[i] = rest
+				return mailbox, Operator{Name: "AND", Filters: filters}, true
+			}
+		}
+	}
+	return 0, f, false
+}
+
+func (o Operator) where(q *query) (string, error) {
+	if len(o.Filters) == 0 {
+		if o.Name == "OR" {
+			return "FALSE", nil
+		}
+		return "TRUE", nil
+	}
+	parts := make([]string, len(o.Filters))
+	for i, f := range o.Filters {
+		var err error
+		if parts[i], err = f.where(q); err != nil {
+			return "", err
+		}
+	}
+	switch o.Name {
+	case "AND":
+		return "(" + strings.Join(parts, " AND ") + ")", nil
+	case "OR":
+		return "(" + strings.Join(parts, " OR ") + ")", nil
+	case "NOT":
+		return "NOT (" + strings.Join(parts, " OR ") + ")", nil
+	}
+	return "", fmt.Errorf("operator %q: %w", o.Name, ErrInvalid)
+}
+
+func (c Condition) where(q *query) (string, error) {
+	var parts []string
+	add := func(sql string, args ...any) {
+		parts = append(parts, sql)
+		q.arg(args...)
+	}
+	if c.Mailbox != 0 {
+		add("EXISTS (SELECT 1 FROM mailbox_messages i WHERE i.message_id = "+q.id+" AND i.mailbox_id = ?)", c.Mailbox)
+	}
+	if len(c.NotMailboxes) > 0 {
+		add("EXISTS (SELECT 1 FROM mailbox_messages o WHERE o.message_id = "+q.id+" AND o.mailbox_id NOT IN ("+marks(len(c.NotMailboxes), "?")+"))",
+			values(c.NotMailboxes)...)
+	}
+	if !c.Before.IsZero() {
+		add("t.received_at < ?", c.Before.UTC())
+	}
+	if !c.After.IsZero() {
+		add("t.received_at >= ?", c.After.UTC())
+	}
+	if c.MinSize != 0 {
+		q.messages = true
+		add("m.size >= ?", c.MinSize)
+	}
+	if c.SmallerThan != 0 {
+		q.messages = true
+		add("m.size < ?", c.SmallerThan)
+	}
+	for _, k := range []struct {
+		keyword, before, after string
+		inThread               bool
+	}{
+		{c.HasKeyword, "", "", false},
+		{c.NotKeyword, "NOT ", "", false},
+		{c.AllInThreadHave, "NOT EXISTS (SELECT 1 FROM messages h WHERE h.account_id = ? AND h.thread_id = t.thread_id AND NOT ", ")", true},
+		{c.SomeInThreadHave, "EXISTS (SELECT 1 FROM messages h WHERE h.account_id = ? AND h.thread_id = t.thread_id AND ", ")", true},
+		{c.NoneInThreadHave, "NOT EXISTS (SELECT 1 FROM messages h WHERE h.account_id = ? AND h.thread_id = t.thread_id AND ", ")", true},
+	} {
+		if k.keyword == "" {
+			continue
+		}
+		table := "t"
+		if k.inThread {
+			table = "h"
+			q.arg(q.account)
+		}
+		has, arg := hasKeyword(table, k.keyword)
+		add(k.before+has+k.after, arg)
+	}
+	if c.HasAttachment != nil {
+		q.content = true
+		add("b.has_attachment = ?", *c.HasAttachment)
+	}
+	for _, t := range []struct{ text, column string }{
+		{c.From, "b.from_text"}, {c.To, "b.to_text"}, {c.Cc, "b.cc_text"}, {c.Bcc, "b.bcc_text"}, {c.Subject, "b.subject"},
+	} {
+		// Every word has to be there, in any order.
+		for _, word := range searchWords(t.text) {
+			q.content = true
+			add("COALESCE("+t.column+", '') LIKE ?", word)
+		}
+	}
+	for _, word := range searchWords(c.Text) {
+		q.content = true
+		add("(b.subject LIKE ? OR b.from_text LIKE ? OR COALESCE(b.to_text, '') LIKE ? OR COALESCE(b.cc_text, '') LIKE ? OR COALESCE(b.bcc_text, '') LIKE ?)",
+			word, word, word, word, word)
+	}
+	if len(parts) == 0 {
+		return "TRUE", nil
+	}
+	return "(" + strings.Join(parts, " AND ") + ")", nil
+}
+
+var flagNames = map[string]Flags{"$seen": Seen, "$answered": Answered, "$flagged": Flagged, "$draft": Draft}
+
+// hasKeyword gives SQL that tells whether a row of messages or mailbox_messages has a
+// keyword, and its argument.
+func hasKeyword(table, keyword string) (string, any) {
+	keyword = strings.ToLower(keyword)
+	if flag, ok := flagNames[keyword]; ok {
+		return "(" + table + ".flags & ? <> 0)", flag
+	}
+	return "(CONCAT(' ', " + table + ".keywords, ' ') LIKE ?)", "% " + escapeLike(keyword) + " %"
+}
+
+var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
+
+// searchWords gives the words of a search as patterns for LIKE. What is in quotes is one
+// word.
+func searchWords(text string) []string {
+	var patterns []string
+	for i, part := range strings.Split(text, `"`) {
+		words := strings.Fields(part)
+		if i%2 == 1 {
+			words = []string{strings.TrimSpace(part)}
+		}
+		for _, word := range words {
+			if word != "" {
+				patterns = append(patterns, "%"+escapeLike(searchText(word, 200))+"%")
+			}
+		}
+	}
+	return patterns
+}
+
+func (q *query) order(sort []SortKey) (string, error) {
+	if len(sort) == 0 {
+		sort = []SortKey{{By: "receivedAt", Descending: true}}
+	}
+	var keys []string
+	descending := false
+	for _, key := range sort {
+		var expression string
+		switch key.By {
+		case "receivedAt":
+			expression = "t.received_at"
+		case "size":
+			q.messages = true
+			expression = "m.size"
+		case "sentAt":
+			q.content = true
+			expression = "b.sent_at"
+		case "from":
+			q.content = true
+			expression = "b.from_text"
+		case "to":
+			q.content = true
+			expression = "b.to_text"
+		case "subject":
+			q.content = true
+			expression = "b.subject"
+		case "hasKeyword":
+			has, arg := hasKeyword("t", key.Keyword)
+			q.arg(arg)
+			expression = has
+		default:
+			return "", fmt.Errorf("sort by %q: %w", key.By, ErrInvalid)
+		}
+		if descending = key.Descending; descending {
+			expression += " DESC"
+		}
+		keys = append(keys, expression)
+	}
+	// In the direction of the last key, so the index is read in one direction.
+	if descending {
+		return strings.Join(keys, ", ") + ", " + q.id + " DESC", nil
+	}
+	return strings.Join(keys, ", ") + ", " + q.id, nil
+}

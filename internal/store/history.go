@@ -1,0 +1,144 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// State is a point in the history of an account: after the change with this MODSEQ. When
+// there are too many changes to give at once, they are given in the order of their IDs: then
+// Until is the MODSEQ at the start of that, and After the last ID that was given.
+type State struct{ ModSeq, Until, After uint64 }
+
+func (s State) String() string {
+	if s.Until == 0 {
+		return strconv.FormatUint(s.ModSeq, 10)
+	}
+	return fmt.Sprintf("%d-%d-%d", s.ModSeq, s.Until, s.After)
+}
+
+// ParseState reads what String wrote.
+func ParseState(text string) (State, error) {
+	var s State
+	parts := strings.Split(text, "-")
+	for i, part := range parts {
+		n, err := strconv.ParseUint(part, 10, 64)
+		if err != nil || len(parts) != 1 && len(parts) != 3 || i == 1 && n == 0 {
+			return State{}, fmt.Errorf("state %q: %w", text, ErrInvalid)
+		}
+		*[]*uint64{&s.ModSeq, &s.Until, &s.After}[i] = n
+	}
+	return s, nil
+}
+
+// State gives the state of an account now. Read it before anything it is the state of:
+// what changes in between is then given once more, and never missed.
+func (s *Store) State(ctx context.Context, account uint64) (State, error) {
+	var state State
+	err := s.db.QueryRowContext(ctx, "SELECT modseq FROM accounts WHERE id = ?", account).Scan(&state.ModSeq)
+	return state, notFound(err)
+}
+
+// Changes is what changed after a State.
+type Changes struct {
+	Created, Updated, Destroyed []uint64
+	// State is the one after these changes. With More there are others after it.
+	State State
+	More  bool
+	// CountsOnly tells, for mailboxes, that of the updated ones only the counts changed.
+	CountsOnly bool
+}
+
+// Kind is a kind of object that has changes.
+type Kind string
+
+// The kinds of objects.
+const (
+	KindMessage Kind = "message"
+	KindMailbox Kind = "mailbox"
+	KindThread  Kind = "thread"
+)
+
+// The queries give an ID, the MODSEQ of its last change, the one it was made with (0 when it
+// is gone), and for a mailbox the one of its own last change.
+var changeQueries = map[Kind]string{
+	KindMessage: `SELECT id, modseq AS changed, created_modseq AS created, 0 AS own FROM messages WHERE account_id = ? AND modseq > ?
+		UNION ALL SELECT object_id, modseq, 0, 0 FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'message'`,
+	KindMailbox: `SELECT id, GREATEST(modseq, counts_modseq) AS changed, created_modseq AS created, modseq AS own FROM mailboxes
+			WHERE account_id = ? AND GREATEST(modseq, counts_modseq) > ?
+		UNION ALL SELECT object_id, modseq, 0, 0 FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'mailbox'`,
+	// A thread changes when a message is added to it or goes from it. Its ID is the MODSEQ it
+	// was made with.
+	KindThread: `SELECT c.thread_id AS id, MAX(c.changed) AS changed,
+			IF(EXISTS (SELECT 1 FROM messages m WHERE m.account_id = c.account_id AND m.thread_id = c.thread_id), c.thread_id, 0) AS created, 0 AS own
+		FROM (SELECT account_id, thread_id, created_modseq AS changed FROM messages WHERE account_id = ? AND modseq > ?
+			UNION ALL SELECT account_id, thread_id, modseq FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'message') c
+		GROUP BY c.account_id, c.thread_id`,
+}
+
+// Changes gives what changed of a kind after a state: at most limit objects, in the order of
+// their IDs.
+func (s *Store) Changes(ctx context.Context, account uint64, kind Kind, since State, limit int) (Changes, error) {
+	// What changes from here on is left for the next time, except for an object that was
+	// there already: it is given now and then once more.
+	now, err := s.State(ctx, account)
+	if err != nil {
+		return Changes{}, err
+	}
+	until := since.Until
+	if until == 0 {
+		until = now.ModSeq
+	}
+	if since.ModSeq > until || until > now.ModSeq {
+		return Changes{}, fmt.Errorf("a state in the future: %w", ErrInvalid)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT id, created, own FROM ("+changeQueries[kind]+
+		") x WHERE changed > ? AND id > ? AND created <= ? AND (created > 0 OR changed <= ?) ORDER BY id LIMIT ?",
+		account, since.ModSeq, account, since.ModSeq, since.ModSeq, since.After, until, until, limit+1)
+	if err != nil {
+		return Changes{}, err
+	}
+	result := Changes{State: State{ModSeq: until}, CountsOnly: true}
+	count, last := 0, uint64(0)
+	err = scanAll(rows, func() error {
+		var id, created, own uint64
+		if err := rows.Scan(&id, &created, &own); err != nil {
+			return err
+		}
+		if count == limit {
+			result.More = true
+			return nil
+		}
+		count, last = count+1, id
+		switch {
+		case created == 0:
+			result.Destroyed = append(result.Destroyed, id)
+		case created > since.ModSeq:
+			result.Created = append(result.Created, id)
+		default:
+			result.Updated = append(result.Updated, id)
+			result.CountsOnly = result.CountsOnly && own <= since.ModSeq
+		}
+		return nil
+	})
+	if result.More {
+		result.State = State{ModSeq: since.ModSeq, Until: until, After: last}
+	}
+	result.CountsOnly = result.CountsOnly && kind == KindMailbox && len(result.Updated) > 0
+	return result, err
+}
+
+// Login gives the account of an address and the hash of its password, which is empty when it
+// has none.
+func (s *Store) Login(ctx context.Context, local, domain string) (account uint64, passwordHash string, err error) {
+	var hash sql.NullString
+	err = s.db.QueryRowContext(ctx, `SELECT c.id, c.password_hash FROM domains d JOIN addresses a ON a.domain_id = d.id JOIN accounts c ON c.id = a.account_id
+		WHERE d.name = ? AND a.local_part = ?`, domain, local).Scan(&account, &hash)
+	return account, hash.String, notFound(err)
+}

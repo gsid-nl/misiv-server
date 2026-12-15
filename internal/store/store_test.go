@@ -117,11 +117,11 @@ func (f *fixture) onDisk(id blob.ID) bool {
 
 func (f *fixture) add(account uint64, ref blob.Ref, mailboxes ...uint64) uint64 {
 	f.t.Helper()
-	id, err := f.AddMessage(f.ctx, account, NewMessage{Blob: ref, Mailboxes: mailboxes, ReceivedAt: f.clock})
+	added, err := f.AddMessage(f.ctx, account, NewMessage{Blob: ref, Mailboxes: mailboxes, ReceivedAt: f.clock})
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return id
+	return added.ID
 }
 
 func (f *fixture) list(account, mailbox uint64) []MailboxMessage {
@@ -181,7 +181,7 @@ func TestMailboxes(t *testing.T) {
 		t.Errorf("the same name: %v", err)
 	}
 	other := f.addAccount("grace@example.com", 0)
-	if _, err := f.AddMailbox(f.ctx, other, NewMailbox{Name: "Work", Parent: work}); !errors.Is(err, ErrNotFound) {
+	if _, err := f.AddMailbox(f.ctx, other, NewMailbox{Name: "Work", Parent: work}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("below a mailbox of another account: %v", err)
 	}
 	for _, name := range []string{"", " x", "a/b", "a\nb", "\xff", strings.Repeat("x", 256)} {
@@ -214,13 +214,14 @@ func TestAddMessage(t *testing.T) {
 	const body = "Subject: hello\r\n\r\nhello\r\n"
 	_, before := f.usage(f.account)
 	ref := f.put(body)
-	id, err := f.AddMessage(f.ctx, f.account, NewMessage{
+	added, err := f.AddMessage(f.ctx, f.account, NewMessage{
 		Blob: ref, Mailboxes: []uint64{f.inbox, archive, f.inbox}, ReceivedAt: f.clock,
 		Flags: Seen | Flagged, Keywords: []string{"$Forwarded", "work", "$forwarded"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := added.ID
 	select {
 	case <-signal:
 	default:
@@ -519,12 +520,12 @@ func TestPutBlobWhileRemoving(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				id, err := f.AddMessage(f.ctx, f.account, NewMessage{Blob: ref, Mailboxes: []uint64{f.inbox}, ReceivedAt: f.clock})
+				added, err := f.AddMessage(f.ctx, f.account, NewMessage{Blob: ref, Mailboxes: []uint64{f.inbox}, ReceivedAt: f.clock})
 				if err != nil {
 					t.Error("the message is refused:", err)
 					return
 				}
-				file, err := f.OpenMessage(f.ctx, f.account, id)
+				file, err := f.OpenMessage(f.ctx, f.account, added.ID)
 				if err != nil {
 					t.Error("a message without its blob:", err)
 					return

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
 // Flags are the flags every client knows, as bits. They belong to the message, also when
@@ -30,8 +31,10 @@ const (
 
 // Message is a message of an account.
 type Message struct {
-	ID         uint64
-	Blob       blob.Ref
+	ID   uint64
+	Blob blob.Ref
+	// Thread is the conversation it is in.
+	Thread     uint64
 	ReceivedAt time.Time
 	Flags      Flags
 	// Keywords are the other ones, lower case and sorted, such as $forwarded.
@@ -47,8 +50,10 @@ type MailboxMessage struct {
 
 // NewMessage is a message to add.
 type NewMessage struct {
-	// Blob comes from PutBlob.
-	Blob blob.Ref
+	// Content has the bytes. Without it Blob does, which is in the blob store: from PutBlob,
+	// or of another message.
+	Content *blob.Spool
+	Blob    blob.Ref
 	// Mailboxes are one or more mailboxes of the account.
 	Mailboxes  []uint64
 	ReceivedAt time.Time
@@ -56,60 +61,136 @@ type NewMessage struct {
 	Keywords   []string
 }
 
+// Added is a message that was added.
+type Added struct {
+	ID, Thread uint64
+	Blob       blob.Ref
+}
+
 // AddMessage puts a message in an account, with the next UID in each of its mailboxes.
-func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (uint64, error) {
+func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (Added, error) {
 	keywords, err := joinKeywords(m.Keywords)
 	if err != nil {
-		return 0, err
+		return Added{}, err
 	}
 	if m.Flags&^allFlags != 0 {
-		return 0, fmt.Errorf("flags %b: %w", m.Flags, ErrInvalid)
+		return Added{}, fmt.Errorf("flags %b: %w", m.Flags, ErrInvalid)
 	}
 	mailboxes := slices.Clone(m.Mailboxes)
 	slices.Sort(mailboxes)
 	mailboxes = slices.Compact(mailboxes)
 	if len(mailboxes) == 0 {
-		return 0, fmt.Errorf("a message without a mailbox: %w", ErrInvalid)
+		return Added{}, fmt.Errorf("a message without a mailbox: %w", ErrInvalid)
 	}
-	var id uint64
-	err = s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
-		res, err := tx.ExecContext(ctx, `UPDATE accounts SET used_bytes = used_bytes + ?
-			WHERE id = ? AND (quota_bytes IS NULL OR used_bytes + ? <= quota_bytes)`, m.Blob.Size, account, m.Blob.Size)
+	var incoming *incoming
+	if m.Content != nil {
+		incoming, err = s.read(m.Content)
+	} else {
+		incoming, err = s.readBlob(ctx, m.Blob)
+	}
+	if err != nil {
+		return Added{}, err
+	}
+	var id, thread uint64
+	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
+		stored, err := s.addBlob(ctx, tx, incoming)
+		if err != nil {
+			return fmt.Errorf("blob %s: %w", incoming.ref.ID, err)
+		}
+		defer func() {
+			if failed := stored(); failed != nil && err == nil {
+				err = fmt.Errorf("blob %s: %w", incoming.ref.ID, failed)
+			}
+		}()
+		size := incoming.ref.Size
+		modseq, err := next(ctx, tx, `UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ?
+			WHERE id = ? AND (quota_bytes IS NULL OR used_bytes + ? <= quota_bytes)`, size, account, size)
+		if errors.Is(err, ErrNotFound) {
+			var one int
+			if err := tx.QueryRowContext(ctx, "SELECT 1 FROM accounts WHERE id = ?", account).Scan(&one); err != nil {
+				return notFound(err)
+			}
+			return ErrOverQuota
+		}
 		if err != nil {
 			return err
 		}
-		// No row is also what an empty message gives; it always fits.
-		if n, err := res.RowsAffected(); err != nil {
+		expression, args := threadExpression(account, incoming.refs)
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE("+expression+", ?)", append(args, modseq)...).Scan(&thread); err != nil {
 			return err
-		} else if n == 0 && m.Blob.Size > 0 {
-			return ErrOverQuota
 		}
-		id, err = insertMessage(ctx, tx, account, modseq, m, mailboxes, keywords)
+		id, err = insertMessage(ctx, tx, account, modseq, thread, incoming, m.ReceivedAt, m.Flags, keywords, mailboxes)
 		return err
 	})
-	return id, err
+	if err != nil {
+		return Added{}, err
+	}
+	s.hub.Changed(account)
+	return Added{ID: id, Thread: thread, Blob: incoming.ref}, nil
+}
+
+// incoming is a message that is read and not stored yet.
+type incoming struct {
+	ref blob.Ref
+	// content is nil for a blob that is stored already.
+	content *blob.Spool
+	// values are those of contentColumns.
+	values []any
+	refs   [][]byte
+}
+
+func (s *Store) read(content *blob.Spool) (*incoming, error) {
+	ref, err := content.Ref()
+	if err != nil {
+		return nil, err
+	}
+	c, err := message.Parse(content.Reader())
+	if err != nil {
+		return nil, err
+	}
+	values, err := contentValues(c)
+	return &incoming{ref: ref, content: content, values: values, refs: threadRefs(c)}, err
+}
+
+func (s *Store) readBlob(ctx context.Context, ref blob.Ref) (*incoming, error) {
+	var version int
+	var stored []byte
+	err := s.db.QueryRowContext(ctx, "SELECT size, content_version, content FROM blobs WHERE hash = ?", ref.ID[:]).Scan(&ref.Size, &version, &stored)
+	if err != nil {
+		return nil, fmt.Errorf("blob %s: %w", ref.ID, notFound(err))
+	}
+	c, err := s.content(ctx, ref.ID, version, stored)
+	if err != nil {
+		return nil, fmt.Errorf("blob %s: %w", ref.ID, err)
+	}
+	return &incoming{ref: ref, refs: threadRefs(c)}, nil
 }
 
 // insertMessage adds the rows of a message that was checked and counted.
-func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq uint64, m NewMessage, mailboxes []uint64, keywords string) (uint64, error) {
+func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint64, m *incoming, receivedAt time.Time,
+	flags Flags, keywords string, mailboxes []uint64) (uint64, error) {
+	receivedAt = receivedAt.UTC().Truncate(time.Millisecond)
 	id, err := insert(ctx, tx, `INSERT INTO messages
-		(account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		account, m.Blob.ID[:], m.Blob.Size, m.ReceivedAt.UTC(), m.Flags, keywords, modseq, modseq)
+		(account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		account, m.ref.ID[:], m.ref.Size, receivedAt, flags, keywords, modseq, modseq, thread)
 	if err != nil {
 		return 0, err
 	}
+	unseen := 0
+	if (state{flags: flags}).unseen() {
+		unseen = 1
+	}
 	for _, mailbox := range mailboxes {
-		uid, err := next(ctx, tx,
-			"UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1 WHERE id = ? AND account_id = ?", mailbox, account)
+		uid, err := next(ctx, tx, `UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1, total = total + 1, unseen = unseen + ?, counts_modseq = ?
+			WHERE id = ? AND account_id = ?`, unseen, modseq, mailbox, account)
 		if err != nil {
 			return 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO mailbox_messages (mailbox_id, uid, message_id, modseq) VALUES (?, ?, ?, ?)",
-			mailbox, uid, id, modseq); err != nil {
+		if _, err := tx.ExecContext(ctx, insertMailboxMessage+"(?, ?, ?, ?, ?, ?, ?, ?)", mailbox, uid, id, modseq, thread, receivedAt, flags, keywords); err != nil {
 			return 0, err
 		}
 	}
-	return id, nil
+	return id, addThreadRefs(ctx, tx, account, thread, m.refs)
 }
 
 // Deliver puts a message that came in for several accounts in all of them, or in none: the
@@ -124,32 +205,33 @@ func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, con
 	accounts = slices.Clone(accounts)
 	slices.Sort(accounts)
 	accounts = slices.Compact(accounts)
-	ref, err := content.Ref()
+	incoming, err := s.read(content)
 	if err != nil {
 		return err
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		stored, err := s.addBlob(ctx, tx, ref, content)
+		stored, err := s.addBlob(ctx, tx, incoming)
 		if err != nil {
-			return fmt.Errorf("blob %s: %w", ref.ID, err)
+			return fmt.Errorf("blob %s: %w", incoming.ref.ID, err)
 		}
 		defer func() {
 			if failed := stored(); failed != nil && err == nil {
-				err = fmt.Errorf("blob %s: %w", ref.ID, failed)
+				err = fmt.Errorf("blob %s: %w", incoming.ref.ID, failed)
 			}
 		}()
 		for _, account := range accounts {
 			modseq, err := next(ctx, tx,
-				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", ref.Size, account)
+				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", incoming.ref.Size, account)
 			if err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}
-			var mailbox uint64
-			if err := tx.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE account_id = ? AND role IN (?, 'inbox')
-				ORDER BY role = ? DESC LIMIT 1`, account, role, role).Scan(&mailbox); err != nil {
+			var mailbox, thread uint64
+			expression, args := threadExpression(account, incoming.refs)
+			if err := tx.QueryRowContext(ctx, "SELECT id, COALESCE("+expression+`, ?) FROM mailboxes WHERE account_id = ? AND role IN (?, 'inbox')
+				ORDER BY role = ? DESC LIMIT 1`, append(args, modseq, account, role, role)...).Scan(&mailbox, &thread); err != nil {
 				return fmt.Errorf("account %d: mailbox %s: %w", account, role, notFound(err))
 			}
-			if _, err := insertMessage(ctx, tx, account, modseq, NewMessage{Blob: ref, ReceivedAt: receivedAt}, []uint64{mailbox}, ""); err != nil {
+			if _, err := insertMessage(ctx, tx, account, modseq, thread, incoming, receivedAt, 0, "", []uint64{mailbox}); err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}
 		}
@@ -170,131 +252,12 @@ type FlagChange struct {
 	AddKeywords, RemoveKeywords []string
 }
 
-// ChangeFlags changes the flags of messages. Only the ones that really change get a new
-// MODSEQ; a message that is not there (any more) is skipped.
-func (s *Store) ChangeFlags(ctx context.Context, account uint64, messages []uint64, c FlagChange) error {
-	if (c.Add|c.Remove)&^allFlags != 0 {
-		return fmt.Errorf("flags: %w", ErrInvalid)
-	}
-	if _, err := joinKeywords(c.AddKeywords); err != nil {
-		return err
-	}
-	return s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
-		changed := false
-		for _, id := range messages {
-			var flags Flags
-			var keywords string
-			err := tx.QueryRowContext(ctx, "SELECT flags, keywords FROM messages WHERE id = ? AND account_id = ?", id, account).
-				Scan(&flags, &keywords)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			newFlags := flags&^c.Remove | c.Add
-			list := slices.DeleteFunc(strings.Fields(keywords), func(k string) bool {
-				return slices.ContainsFunc(c.RemoveKeywords, func(r string) bool { return strings.EqualFold(k, r) })
-			})
-			newKeywords, err := joinKeywords(append(list, c.AddKeywords...))
-			if err != nil {
-				return err
-			}
-			if newFlags == flags && newKeywords == keywords {
-				continue
-			}
-			changed = true
-			if _, err := tx.ExecContext(ctx, "UPDATE messages SET flags = ?, keywords = ?, modseq = ? WHERE id = ?",
-				newFlags, newKeywords, modseq, id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE mailbox_messages SET modseq = ? WHERE message_id = ?", modseq, id); err != nil {
-				return err
-			}
-		}
-		if !changed {
-			return errUnchanged
-		}
-		return nil
-	})
-}
-
-// Expunge removes messages from a mailbox, by UID. A message that is in no other mailbox
-// is gone then. A UID that is not there (any more) is skipped.
-func (s *Store) Expunge(ctx context.Context, account, mailbox uint64, uids []uint32) error {
-	return s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
-		changed := false
-		for _, uid := range uids {
-			var message uint64
-			err := tx.QueryRowContext(ctx, `SELECT mm.message_id FROM mailbox_messages mm JOIN mailboxes b ON b.id = mm.mailbox_id
-				WHERE mm.mailbox_id = ? AND mm.uid = ? AND b.account_id = ?`, mailbox, uid, account).Scan(&message)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			changed = true
-			if _, err := tx.ExecContext(ctx, "DELETE FROM mailbox_messages WHERE mailbox_id = ? AND uid = ?", mailbox, uid); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO expunged_uids (mailbox_id, uid, modseq) VALUES (?, ?, ?)",
-				mailbox, uid, modseq); err != nil {
-				return err
-			}
-			var left int
-			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM mailbox_messages WHERE message_id = ?", message).Scan(&left); err != nil {
-				return err
-			}
-			if left == 0 {
-				err = s.destroyMessage(ctx, tx, account, message, modseq)
-			} else {
-				// The mailboxes of a message are part of it in JMAP.
-				_, err = tx.ExecContext(ctx, "UPDATE messages SET modseq = ? WHERE id = ?", modseq, message)
-				if err == nil {
-					_, err = tx.ExecContext(ctx, "UPDATE mailbox_messages SET modseq = ? WHERE message_id = ?", modseq, message)
-				}
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if !changed {
-			return errUnchanged
-		}
-		return nil
-	})
-}
-
-// destroyMessage removes a message that is in no mailbox any more.
-func (s *Store) destroyMessage(ctx context.Context, tx *sql.Tx, account, message, modseq uint64) error {
-	var hash []byte
-	var size int64
-	if err := tx.QueryRowContext(ctx, "SELECT blob_hash, size FROM messages WHERE id = ?", message).Scan(&hash, &size); err != nil {
-		return err
-	}
-	for _, q := range []struct {
-		query string
-		args  []any
-	}{
-		{"DELETE FROM messages WHERE id = ?", []any{message}},
-		{"INSERT INTO destroyed (account_id, kind, object_id, modseq) VALUES (?, 'message', ?, ?)", []any{account, message, modseq}},
-		{"UPDATE accounts SET used_bytes = used_bytes - ? WHERE id = ?", []any{size, account}},
-		{"UPDATE blobs SET check_after = ? WHERE hash = ?", []any{s.now().Add(blobGrace), hash}},
-	} {
-		if _, err := tx.ExecContext(ctx, q.query, q.args...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-const messageColumns = "m.id, m.blob_hash, m.size, m.received_at, m.flags, m.keywords"
+const messageColumns = "m.id, m.blob_hash, m.size, m.thread_id, m.received_at, m.flags, m.keywords"
 
 func (m *Message) scan(row interface{ Scan(...any) error }, more ...any) error {
 	var hash []byte
 	var keywords string
-	if err := row.Scan(append([]any{&m.ID, &hash, &m.Blob.Size, &m.ReceivedAt, &m.Flags, &keywords}, more...)...); err != nil {
+	if err := row.Scan(append([]any{&m.ID, &hash, &m.Blob.Size, &m.Thread, &m.ReceivedAt, &m.Flags, &keywords}, more...)...); err != nil {
 		return err
 	}
 	copy(m.Blob.ID[:], hash)

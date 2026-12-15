@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -47,22 +48,30 @@ func (s *Store) PutBlob(ctx context.Context, spool *blob.Spool) (blob.Ref, error
 //
 // That goes on while the transaction does. Call stored before the transaction ends in any
 // way: it waits until the bytes are safe.
-func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, ref blob.Ref, content *blob.Spool) (stored func() error, err error) {
+func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored func() error, err error) {
+	done := func() error { return nil }
+	if m.content == nil {
+		// When it was removed meanwhile, the foreign key of the message says so.
+		_, err := tx.ExecContext(ctx, "UPDATE blobs SET check_after = NULL WHERE hash = ?", m.ref.ID[:])
+		return done, err
+	}
 	// This also locks the row, so RemoveUnusedBlobs is done with this blob or stays off it.
-	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, NULL)
-		ON DUPLICATE KEY UPDATE check_after = NULL`, ref.ID[:], ref.Size); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after, `+contentColumns+`) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE check_after = NULL, content_version = VALUES(content_version), content = VALUES(content), sent_at = VALUES(sent_at),
+		has_attachment = VALUES(has_attachment), subject = VALUES(subject), from_text = VALUES(from_text), to_text = VALUES(to_text),
+		cc_text = VALUES(cc_text), bcc_text = VALUES(bcc_text)`, append([]any{m.ref.ID[:], m.ref.Size}, m.values...)...); err != nil {
 		return nil, err
 	}
-	data, small := content.Bytes()
+	data, small := m.content.Bytes()
 	if !small {
 		result := make(chan error, 1)
-		go func() { result <- s.blobs.Put(ctx, content) }()
+		go func() { result <- s.blobs.Put(ctx, m.content) }()
 		return func() error { return <-result }, nil
 	}
 	// Also when the blob was there already: a server that stopped in PutBlob leaves the row
 	// without the file.
-	_, err = tx.ExecContext(ctx, "INSERT INTO pending_blobs (hash, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE hash = hash", ref.ID[:], data)
-	return func() error { return nil }, err
+	_, err = tx.ExecContext(ctx, "INSERT INTO pending_blobs (hash, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE hash = hash", m.ref.ID[:], data)
+	return done, err
 }
 
 // MovePendingBlobs moves a number of the oldest pending blobs to the blob store and returns
@@ -106,17 +115,51 @@ func (s *Store) MovePendingBlobs(ctx context.Context) (int, error) {
 
 // OpenMessage opens the bytes of a message of an account.
 func (s *Store) OpenMessage(ctx context.Context, account, id uint64) (blob.File, error) {
-	var hash, pending []byte
-	err := s.db.QueryRowContext(ctx, `SELECT m.blob_hash, p.data FROM messages m LEFT JOIN pending_blobs p ON p.hash = m.blob_hash
-		WHERE m.id = ? AND m.account_id = ?`, id, account).Scan(&hash, &pending)
-	if err != nil {
+	var hash []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT blob_hash FROM messages WHERE id = ? AND account_id = ?", id, account).Scan(&hash); err != nil {
 		return nil, notFound(err)
 	}
-	// What is not pending is in the blob store: it gets there before it stops being pending.
-	if pending != nil {
-		return blob.Blob{ID: blob.ID(hash), Data: pending}.File(), nil
+	return s.openBlob(ctx, blob.ID(hash))
+}
+
+// openBlob opens a blob wherever it is now.
+func (s *Store) openBlob(ctx context.Context, id blob.ID) (blob.File, error) {
+	var pending []byte
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM pending_blobs WHERE hash = ?", id[:]).Scan(&pending)
+	if err == nil {
+		return blob.Blob{ID: id, Data: pending}.File(), nil
 	}
-	return s.blobs.Open(ctx, blob.ID(hash))
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	// What is not pending is in the blob store: it gets there before it stops being pending.
+	return s.blobs.Open(ctx, id)
+}
+
+// OpenBlob opens a blob for an account: one of its messages, or something it uploaded. The
+// ID of a blob is no secret, so for any other it is ErrNotFound.
+func (s *Store) OpenBlob(ctx context.Context, account uint64, id blob.ID) (blob.File, error) {
+	var one int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM messages WHERE blob_hash = ? AND account_id = ?
+		UNION SELECT 1 FROM uploads WHERE hash = ? AND account_id = ? LIMIT 1`, id[:], account, id[:], account).Scan(&one); err != nil {
+		return nil, notFound(err)
+	}
+	f, err := s.openBlob(ctx, id)
+	if errors.Is(err, blob.ErrNotFound) {
+		err = ErrNotFound
+	}
+	return f, err
+}
+
+// Upload stores something an account uploads, which it can use for a day.
+func (s *Store) Upload(ctx context.Context, account uint64, content *blob.Spool) (blob.Ref, error) {
+	ref, err := s.PutBlob(ctx, content)
+	if err != nil {
+		return blob.Ref{}, err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO uploads (account_id, hash, created_at) VALUES (?, ?, ?)
+		ON DUPLICATE KEY UPDATE created_at = VALUES(created_at)`, account, ref.ID[:], s.now())
+	return ref, err
 }
 
 // AdoptBlobs looks through one of the 256 parts of the blob store for blobs that are not in
