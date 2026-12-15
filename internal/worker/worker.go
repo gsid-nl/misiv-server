@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -55,6 +56,12 @@ func Run(ctx context.Context, s *store.Store, log *slog.Logger) error {
 		})
 		return nil
 	})
+	group.Go(func() error {
+		if err := readOldMessages(ctx, s, log); err != nil && ctx.Err() == nil {
+			log.Error("reading older messages again for the search failed, until the next start they are not found by everything", "error", err)
+		}
+		return nil
+	})
 	return group.Wait()
 }
 
@@ -82,5 +89,23 @@ func movePending(ctx context.Context, s *store.Store) error {
 		if moved, err := s.MovePendingBlobs(ctx); err != nil || moved == 0 {
 			return err
 		}
+	}
+}
+
+// readOldMessages does the work that is left once by an upgrade of the server.
+func readOldMessages(ctx context.Context, s *store.Store, log *slog.Logger) error {
+	var after blob.ID
+	for start := time.Now(); ; {
+		last, done, err := s.ReadOldMessages(ctx, after)
+		if err != nil {
+			return err
+		}
+		if done {
+			if after != (blob.ID{}) {
+				log.Info("older messages read again for the search", "seconds", int(time.Since(start).Seconds()))
+			}
+			return nil
+		}
+		after = last
 	}
 }

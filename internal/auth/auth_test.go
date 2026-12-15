@@ -74,6 +74,7 @@ func TestLogin(t *testing.T) {
 	if _, err := database.Exec("UPDATE accounts SET password_hash = ? WHERE id = ?", password.Hash("battery staple"), ada); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(recentTime)
 	login(home, "ada@example.com", "correct horse", ErrWrong)
 	login(home, "ada@example.com", "battery staple", nil)
 

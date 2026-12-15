@@ -4,6 +4,9 @@
 #
 #   bench/run.sh misiv            or: bench/run.sh postfix
 #
+# With BENCH_READ=100000 it measures reading a mailbox of that many messages instead, over
+# JMAP or over IMAP. See bench/read.
+#
 # Needs Docker. Everything it makes is in a temporary directory and two volumes, and gone
 # when it ends.
 set -euo pipefail
@@ -59,6 +62,35 @@ measure() { # connections, messages, bytes, recipients
   ended=$(date +%s.%N)
   awk -v b="$began" -v e="$ended" -v n="$2" 'BEGIN { printf "%42s in the mailbox after %.2fs: %.0f/s\n", "", e - b, n / (e - b) }'
 }
+if [ -n "${BENCH_READ:-}" ]; then
+  go build -o "$TMP/read" ./bench/read
+  # Filling the mailbox is not what is measured, so here it does not wait for the disk, and
+  # Postfix, which takes a quarter of an hour for it, has no part in it.
+  if [ "$WHAT" = postfix ]; then
+    docker exec -i misiv-bench perl - "$BENCH_READ" <<'PERL'
+my $count = shift;
+my $dir = "/srv/mail/u0/Maildir";
+system("mkdir", "-p", "$dir/new", "$dir/cur", "$dir/tmp");
+my $body = ("x" x 75 . "\r\n") x 52;
+for my $n (0 .. $count - 1) {
+  my $at = 1765000000 + $n;
+  open(my $f, ">", sprintf("$dir/new/%d.M1P1.bench", $at)) or die;
+  print $f "From: Load <load\@bench.invalid>\r\nTo: list\@example.com\r\nSubject: message $n\r\nMessage-ID: <$n\@bench.invalid>\r\n" .
+    "Date: Tue, 15 Dec 2026 12:00:00 +0100\r\n\r\n$body";
+  close($f);
+}
+system("chown", "-R", "vmail:vmail", "/srv/mail/u0");
+PERL
+    "$TMP/read" -imap 127.0.0.1:2143 -password test -n "$BENCH_READ" ${BENCH_READ_ARGS:-}
+  else
+    sql() { docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -e "$1"; }
+    sql 'SET GLOBAL innodb_flush_log_at_trx_commit = 0'
+    "$TMP/load" -addr "$ADDR" -c 50 -n "$BENCH_READ" -users 1
+    sql 'SET GLOBAL innodb_flush_log_at_trx_commit = 1'
+    "$TMP/read" -jmap http://127.0.0.1:8098 -n "$BENCH_READ" ${BENCH_READ_ARGS:-}
+  fi
+  exit
+fi
 N=${BENCH_N:-3000}
 # Warm up. The large ones go through the whole log of a new database (96 MB), which is slower
 # the first time than it ever is again.

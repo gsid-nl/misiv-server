@@ -57,11 +57,13 @@ type view struct {
 	left int
 }
 
-func (args bodyArgs) view(all []string) (*view, error) {
+// view checks the arguments. standard are the properties when none are asked for, and more
+// are those that can be asked for besides.
+func (args bodyArgs) view(standard, more []string) (*view, error) {
 	if args.MaxBodyValueBytes < 0 {
 		return nil, invalidArguments("maxBodyValueBytes is below 0")
 	}
-	v := &view{bodyArgs: args, headers: map[string]headerProperty{}, email: all, part: partProperties, left: maxBodyValues}
+	v := &view{bodyArgs: args, headers: map[string]headerProperty{}, email: standard, part: partProperties, left: maxBodyValues}
 	check := func(asked *[]string, known []string, to *[]string) error {
 		if asked == nil {
 			return nil
@@ -83,7 +85,7 @@ func (args bodyArgs) view(all []string) (*view, error) {
 		}
 		return nil
 	}
-	if err := check(args.Properties, slices.Concat(all, otherProperties), &v.email); err != nil {
+	if err := check(args.Properties, slices.Concat(standard, more, otherProperties), &v.email); err != nil {
 		return nil, err
 	}
 	if err := check(args.BodyProperties, slices.Concat(partProperties, otherPartProperties), &v.part); err != nil {
@@ -102,7 +104,7 @@ func emailGet(ctx context.Context, c *call) (any, error) {
 	if err := c.decode(&args); err != nil {
 		return nil, err
 	}
-	v, err := args.view(slices.Concat(metadataProperties, fieldProperties, bodyProperties))
+	v, err := args.view(slices.Concat(metadataProperties, fieldProperties, bodyProperties), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -269,8 +271,11 @@ func (s *shown) close() {
 // read gives some bytes of the message.
 func (s *shown) read(start, end int64) (io.Reader, error) {
 	if s.blob == nil {
-		var err error
-		if s.blob, err = s.c.h.openBlob(s.ctx, s.c.user.Account, s.ref); err != nil {
+		file, err := s.c.h.Store.OpenKnownBlob(s.ctx, s.ref.id)
+		if err != nil {
+			return nil, err
+		}
+		if s.blob, err = openContent(file, s.ref); err != nil {
 			return nil, err
 		}
 	}

@@ -63,6 +63,8 @@ func New(o Options) *Handler {
 	h.mux.HandleFunc("GET /.well-known/jmap", h.user(h.serveSession))
 	h.mux.HandleFunc("POST /jmap/api", h.user(h.serveAPI))
 	h.mux.HandleFunc("GET /jmap/download/{account}/{blob}/{name...}", h.user(h.serveDownload))
+	h.mux.HandleFunc("POST /jmap/upload/{account}/{$}", h.user(h.serveUpload))
+	h.mux.HandleFunc("GET /jmap/events", h.user(h.serveEvents))
 	return h
 }
 

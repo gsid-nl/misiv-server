@@ -75,30 +75,102 @@ func (s *Store) rows(ctx context.Context, tx *sql.Tx, account uint64, ids []uint
 }
 
 // counts are the changes of the counts of mailboxes.
-type counts map[uint64]*struct{ total, unseen int }
+type counts map[uint64]*count
 
-func (c counts) add(mailbox uint64, total int, unseen bool) {
+type count struct{ total, unseen, threads, unseenThreads int }
+
+const countsUpdate = "total = total + ?, unseen = unseen + ?, total_threads = total_threads + ?, unseen_threads = unseen_threads + ?, counts_modseq = ?"
+
+// values are those of countsUpdate.
+func (c *count) values(modseq uint64) []any {
+	return []any{c.total, c.unseen, c.threads, c.unseenThreads, modseq}
+}
+
+func (c counts) of(mailbox uint64) *count {
 	if c[mailbox] == nil {
-		c[mailbox] = &struct{ total, unseen int }{}
+		c[mailbox] = &count{}
 	}
-	c[mailbox].total += total
+	return c[mailbox]
+}
+
+// add counts messages that came in a mailbox, or with a total below 0 went from it.
+func (c counts) add(mailbox uint64, total int, unseen bool) {
+	c.of(mailbox).total += total
 	if unseen {
 		c[mailbox].unseen += total
 	}
 }
 
+// addThreads counts what changed of threads.
+func (c counts) addThreads(before, after threads) {
+	for sign, list := range map[int]threads{-1: before, 1: after} {
+		for _, t := range list {
+			for mailbox := range t.mailboxes {
+				c.of(mailbox).threads += sign
+				if t.unseen {
+					c[mailbox].unseenThreads += sign
+				}
+			}
+		}
+	}
+}
+
 func (c counts) apply(ctx context.Context, tx *sql.Tx, modseq uint64) error {
 	for _, mailbox := range slices.Sorted(maps.Keys(c)) {
-		change := c[mailbox]
-		if change.total == 0 && change.unseen == 0 {
+		if *c[mailbox] == (count{}) {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE mailboxes SET total = total + ?, unseen = unseen + ?, counts_modseq = ? WHERE id = ?",
-			change.total, change.unseen, modseq, mailbox); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE mailboxes SET "+countsUpdate+" WHERE id = ?", append(c[mailbox].values(modseq), mailbox)...); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// threads are where the messages of threads are, by the ID of the thread.
+type threads map[uint64]*threadPlaces
+
+type threadPlaces struct {
+	mailboxes map[uint64]bool
+	// unseen tells whether one of its messages is, in any mailbox.
+	unseen bool
+}
+
+func (t threads) add(thread, mailbox uint64, unseen bool) {
+	if t[thread] == nil {
+		t[thread] = &threadPlaces{mailboxes: map[uint64]bool{}}
+	}
+	t[thread].mailboxes[mailbox] = true
+	t[thread].unseen = t[thread].unseen || unseen
+}
+
+func (t threads) clone() threads {
+	out := threads{}
+	for id, places := range t {
+		out[id] = &threadPlaces{maps.Clone(places.mailboxes), places.unseen}
+	}
+	return out
+}
+
+func threadsOf(ctx context.Context, tx *sql.Tx, account uint64, ids []uint64) (threads, error) {
+	found := threads{}
+	for part := range slices.Chunk(ids, chunk) {
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT m.thread_id, mm.mailbox_id, m.flags & ? = 0 FROM messages m JOIN mailbox_messages mm ON mm.message_id = m.id
+			WHERE m.account_id = ? AND m.thread_id IN (`+marks(len(part), "?")+")", append([]any{Seen | Draft, account}, values(part)...)...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanAll(rows, func() error {
+			var thread, mailbox uint64
+			var unseen bool
+			err := rows.Scan(&thread, &mailbox, &unseen)
+			found.add(thread, mailbox, unseen)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
 }
 
 // apply brings messages from the state in the database to a new one, and tells whether
@@ -114,6 +186,7 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 	added := map[uint64][]uint64{}
 	var destroyed []*row
 	totals := counts{}
+	touched := map[uint64]bool{} // the threads whose counts can change
 
 	for _, id := range slices.Sorted(maps.Keys(updates)) {
 		before, after := old[id], updates[id]
@@ -140,6 +213,9 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 		if same {
 			continue
 		}
+		if before.unseen() != after.unseen() || !maps.EqualFunc(before.mailboxes, after.mailboxes, func(_, _ uint32) bool { return true }) {
+			touched[before.thread] = true
+		}
 		if len(after.mailboxes) == 0 {
 			destroyed = append(destroyed, before)
 			continue
@@ -149,6 +225,11 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 	}
 	if len(changed) == 0 && len(destroyed) == 0 {
 		return false, nil
+	}
+	touchedThreads := slices.Sorted(maps.Keys(touched))
+	threadsBefore, err := threadsOf(ctx, tx, account, touchedThreads)
+	if err != nil {
+		return false, err
 	}
 
 	for _, mailbox := range slices.Sorted(maps.Keys(removed)) {
@@ -199,6 +280,11 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 			return false, err
 		}
 	}
+	threadsAfter, err := threadsOf(ctx, tx, account, touchedThreads)
+	if err != nil {
+		return false, err
+	}
+	totals.addThreads(threadsBefore, threadsAfter)
 	return true, totals.apply(ctx, tx, modseq)
 }
 

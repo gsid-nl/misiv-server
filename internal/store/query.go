@@ -155,12 +155,13 @@ var ErrAnchorNotFound = errors.New("the anchor is not in the result")
 
 // query builds the SQL of a Query. t is the table that is read: mailbox_messages when only
 // one mailbox is looked in, which has an index for that, and otherwise messages. Both have
-// the columns a list needs.
+// the columns a list needs. For the others there is m, which is always messages.
 type query struct {
-	account           uint64
-	id                string
-	messages, content bool // these tables are needed as well
-	args              []any
+	account uint64
+	id      string
+	// messages tells that m is needed.
+	messages bool
+	args     []any
 }
 
 func (q *query) arg(v ...any) { q.args = append(q.args, v...) }
@@ -196,15 +197,8 @@ func (s *Store) Query(ctx context.Context, account uint64, request Query) (Resul
 	if err != nil {
 		return Result{}, err
 	}
-	if q.content || q.messages {
-		if from == "mailbox_messages t" {
-			from += " JOIN messages m ON m.id = t.message_id"
-		} else {
-			from += " JOIN messages m ON m.id = t.id"
-		}
-	}
-	if q.content {
-		from += " JOIN blobs b ON b.hash = m.blob_hash"
+	if q.messages {
+		from += " JOIN messages m ON m.id = " + q.id
 	}
 	tail := " FROM " + from + " WHERE " + strings.Join(conditions, " AND ")
 
@@ -396,21 +390,21 @@ func (c Condition) where(q *query) (string, error) {
 		add(k.before+has+k.after, arg)
 	}
 	if c.HasAttachment != nil {
-		q.content = true
-		add("b.has_attachment = ?", *c.HasAttachment)
+		q.messages = true
+		add("m.has_attachment = ?", *c.HasAttachment)
 	}
 	for _, t := range []struct{ text, column string }{
-		{c.From, "b.from_text"}, {c.To, "b.to_text"}, {c.Cc, "b.cc_text"}, {c.Bcc, "b.bcc_text"}, {c.Subject, "b.subject"},
+		{c.From, "m.from_text"}, {c.To, "m.to_text"}, {c.Cc, "m.cc_text"}, {c.Bcc, "m.bcc_text"}, {c.Subject, "m.subject_text"},
 	} {
 		// Every word has to be there, in any order.
 		for _, word := range searchWords(t.text) {
-			q.content = true
+			q.messages = true
 			add("COALESCE("+t.column+", '') LIKE ?", word)
 		}
 	}
 	for _, word := range searchWords(c.Text) {
-		q.content = true
-		add("(b.subject LIKE ? OR b.from_text LIKE ? OR COALESCE(b.to_text, '') LIKE ? OR COALESCE(b.cc_text, '') LIKE ? OR COALESCE(b.bcc_text, '') LIKE ?)",
+		q.messages = true
+		add("(m.subject_text LIKE ? OR m.from_text LIKE ? OR COALESCE(m.to_text, '') LIKE ? OR COALESCE(m.cc_text, '') LIKE ? OR COALESCE(m.bcc_text, '') LIKE ?)",
 			word, word, word, word, word)
 	}
 	if len(parts) == 0 {
@@ -474,17 +468,17 @@ func (q *query) order(sort []SortKey) (string, error) {
 			q.messages = true
 			expression = "m.size"
 		case "sentAt":
-			q.content = true
-			expression = "b.sent_at"
+			q.messages = true
+			expression = "m.sent_at"
 		case "from":
-			q.content = true
-			expression = "b.from_text"
+			q.messages = true
+			expression = "m.from_text"
 		case "to":
-			q.content = true
-			expression = "b.to_text"
+			q.messages = true
+			expression = "m.to_text"
 		case "subject":
-			q.content = true
-			expression = "b.subject"
+			q.messages = true
+			expression = "m.base_subject"
 		case "hasKeyword":
 			has, arg := hasKeyword("t", key.Keyword)
 			q.arg(arg)

@@ -105,13 +105,18 @@ func TestQuery(t *testing.T) {
 	if _, err := f.Query(f.ctx, f.addAccount("alan@example.com", 0), Query{Filter: inbox, Limit: 10}); !errors.Is(err, ErrNotFound) {
 		t.Errorf("the mailbox of someone else: %v", err)
 	}
-	if got, want := must(f.ThreadCounts(f.ctx, f.account)), (map[uint64]ThreadCounts{f.inbox: {5, 5}, archive: {5, 5}}); !reflect.DeepEqual(got, want) {
-		t.Errorf("threads: %v, want %v", got, want)
+	archived := func() Mailbox {
+		list := must(f.Mailboxes(f.ctx, f.account))
+		return list[slices.IndexFunc(list, func(m Mailbox) bool { return m.ID == archive })]
 	}
+	if m := archived(); m.TotalThreads != 5 || m.UnseenThreads != 5 {
+		t.Errorf("%d threads, %d unseen", m.TotalThreads, m.UnseenThreads)
+	}
+	// The one of the thread that is not in the archive counts as well.
 	if _, err := f.UpdateMessages(f.ctx, f.account, []Update{{ID: ids[0], FlagChange: FlagChange{Add: Seen}}, {ID: ids[5], FlagChange: FlagChange{Add: Draft}}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := must(f.ThreadCounts(f.ctx, f.account)); got[f.inbox] != (ThreadCounts{5, 4}) || got[archive] != (ThreadCounts{5, 4}) {
-		t.Errorf("threads after reading one: %v", got)
+	if m := archived(); m.TotalThreads != 5 || m.UnseenThreads != 4 {
+		t.Errorf("after reading one: %d threads, %d unseen", m.TotalThreads, m.UnseenThreads)
 	}
 }

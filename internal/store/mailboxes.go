@@ -44,7 +44,10 @@ type Mailbox struct {
 	// Total is how many messages are in it, Unseen how many of them are neither seen nor a
 	// draft.
 	Total, Unseen int
-	// ModSeq is of the mailbox itself, CountsModSeq of the two counts.
+	// TotalThreads is how many threads have a message in it, UnseenThreads how many of those
+	// have an unseen message, also when that one is in another mailbox.
+	TotalThreads, UnseenThreads int
+	// ModSeq is of the mailbox itself, CountsModSeq of the counts.
 	ModSeq, CountsModSeq uint64
 }
 
@@ -120,7 +123,7 @@ func checkMailboxName(name string) error {
 // Mailboxes lists the mailboxes of an account.
 func (s *Store) Mailboxes(ctx context.Context, account uint64) ([]Mailbox, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, parent_id, name, COALESCE(role, ''), uidvalidity, uidnext, modseq, counts_modseq, sort_order, is_subscribed, total, unseen
+		`SELECT id, parent_id, name, COALESCE(role, ''), uidvalidity, uidnext, modseq, counts_modseq, sort_order, is_subscribed, total, unseen, total_threads, unseen_threads
 		FROM mailboxes WHERE account_id = ? ORDER BY id`, account)
 	if err != nil {
 		return nil, err
@@ -130,7 +133,7 @@ func (s *Store) Mailboxes(ctx context.Context, account uint64) ([]Mailbox, error
 	for rows.Next() {
 		var m Mailbox
 		if err := rows.Scan(&m.ID, &m.Parent, &m.Name, &m.Role, &m.UIDValidity, &m.UIDNext, &m.ModSeq, &m.CountsModSeq,
-			&m.SortOrder, &m.IsSubscribed, &m.Total, &m.Unseen); err != nil {
+			&m.SortOrder, &m.IsSubscribed, &m.Total, &m.Unseen, &m.TotalThreads, &m.UnseenThreads); err != nil {
 			return nil, err
 		}
 		list = append(list, m)
@@ -262,30 +265,6 @@ func (s *Store) DestroyMailbox(ctx context.Context, account, id uint64, withMess
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "INSERT INTO destroyed (account_id, kind, object_id, modseq) VALUES (?, 'mailbox', ?, ?)", account, id, modseq)
-		return err
-	})
-}
-
-// ThreadCounts are how many threads have a message in a mailbox, and how many of those have
-// an unseen message, also when that one is in another mailbox.
-type ThreadCounts struct{ Total, Unseen int }
-
-// ThreadCounts counts the threads of all mailboxes of an account.
-func (s *Store) ThreadCounts(ctx context.Context, account uint64) (map[uint64]ThreadCounts, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT mm.mailbox_id, COUNT(DISTINCT mm.thread_id), COUNT(DISTINCT u.thread_id)
-		FROM mailboxes b JOIN mailbox_messages mm ON mm.mailbox_id = b.id
-		LEFT JOIN (SELECT DISTINCT um.thread_id FROM mailboxes ub JOIN mailbox_messages um ON um.mailbox_id = ub.id
-			WHERE ub.account_id = ? AND um.flags & ? = 0) u ON u.thread_id = mm.thread_id
-		WHERE b.account_id = ? GROUP BY mm.mailbox_id`, account, Seen|Draft, account)
-	if err != nil {
-		return nil, err
-	}
-	counts := map[uint64]ThreadCounts{}
-	return counts, scanAll(rows, func() error {
-		var id uint64
-		var c ThreadCounts
-		err := rows.Scan(&id, &c.Total, &c.Unseen)
-		counts[id] = c
 		return err
 	})
 }

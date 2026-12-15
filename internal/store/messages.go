@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -91,7 +92,7 @@ func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (A
 	if err != nil {
 		return Added{}, err
 	}
-	var id, thread uint64
+	var id, thread, modseq uint64
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
 		stored, err := s.addBlob(ctx, tx, incoming)
 		if err != nil {
@@ -103,7 +104,7 @@ func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (A
 			}
 		}()
 		size := incoming.ref.Size
-		modseq, err := next(ctx, tx, `UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ?
+		modseq, err = next(ctx, tx, `UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ?
 			WHERE id = ? AND (quota_bytes IS NULL OR used_bytes + ? <= quota_bytes)`, size, account, size)
 		if errors.Is(err, ErrNotFound) {
 			var one int
@@ -125,7 +126,7 @@ func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (A
 	if err != nil {
 		return Added{}, err
 	}
-	s.hub.Changed(account)
+	s.changed(ctx, account, modseq)
 	return Added{ID: id, Thread: thread, Blob: incoming.ref}, nil
 }
 
@@ -134,9 +135,11 @@ type incoming struct {
 	ref blob.Ref
 	// content is nil for a blob that is stored already.
 	content *blob.Spool
-	// values are those of contentColumns.
-	values []any
-	refs   [][]byte
+	// details is what the message says about itself, as the blob has it, and texts are the
+	// values of textColumns.
+	details []byte
+	texts   []any
+	refs    [][]byte
 }
 
 func (s *Store) read(content *blob.Spool) (*incoming, error) {
@@ -148,8 +151,8 @@ func (s *Store) read(content *blob.Spool) (*incoming, error) {
 	if err != nil {
 		return nil, err
 	}
-	values, err := contentValues(c)
-	return &incoming{ref: ref, content: content, values: values, refs: threadRefs(c)}, err
+	details, err := json.Marshal(c)
+	return &incoming{ref: ref, content: content, details: details, texts: textValues(c), refs: threadRefs(c)}, err
 }
 
 func (s *Store) readBlob(ctx context.Context, ref blob.Ref) (*incoming, error) {
@@ -163,32 +166,49 @@ func (s *Store) readBlob(ctx context.Context, ref blob.Ref) (*incoming, error) {
 	if err != nil {
 		return nil, fmt.Errorf("blob %s: %w", ref.ID, err)
 	}
-	return &incoming{ref: ref, refs: threadRefs(c)}, nil
+	return &incoming{ref: ref, texts: textValues(c), refs: threadRefs(c)}, nil
 }
 
 // insertMessage adds the rows of a message that was checked and counted.
 func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint64, m *incoming, receivedAt time.Time,
 	flags Flags, keywords string, mailboxes []uint64) (uint64, error) {
 	receivedAt = receivedAt.UTC().Truncate(time.Millisecond)
-	id, err := insert(ctx, tx, `INSERT INTO messages
-		(account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		account, m.ref.ID[:], m.ref.Size, receivedAt, flags, keywords, modseq, modseq, thread)
+	var before threads
+	if thread != modseq { // otherwise it is the first message of it
+		var err error
+		if before, err = threadsOf(ctx, tx, account, []uint64{thread}); err != nil {
+			return 0, err
+		}
+	}
+	id, err := insert(ctx, tx, "INSERT INTO messages (account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id, "+
+		strings.Join(textColumns, ", ")+") VALUES ("+marks(9+len(textColumns), "?")+")",
+		append([]any{account, m.ref.ID[:], m.ref.Size, receivedAt, flags, keywords, modseq, modseq, thread}, m.texts...)...)
 	if err != nil {
 		return 0, err
 	}
-	unseen := 0
-	if (state{flags: flags}).unseen() {
-		unseen = 1
-	}
+	unseen := (state{flags: flags}).unseen()
+	after := before.clone()
+	changes := counts{}
 	for _, mailbox := range mailboxes {
-		uid, err := next(ctx, tx, `UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1, total = total + 1, unseen = unseen + ?, counts_modseq = ?
-			WHERE id = ? AND account_id = ?`, unseen, modseq, mailbox, account)
+		after.add(thread, mailbox, unseen)
+		changes.add(mailbox, 1, unseen)
+	}
+	changes.addThreads(before, after)
+	for _, mailbox := range mailboxes {
+		c := changes[mailbox]
+		delete(changes, mailbox)
+		uid, err := next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1, "+countsUpdate+" WHERE id = ? AND account_id = ?",
+			append(c.values(modseq), mailbox, account)...)
 		if err != nil {
 			return 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
 		}
 		if _, err := tx.ExecContext(ctx, insertMailboxMessage+"(?, ?, ?, ?, ?, ?, ?, ?)", mailbox, uid, id, modseq, thread, receivedAt, flags, keywords); err != nil {
 			return 0, err
 		}
+	}
+	// Another mailbox with the same thread can have an unseen one more.
+	if err := changes.apply(ctx, tx, modseq); err != nil {
+		return 0, err
 	}
 	return id, addThreadRefs(ctx, tx, account, thread, m.refs)
 }
@@ -294,6 +314,18 @@ func (s *Store) MailboxMessages(ctx context.Context, account, mailbox uint64, af
 	return list, rows.Err()
 }
 
+// maxKeywords is how many characters the keywords of a message have together.
+const maxKeywords = 1024
+
+// CheckKeywords tells whether these can be keywords. That they are too many only shows once
+// they are added to a message.
+func CheckKeywords(keywords []string) error {
+	if _, err := joinKeywords(keywords); err != nil && !errors.Is(err, ErrTooManyKeywords) {
+		return err
+	}
+	return nil
+}
+
 // joinKeywords gives keywords the form they are stored in: lower case, sorted, once each.
 // The characters are the ones both IMAP and JMAP allow.
 func joinKeywords(keywords []string) (string, error) {
@@ -306,8 +338,8 @@ func joinKeywords(keywords []string) (string, error) {
 	}
 	slices.Sort(list)
 	joined := strings.Join(slices.Compact(list), " ")
-	if len(joined) > 1024 {
-		return "", fmt.Errorf("the keywords of a message are longer than 1024 characters together: %w", ErrInvalid)
+	if len(joined) > maxKeywords {
+		return "", ErrTooManyKeywords
 	}
 	return joined, nil
 }

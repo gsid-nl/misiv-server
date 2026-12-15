@@ -63,6 +63,8 @@ const (
 	KindMessage Kind = "message"
 	KindMailbox Kind = "mailbox"
 	KindThread  Kind = "thread"
+	// KindDelivery changes when there is a new message. It has no Changes.
+	KindDelivery Kind = "delivery"
 )
 
 // The queries give an ID, the MODSEQ of its last change, the one it was made with (0 when it
@@ -132,6 +134,32 @@ func (s *Store) Changes(ctx context.Context, account uint64, kind Kind, since St
 	}
 	result.CountsOnly = result.CountsOnly && kind == KindMailbox && len(result.Updated) > 0
 	return result, err
+}
+
+// ChangedSince gives the state of an account now, and of which kinds something changed since
+// another one.
+func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (now State, kinds []Kind, err error) {
+	if now, err = s.State(ctx, account); err != nil || now.ModSeq <= since.ModSeq {
+		return now, nil, err
+	}
+	var message, mailbox, thread, delivery bool
+	err = s.db.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ?),
+		EXISTS (SELECT 1 FROM mailboxes WHERE account_id = a.id AND GREATEST(modseq, counts_modseq) > ?)
+			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'mailbox'),
+		EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'message'),
+		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ? AND created_modseq > ?)
+		FROM accounts a WHERE a.id = ?`, since.ModSeq, since.ModSeq, since.ModSeq, since.ModSeq, since.ModSeq, since.ModSeq, account).
+		Scan(&message, &mailbox, &thread, &delivery)
+	for _, k := range []struct {
+		kind    Kind
+		changed bool
+	}{{KindMessage, message || thread}, {KindMailbox, mailbox}, {KindThread, thread || delivery}, {KindDelivery, delivery}} {
+		if k.changed {
+			kinds = append(kinds, k.kind)
+		}
+	}
+	return now, kinds, err
 }
 
 // Login gives the account of an address and the hash of its password, which is empty when it

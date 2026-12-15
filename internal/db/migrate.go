@@ -19,8 +19,8 @@ import (
 // The migrations, NNNN_name.sql: statements that end with a semicolon at the end of a
 // line, and lines of comment that start with "--". Append-only. DDL commits by itself, so a
 // migration that stopped halfway runs again from its start. For that they use IF NOT EXISTS
-// where they can, and a column or key that exists is not an error: MySQL has no IF NOT
-// EXISTS for those.
+// where they can. A column or key that exists already, or one to drop that is gone, is not an
+// error: MySQL has no IF NOT EXISTS for those.
 //
 //go:embed migrations/*.sql
 var embedded embed.FS
@@ -79,7 +79,7 @@ func Migrate(ctx context.Context, database *sql.DB, log *slog.Logger) error {
 			continue
 		}
 		for i, statement := range statements(m.body) {
-			if _, err := conn.ExecContext(ctx, statement); err != nil && !isError(err, 1060) && !isError(err, 1061) {
+			if _, err := conn.ExecContext(ctx, statement); err != nil && !isError(err, 1060) && !isError(err, 1061) && !isError(err, 1091) {
 				return fmt.Errorf("migration %s, statement %d: %w", m.name, i+1, err)
 			}
 		}

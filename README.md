@@ -3,7 +3,8 @@
 An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
 Status: early development. It receives mail for its own domains and stores it, after checking
-SPF, DKIM, DMARC and ARC, and a JMAP client can read it. It does not change or send mail yet.
+SPF, DKIM, DMARC and ARC. A JMAP client can read it, file it, write drafts and see at once what
+is new. It does not send mail yet.
 
 ## Why
 
@@ -78,11 +79,13 @@ A message up to 256 KB is first stored in the database, in the transaction that 
 mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. That takes one
 write to the disk for a message, and less when many come in together. So leave
 `innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
-one of the messages. `bench/run.sh` measures receiving, and compares it with Postfix and Dovecot.
+one of the messages. `bench/run.sh` measures receiving and reading, and compares them with
+Postfix and Dovecot.
 
 A JMAP client needs the name of the server, the address of the account and its password; it
 starts at `https://mail.example.com/.well-known/jmap`. With a DNS record
 `_jmap._tcp.example.com. SRV 0 1 443 mail.example.com.` the address and the password are enough.
+Searching looks in the subject and the addresses, not yet in the text of the messages.
 
 What it refuses, besides unknown addresses and full mailboxes: a message that fails DMARC when
 the domain in From asks for that (`p=reject`; with `p=quarantine` it goes to Junk), one without

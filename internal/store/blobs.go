@@ -14,6 +14,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/db"
+	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
 // blobGrace is how long a blob stays that no message uses. AddMessage must follow PutBlob
@@ -56,10 +57,9 @@ func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored fu
 		return done, err
 	}
 	// This also locks the row, so RemoveUnusedBlobs is done with this blob or stays off it.
-	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after, `+contentColumns+`) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON DUPLICATE KEY UPDATE check_after = NULL, content_version = VALUES(content_version), content = VALUES(content), sent_at = VALUES(sent_at),
-		has_attachment = VALUES(has_attachment), subject = VALUES(subject), from_text = VALUES(from_text), to_text = VALUES(to_text),
-		cc_text = VALUES(cc_text), bcc_text = VALUES(bcc_text)`, append([]any{m.ref.ID[:], m.ref.Size}, m.values...)...); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after, content_version, content) VALUES (?, ?, NULL, ?, ?)
+		ON DUPLICATE KEY UPDATE check_after = NULL, content_version = VALUES(content_version), content = VALUES(content)`,
+		m.ref.ID[:], m.ref.Size, message.ContentVersion, m.details); err != nil {
 		return nil, err
 	}
 	data, small := m.content.Bytes()
@@ -119,11 +119,15 @@ func (s *Store) OpenMessage(ctx context.Context, account, id uint64) (blob.File,
 	if err := s.db.QueryRowContext(ctx, "SELECT blob_hash FROM messages WHERE id = ? AND account_id = ?", id, account).Scan(&hash); err != nil {
 		return nil, notFound(err)
 	}
-	return s.openBlob(ctx, blob.ID(hash))
+	return s.OpenKnownBlob(ctx, blob.ID(hash))
 }
 
-// openBlob opens a blob wherever it is now.
-func (s *Store) openBlob(ctx context.Context, id blob.ID) (blob.File, error) {
+// OpenKnownBlob opens a blob without asking whose it is: one that was found in an account.
+func (s *Store) OpenKnownBlob(ctx context.Context, id blob.ID) (blob.File, error) {
+	// All but the newest are in the blob store.
+	if f, err := s.blobs.Open(ctx, id); err == nil || !errors.Is(err, blob.ErrNotFound) {
+		return f, err
+	}
 	var pending []byte
 	err := s.db.QueryRowContext(ctx, "SELECT data FROM pending_blobs WHERE hash = ?", id[:]).Scan(&pending)
 	if err == nil {
@@ -132,7 +136,7 @@ func (s *Store) openBlob(ctx context.Context, id blob.ID) (blob.File, error) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	// What is not pending is in the blob store: it gets there before it stops being pending.
+	// It was moved just now: it gets in the blob store before it stops being pending.
 	return s.blobs.Open(ctx, id)
 }
 
@@ -144,7 +148,7 @@ func (s *Store) OpenBlob(ctx context.Context, account uint64, id blob.ID) (blob.
 		UNION SELECT 1 FROM uploads WHERE hash = ? AND account_id = ? LIMIT 1`, id[:], account, id[:], account).Scan(&one); err != nil {
 		return nil, notFound(err)
 	}
-	f, err := s.openBlob(ctx, id)
+	f, err := s.OpenKnownBlob(ctx, id)
 	if errors.Is(err, blob.ErrNotFound) {
 		err = ErrNotFound
 	}

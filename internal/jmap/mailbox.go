@@ -46,12 +46,6 @@ func mailboxGet(ctx context.Context, c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var threads map[uint64]store.ThreadCounts
-	if slices.Contains(properties, "totalThreads") || slices.Contains(properties, "unreadThreads") {
-		if threads, err = c.h.Store.ThreadCounts(ctx, c.user.Account); err != nil {
-			return nil, err
-		}
-	}
 	byID := map[string]store.Mailbox{}
 	var ids []string
 	for _, m := range list {
@@ -69,41 +63,45 @@ func mailboxGet(ctx context.Context, c *call) (any, error) {
 		if !ok {
 			return nil, nil
 		}
-		o := make(object, len(properties))
-		for _, p := range properties {
-			switch p {
-			case "id":
-				o[p] = id
-			case "name":
-				o[p] = m.Name
-			case "parentId":
-				o[p] = nil
-				if m.Parent != 0 {
-					o[p] = formatID(mailboxPrefix, m.Parent)
-				}
-			case "role":
-				o[p] = nullable(m.Role)
-			case "sortOrder":
-				o[p] = m.SortOrder
-			case "totalEmails":
-				o[p] = m.Total
-			case "unreadEmails":
-				o[p] = m.Unseen
-			case "totalThreads":
-				o[p] = threads[m.ID].Total
-			case "unreadThreads":
-				o[p] = threads[m.ID].Unseen
-			case "isSubscribed":
-				o[p] = m.IsSubscribed
-			case "myRights":
-				o[p] = object{
-					"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetSeen": true, "maySetKeywords": true,
-					"mayCreateChild": true, "mayRename": true, "mayDelete": m.Role != store.RoleInbox, "maySubmit": true,
-				}
+		return showMailbox(m, properties), nil
+	})
+}
+
+func showMailbox(m store.Mailbox, properties []string) object {
+	o := make(object, len(properties))
+	for _, p := range properties {
+		switch p {
+		case "id":
+			o[p] = formatID(mailboxPrefix, m.ID)
+		case "name":
+			o[p] = m.Name
+		case "parentId":
+			o[p] = nil
+			if m.Parent != 0 {
+				o[p] = formatID(mailboxPrefix, m.Parent)
+			}
+		case "role":
+			o[p] = nullable(m.Role)
+		case "sortOrder":
+			o[p] = m.SortOrder
+		case "totalEmails":
+			o[p] = m.Total
+		case "unreadEmails":
+			o[p] = m.Unseen
+		case "totalThreads":
+			o[p] = m.TotalThreads
+		case "unreadThreads":
+			o[p] = m.UnseenThreads
+		case "isSubscribed":
+			o[p] = m.IsSubscribed
+		case "myRights":
+			o[p] = object{
+				"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetSeen": true, "maySetKeywords": true,
+				"mayCreateChild": true, "mayRename": true, "mayDelete": m.Role != store.RoleInbox, "maySubmit": true,
 			}
 		}
-		return o, nil
-	})
+	}
+	return o
 }
 
 func mailboxChanges(ctx context.Context, c *call) (any, error) {

@@ -25,8 +25,11 @@ func (f *fixture) check() {
 	for what, query := range map[string]string{
 		"copies in mailbox_messages": `SELECT COUNT(*) FROM mailbox_messages mm JOIN messages m ON m.id = mm.message_id WHERE mm.thread_id <> m.thread_id
 			OR mm.received_at <> m.received_at OR mm.flags <> m.flags OR mm.keywords <> m.keywords OR mm.modseq < m.modseq`,
-		"totals":   `SELECT COUNT(*) FROM mailboxes b WHERE total <> (SELECT COUNT(*) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id)`,
-		"unseen":   `SELECT COUNT(*) FROM mailboxes b WHERE unseen <> (SELECT COUNT(*) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id AND mm.flags & 9 = 0)`,
+		"totals": `SELECT COUNT(*) FROM mailboxes b WHERE total <> (SELECT COUNT(*) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id)`,
+		"unseen": `SELECT COUNT(*) FROM mailboxes b WHERE unseen <> (SELECT COUNT(*) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id AND mm.flags & 9 = 0)`,
+		"threads in": `SELECT COUNT(*) FROM mailboxes b WHERE total_threads <> (SELECT COUNT(DISTINCT mm.thread_id) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id)
+			OR unseen_threads <> (SELECT COUNT(DISTINCT mm.thread_id) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id
+				AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = b.account_id AND m.thread_id = mm.thread_id AND m.flags & 9 = 0))`,
 		"used":     `SELECT COUNT(*) FROM accounts a WHERE used_bytes <> (SELECT COALESCE(SUM(size), 0) FROM messages m WHERE m.account_id = a.id)`,
 		"lost":     `SELECT COUNT(*) FROM messages m WHERE NOT EXISTS (SELECT 1 FROM mailbox_messages mm WHERE mm.message_id = m.id)`,
 		"threads":  `SELECT COUNT(*) FROM messages WHERE thread_id = 0`,
@@ -102,7 +105,10 @@ func TestEmails(t *testing.T) {
 			t.Errorf("got %+v", e)
 		}
 		// Written by a server with another version of the parser.
-		if _, err := f.db.Exec("UPDATE blobs SET content_version = ?, content = '{}', subject = ''", message.ContentVersion-1); err != nil {
+		if _, err := f.db.Exec("UPDATE blobs SET content_version = ?, content = '{}'", message.ContentVersion-1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.Exec("UPDATE messages SET subject_text = ''"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -110,7 +116,7 @@ func TestEmails(t *testing.T) {
 	if _, err := f.Emails(f.ctx, f.account, []uint64{m.ID}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.QueryRow("SELECT subject FROM blobs").Scan(&subject); err != nil || subject != "Hi" {
+	if err := f.db.QueryRow("SELECT subject_text FROM messages").Scan(&subject); err != nil || subject != "hi" {
 		t.Errorf("the subject is %q, %v", subject, err)
 	}
 	if got, err := f.Emails(f.ctx, f.addAccount("grace@example.com", 0), []uint64{m.ID}, true); err != nil || len(got) != 0 {
@@ -438,5 +444,35 @@ func TestLogin(t *testing.T) {
 	}
 	if _, _, err := f.Login(f.ctx, "nobody", "example.com"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("an unknown address: %v", err)
+	}
+}
+
+func TestReadOldMessages(t *testing.T) {
+	f := newFixture(t)
+	f.deliver("Subject: Één\n\n")
+	f.deliver("Subject: Twee\n\n")
+	must(f.Upload(f.ctx, f.account, f.spool("not a message")))
+	if _, err := f.db.Exec("UPDATE blobs SET content_version = 0, content = NULL"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec("UPDATE messages SET subject_text = '', base_subject = ''"); err != nil {
+		t.Fatal(err)
+	}
+	found := func() int {
+		return len(must(f.Query(f.ctx, f.account, Query{Filter: Condition{Subject: "een"}, Limit: 10})).IDs)
+	}
+	if found() != 0 {
+		t.Fatal("found before it was read")
+	}
+	var after blob.ID
+	for run := range 3 {
+		var done bool
+		var err error
+		if after, done, err = f.ReadOldMessages(f.ctx, after); err != nil || done != (run > 0) {
+			t.Fatalf("run %d: done %v, %v", run, done, err)
+		}
+	}
+	if found() != 1 {
+		t.Error("not found after it was read")
 	}
 }

@@ -34,6 +34,7 @@ func init() {
 		"Core/echo":            {coreCapability, func(_ context.Context, c *call) (any, error) { return c.args, nil }},
 		"Mailbox/get":          {mailCapability, mailboxGet},
 		"Mailbox/changes":      {mailCapability, mailboxChanges},
+		"Mailbox/set":          {mailCapability, mailboxSet},
 		"Mailbox/query":        {mailCapability, mailboxQuery},
 		"Mailbox/queryChanges": {mailCapability, queryChanges},
 		"Thread/get":           {mailCapability, threadGet},
@@ -42,6 +43,11 @@ func init() {
 		"Email/changes":        {mailCapability, emailChanges},
 		"Email/query":          {mailCapability, emailQuery},
 		"Email/queryChanges":   {mailCapability, queryChanges},
+		"Email/set":            {mailCapability, emailSet},
+		"Email/import":         {mailCapability, emailImport},
+		"Email/parse":          {mailCapability, emailParse},
+		"Email/copy":           {mailCapability, copyFrom},
+		"Blob/copy":            {coreCapability, copyFrom},
 		"SearchSnippet/get":    {mailCapability, snippetGet},
 	}
 }

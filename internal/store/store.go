@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -28,6 +29,8 @@ var (
 	ErrOverQuota = errors.New("account is over quota")
 	// ErrInvalid: a value that is not allowed.
 	ErrInvalid = errors.New("not valid")
+	// ErrTooManyKeywords: the keywords of a message do not fit. It is an ErrInvalid as well.
+	ErrTooManyKeywords = fmt.Errorf("the keywords of a message have more than %d characters together: %w", maxKeywords, ErrInvalid)
 )
 
 // Store is safe for use by many connections at once.
@@ -56,8 +59,9 @@ var errUnchanged = errors.New("unchanged")
 // the changes of one account happen one after the other, in the order of their MODSEQ.
 // fn may run more than once and must not keep anything from a run before.
 func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, modseq uint64) error) error {
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		modseq, err := next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account)
+	var modseq uint64
+	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
+		modseq, err = next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account)
 		if err != nil {
 			return err
 		}
@@ -67,9 +71,40 @@ func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, 
 		return nil
 	}
 	if err == nil {
-		s.hub.Changed(account)
+		s.changed(ctx, account, modseq)
 	}
 	return err
+}
+
+// changed tells everybody who wants to know that a change was committed.
+func (s *Store) changed(ctx context.Context, account, modseq uint64) {
+	if own, ok := ctx.Value(ownKey{}).(*Own); ok {
+		own.modseqs = append(own.modseqs, modseq)
+	}
+	s.hub.Changed(account)
+}
+
+// Own keeps which changes were made with its context, all of one account. Others change that
+// account at the same time, and this tells the difference. It is not for use by more than
+// one goroutine.
+type Own struct{ modseqs []uint64 }
+
+type ownKey struct{}
+
+// Context gives a context to make changes with.
+func (o *Own) Context(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownKey{}, o)
+}
+
+// After gives the last state after an older one with nothing but these changes in between:
+// who knows the older one and made these changes knows everything up to there.
+func (o *Own) After(state State) State {
+	for _, modseq := range o.modseqs {
+		if modseq == state.ModSeq+1 {
+			state.ModSeq++
+		}
+	}
+	return state
 }
 
 // transaction runs fn in a transaction, and again when the database broke it off for another

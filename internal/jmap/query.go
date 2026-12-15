@@ -12,9 +12,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"unicode"
-
-	"golang.org/x/text/unicode/norm"
 
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -225,7 +222,7 @@ func subjectWords(f store.Filter) []string {
 	switch f := f.(type) {
 	case store.Condition:
 		for _, pattern := range store.SearchWords(f.Text + " " + f.Subject) {
-			words = append(words, fold(pattern))
+			words = append(words, store.Fold(pattern))
 		}
 	case store.Operator:
 		if f.Name != "NOT" {
@@ -237,24 +234,13 @@ func subjectWords(f store.Filter) []string {
 	return words
 }
 
-// fold makes texts the same that the database takes for the same: without capitals and
-// accents.
-func fold(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Mn, r) {
-			return -1
-		}
-		return unicode.ToLower(r)
-	}, norm.NFD.String(s))
-}
-
 // highlight gives a text as HTML with <mark> around the words, or nil when none is in it.
 func highlight(text string, words []string) any {
 	// starts has for each byte of the folded text where its character is in text.
 	var folded strings.Builder
 	var starts []int
 	for i, r := range text {
-		f := fold(string(r))
+		f := store.Fold(string(r))
 		folded.WriteString(f)
 		for range len(f) {
 			starts = append(starts, i)

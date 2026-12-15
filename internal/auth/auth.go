@@ -38,6 +38,9 @@ const (
 	// more than maxCached of them.
 	cacheTime = 30 * time.Minute
 	maxCached = 50_000
+	// For this long after a login the database is not even asked whether the account and the
+	// password are still the same: a program often does many requests in a row.
+	recentTime = 5 * time.Second
 )
 
 // User is someone who logged in.
@@ -69,7 +72,13 @@ type Authenticator struct {
 	answers  map[key]bool
 	older    map[key]bool // answers from before rotated
 	rotated  time.Time
+	recent   map[key]recent
 	failures map[netip.Prefix]*failures
+}
+
+type recent struct {
+	user  User
+	until time.Time
 }
 
 type failures struct {
@@ -81,7 +90,7 @@ type failures struct {
 func New(s *store.Store, log *slog.Logger) *Authenticator {
 	a := &Authenticator{
 		store: s, log: log, now: time.Now, nobody: password.Hash(rand.Text()),
-		slots: make(chan struct{}, runtime.GOMAXPROCS(0)), answers: map[key]bool{}, failures: map[netip.Prefix]*failures{},
+		slots: make(chan struct{}, runtime.GOMAXPROCS(0)), answers: map[key]bool{}, recent: map[key]recent{}, failures: map[netip.Prefix]*failures{},
 	}
 	rand.Read(a.secret[:])
 	return a
@@ -89,12 +98,16 @@ func New(s *store.Store, log *slog.Logger) *Authenticator {
 
 // Login checks a password. username is an address of the account.
 func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw string) (User, error) {
+	short := a.key(username, pw)
+	if user, ok := a.justNow(short); ok {
+		return user, nil
+	}
 	var user User
 	var hash string
 	addr, err := address.Parse(username)
 	if err == nil {
 		user.Address, username = addr, addr.String()
-		// Every time, so a removed account or a new password counts at once.
+		// So a removed account or a new password counts within seconds.
 		user.Account, hash, err = a.store.Login(ctx, addr.Local, addr.Domain)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return User{}, err
@@ -146,7 +159,25 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 	if !ok {
 		return User{}, ErrWrong
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	if len(a.recent) >= 10_000 {
+		clear(a.recent)
+	}
+	a.recent[short] = recent{user, now.Add(recentTime)}
 	return user, nil
+}
+
+func (a *Authenticator) justNow(k key) (User, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.recent[k]
+	if ok && !a.now().Before(r.until) {
+		delete(a.recent, k)
+		ok = false
+	}
+	return r.user, ok
 }
 
 func (a *Authenticator) key(parts ...string) key {

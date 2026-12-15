@@ -122,6 +122,10 @@ func (h *Handler) openBlob(ctx context.Context, account uint64, ref blobRef) (*c
 	if err != nil {
 		return nil, err
 	}
+	return openContent(file, ref)
+}
+
+func openContent(file blob.File, ref blobRef) (*content, error) {
 	size, err := file.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
