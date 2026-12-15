@@ -19,10 +19,12 @@ import (
 // An ID is a letter for what it is of, because some clients cannot have one that starts with
 // a digit, and the number in the database.
 const (
-	accountPrefix = 'a'
-	mailboxPrefix = 'f'
-	emailPrefix   = 'm'
-	threadPrefix  = 't'
+	accountPrefix    = 'a'
+	mailboxPrefix    = 'f'
+	emailPrefix      = 'm'
+	threadPrefix     = 't'
+	identityPrefix   = 'i'
+	submissionPrefix = 's'
 	// The ID of a blob is this and its SHA-256. A part of a message is a blob as well: then
 	// it is partPrefix, the SHA-256 of the message, where the part starts and ends in it, and
 	// the letter of its encoding.

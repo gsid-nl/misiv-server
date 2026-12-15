@@ -41,6 +41,21 @@ type Config struct {
 	// SMTPMaxConnections and SMTPMaxConnectionsPerIP bound the connections from other
 	// servers at one time.
 	SMTPMaxConnections, SMTPMaxConnectionsPerIP int
+	// SubmissionListen and SubmissionTLSListen are the addresses mail programs send on, with
+	// STARTTLS and encrypted from the start. Empty is not at all.
+	SubmissionListen, SubmissionTLSListen string
+	// RecipientsPerHour is how many recipients an account can send to in one hour; 0 is no
+	// limit.
+	RecipientsPerHour int
+	// LessorMQURL and LessorMQKey are the server with the queue for outgoing mail. Without it
+	// nobody can send.
+	LessorMQURL, LessorMQKey string
+	// Relay is the server all mail for others goes to: smtp://user:password@host:587, or
+	// smtps. Empty is to the servers of the recipients.
+	Relay string
+	// DeliveriesAtOnce is how many deliveries are in hand at one time, and
+	// ConnectionsPerDestination how many connections one other mail server gets.
+	DeliveriesAtOnce, ConnectionsPerDestination int
 	// JMAPListen is the address for mail clients over HTTP: with TLS, unless it is only for
 	// this machine, where a reverse proxy does that.
 	JMAPListen string
@@ -67,6 +82,14 @@ const (
 	smtpListen             = "MISIV_SMTP_LISTEN"
 	smtpMaxConnections     = "MISIV_SMTP_MAX_CONNECTIONS"
 	smtpMaxPerIP           = "MISIV_SMTP_MAX_CONNECTIONS_PER_IP"
+	submissionListen       = "MISIV_SUBMISSION_LISTEN"
+	submissionTLSListen    = "MISIV_SUBMISSION_TLS_LISTEN"
+	recipientsPerHour      = "MISIV_RECIPIENTS_PER_HOUR"
+	lessorMQURL            = "MISIV_LESSORMQ_URL"
+	lessorMQKey            = "MISIV_LESSORMQ_KEY"
+	relay                  = "MISIV_RELAY"
+	deliveriesAtOnce       = "MISIV_DELIVERIES_AT_ONCE"
+	perDestination         = "MISIV_CONNECTIONS_PER_DESTINATION"
 	jmapListen             = "MISIV_JMAP_LISTEN"
 	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
 	tlsKey                 = "MISIV_TLS_KEY"
@@ -85,6 +108,14 @@ var defaults = map[string]string{
 	smtpListen:             ":25",
 	smtpMaxConnections:     "1000",
 	smtpMaxPerIP:           "50",
+	submissionListen:       ":587",
+	submissionTLSListen:    ":465",
+	recipientsPerHour:      "1000",
+	lessorMQURL:            "",
+	lessorMQKey:            "",
+	relay:                  "",
+	deliveriesAtOnce:       "500",
+	perDestination:         "20",
 	jmapListen:             ":443",
 	tlsCertificate:         "",
 	tlsKey:                 "",
@@ -164,6 +195,12 @@ func parse(values map[string]string) (Config, error) {
 		SMTPListen:  values[smtpListen],
 		JMAPListen:  values[jmapListen],
 
+		SubmissionListen:    values[submissionListen],
+		SubmissionTLSListen: values[submissionTLSListen],
+		LessorMQURL:         values[lessorMQURL],
+		LessorMQKey:         values[lessorMQKey],
+		Relay:               values[relay],
+
 		TLSCertificate: values[tlsCertificate],
 		TLSKey:         values[tlsKey],
 	}
@@ -182,6 +219,9 @@ func parse(values map[string]string) (Config, error) {
 		{databaseMaxConnections, 2, &c.DatabaseMaxConnections},
 		{smtpMaxConnections, 1, &c.SMTPMaxConnections},
 		{smtpMaxPerIP, 1, &c.SMTPMaxConnectionsPerIP},
+		{recipientsPerHour, 0, &c.RecipientsPerHour},
+		{deliveriesAtOnce, 1, &c.DeliveriesAtOnce},
+		{perDestination, 1, &c.ConnectionsPerDestination},
 	} {
 		if *n.value, err = strconv.Atoi(values[n.name]); err != nil || *n.value < n.least {
 			return c, fmt.Errorf("%s: %q is not a number of at least %d", n.name, values[n.name], n.least)
@@ -194,6 +234,9 @@ func parse(values map[string]string) (Config, error) {
 	}
 	if (c.TLSCertificate == "") != (c.TLSKey == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", tlsCertificate, tlsKey)
+	}
+	if (c.LessorMQURL == "") != (c.LessorMQKey == "") {
+		return c, fmt.Errorf("%s and %s belong together: set both or none", lessorMQURL, lessorMQKey)
 	}
 	mb, err := strconv.ParseInt(values[maxMessageMB], 10, 64)
 	if err != nil || mb < 1 || mb > 1024 {

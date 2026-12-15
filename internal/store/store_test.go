@@ -656,7 +656,7 @@ func TestMovePendingBlobs(t *testing.T) {
 	}
 	move := func(want int) {
 		t.Helper()
-		if n, err := f.MovePendingBlobs(f.ctx); err != nil || n != want {
+		if n, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil || n != want {
 			t.Errorf("moved %d, %v; want %d", n, err, want)
 		}
 	}
@@ -670,7 +670,7 @@ func TestMovePendingBlobs(t *testing.T) {
 				t.Errorf("read %d bytes, %v; want %d", len(got), err, len(body))
 			}
 		}
-		if _, err := f.MovePendingBlobs(f.ctx); err != nil {
+		if _, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -761,7 +761,7 @@ func TestDeliverWhileMovingAndRemoving(t *testing.T) {
 		})
 		wg.Go(func() {
 			for range 5 {
-				n, err := f.MovePendingBlobs(f.ctx)
+				n, err := f.MovePendingBlobs(f.ctx, 1<<62)
 				if err != nil {
 					t.Error("moving:", err)
 				}

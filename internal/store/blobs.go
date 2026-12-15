@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -82,13 +81,37 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 	return done, err
 }
 
-// MovePendingBlobs moves a number of the oldest pending blobs to the blob store and returns
-// how many, 0 when there are none. Several servers can run it at the same time.
-func (s *Store) MovePendingBlobs(ctx context.Context) (int, error) {
+// LastPendingBlob gives the number of the newest pending blob, for MovePendingBlobs; 0 when
+// there are none.
+func (s *Store) LastPendingBlob(ctx context.Context) (last uint64, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM pending_blobs").Scan(&last)
+	return last, err
+}
+
+// MovePendingBlobs moves a number of the oldest pending blobs to the blob store, up to the
+// one with the number last, and returns how many, 0 when there are none. Several servers can
+// run it at the same time.
+func (s *Store) MovePendingBlobs(ctx context.Context, last uint64) (int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT hash FROM pending_blobs WHERE id <= ? ORDER BY id LIMIT 200", last)
+	if err != nil {
+		return 0, err
+	}
+	var hashes []any
+	if err := scanAll(rows, func() error {
+		var hash []byte
+		err := rows.Scan(&hash)
+		hashes = append(hashes, hash)
+		return err
+	}); err != nil || len(hashes) == 0 {
+		return 0, err
+	}
 	moved := 0
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		// The locks keep RemoveUnusedBlobs from removing one while its file is written.
-		rows, err := tx.QueryContext(ctx, "SELECT id, hash, data FROM pending_blobs ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED")
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		// The locks keep others from removing one while its file is written. Whoever removes a
+		// blob finds these rows by their hash, so that is the way to lock them here too: by
+		// their id, two of them can wait for each other.
+		rows, err := tx.QueryContext(ctx, "SELECT id, hash, data FROM pending_blobs FORCE INDEX (pending_blobs_hash) WHERE hash IN ("+
+			marks(len(hashes), "?")+") FOR UPDATE SKIP LOCKED", hashes...)
 		if err != nil {
 			return err
 		}
@@ -112,8 +135,14 @@ func (s *Store) MovePendingBlobs(ctx context.Context) (int, error) {
 		if err := s.blobs.PutAll(ctx, blobs); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM pending_blobs WHERE id IN (?"+strings.Repeat(", ?", moved-1)+")", ids...)
-		return err
+		// One by one: for a list of them the database can choose to look at every row, and then
+		// it waits for those that somebody else has.
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM pending_blobs WHERE id = ?", id); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, err

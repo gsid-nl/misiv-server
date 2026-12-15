@@ -49,6 +49,15 @@ func init() {
 		"Email/copy":           {mailCapability, copyFrom},
 		"Blob/copy":            {coreCapability, copyFrom},
 		"SearchSnippet/get":    {mailCapability, snippetGet},
+
+		"Identity/get":                 {submissionCapability, identityGet},
+		"Identity/changes":             {submissionCapability, identityChanges},
+		"Identity/set":                 {submissionCapability, identitySet},
+		"EmailSubmission/get":          {submissionCapability, submissionGet},
+		"EmailSubmission/changes":      {submissionCapability, submissionChanges},
+		"EmailSubmission/query":        {submissionCapability, submissionQuery},
+		"EmailSubmission/queryChanges": {submissionCapability, queryChanges},
+		"EmailSubmission/set":          {submissionCapability, submissionSet},
 	}
 }
 
@@ -69,6 +78,8 @@ type invocation struct {
 	name string
 	args json.RawMessage
 	id   string
+	// implied is true for a call that the server adds itself.
+	implied bool
 }
 
 func (i *invocation) UnmarshalJSON(b []byte) error {
@@ -98,6 +109,8 @@ type call struct {
 	*request
 	name string
 	args json.RawMessage
+	// next are the calls that follow from this one.
+	next []invocation
 }
 
 func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request, user auth.User) {
@@ -139,7 +152,7 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request, user auth.Use
 	}
 	q := &request{h: h, user: user, using: map[string]bool{}, created: map[string]string{}}
 	for _, capability := range parsed.Using {
-		if capability != coreCapability && capability != mailCapability {
+		if capability != coreCapability && capability != mailCapability && (capability != submissionCapability || h.Outbox == nil) {
 			h.problem(w, http.StatusBadRequest, problem{Type: errorURN + "unknownCapability", Detail: "The server does not have " + strconv.Quote(capability) + "."})
 			return
 		}
@@ -198,14 +211,16 @@ func (q *request) run(ctx context.Context, i invocation) {
 		}
 	}()
 	m, known := methods[i.name]
-	if !known || !q.using[m.capability] {
+	if !known || !i.implied && !q.using[m.capability] {
 		q.respond("error", &methodError{Type: "unknownMethod"}, i.id)
 		return
 	}
 	var result any
+	c := &call{request: q, name: i.name}
 	args, err := q.resolve(i.args)
 	if err == nil {
-		result, err = m.run(ctx, &call{request: q, name: i.name, args: args})
+		c.args = args
+		result, err = m.run(ctx, c)
 	}
 	var failure *methodError
 	if err != nil && !errors.As(err, &failure) {
@@ -219,6 +234,10 @@ func (q *request) run(ctx context.Context, i invocation) {
 		return
 	}
 	q.respond(i.name, result, i.id)
+	for _, next := range c.next {
+		next.id, next.implied = i.id, true
+		q.run(ctx, next)
+	}
 }
 
 func (q *request) respond(name string, result any, id string) {

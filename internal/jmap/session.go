@@ -17,6 +17,8 @@ import (
 const (
 	coreCapability = "urn:ietf:params:jmap:core"
 	mailCapability = "urn:ietf:params:jmap:mail"
+	// submissionCapability is only there on a server that sends.
+	submissionCapability = "urn:ietf:params:jmap:submission"
 )
 
 // The limits a client gets to know.
@@ -66,6 +68,13 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 		"downloadUrl":     base + "/jmap/download/{accountId}/{blobId}/{name}?type={type}",
 		"uploadUrl":       base + "/jmap/upload/{accountId}/",
 		"eventSourceUrl":  base + "/jmap/events?types={types}&closeafter={closeafter}&ping={ping}",
+	}
+	if h.Outbox != nil {
+		session["capabilities"].(object)[submissionCapability] = object{}
+		session["accounts"].(object)[account].(object)["accountCapabilities"].(object)[submissionCapability] = object{
+			"maxDelayedSend": maxDelayedSend, "submissionExtensions": submissionExtensions,
+		}
+		session["primaryAccounts"].(object)[submissionCapability] = account
 	}
 	text, _ := json.Marshal(session) // it only has strings and numbers
 	sum := sha256.Sum256(text)

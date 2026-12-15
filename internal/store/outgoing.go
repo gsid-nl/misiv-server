@@ -70,6 +70,8 @@ type NewOutgoing struct {
 	// SendAt is when it goes; zero is now.
 	SendAt     time.Time
 	Recipients []NewRecipient
+	// Submission is what a JMAP client wants to know about it later; nil for others.
+	Submission *NewSubmission
 }
 
 // NewRecipient is somebody to send a message to.
@@ -93,6 +95,15 @@ func (s *Store) AddOutgoing(ctx context.Context, o NewOutgoing) (id uint64, due 
 	incoming, err := s.outgoingBlob(ctx, o)
 	if err != nil {
 		return 0, nil, err
+	}
+	if o.Submission != nil {
+		err = s.change(ctx, o.Account, func(tx *sql.Tx, modseq uint64) (err error) {
+			if id, due, err = s.addOutgoing(ctx, tx, o, incoming); err != nil {
+				return err
+			}
+			return addSubmission(ctx, tx, id, o.Account, modseq, *o.Submission)
+		})
+		return id, due, err
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
 		id, due, err = s.addOutgoing(ctx, tx, o, incoming)
@@ -283,18 +294,27 @@ func (s *Store) FinishAttempts(ctx context.Context, attempts []Attempt) (due []D
 			}
 		}
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	var changed map[uint64]uint64
+	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
 		due = nil
+		ids := make([]uint64, len(attempts))
 		for i, a := range attempts {
 			more, err := s.finishAttempt(ctx, tx, a, reports[i])
 			if err != nil {
 				return fmt.Errorf("delivery %d: %w", a.Delivery, err)
 			}
-			due = append(due, more...)
+			due, ids[i] = append(due, more...), a.Outgoing
 		}
-		return nil
+		changed, err = submissionsChanged(ctx, tx, ids)
+		return err
 	})
-	return due, err
+	if err != nil {
+		return nil, err
+	}
+	for account, modseq := range changed {
+		s.changed(ctx, account, modseq)
+	}
+	return due, nil
 }
 
 func (s *Store) finishAttempt(ctx context.Context, tx *sql.Tx, a Attempt, report *incoming) ([]Due, error) {
@@ -395,8 +415,13 @@ func (s *Store) LostDeliveries(ctx context.Context, limit int) ([]Due, error) {
 // RemoveOldOutgoing removes what is known of messages that were finished before a time, and
 // returns how many.
 func (s *Store) RemoveOldOutgoing(ctx context.Context, before time.Time) (int, error) {
+	if err := s.destroyOldSubmissions(ctx, before); err != nil {
+		return 0, err
+	}
 	for removed := 0; ; {
-		result, err := s.exec(ctx, "DELETE FROM outgoing WHERE finished_at < ? ORDER BY finished_at LIMIT 500", before.UTC())
+		// One whose submission was made meanwhile is left for the next time.
+		result, err := s.exec(ctx, `DELETE FROM outgoing WHERE finished_at < ? AND NOT EXISTS (SELECT 1 FROM submissions WHERE submissions.outgoing_id = outgoing.id)
+			ORDER BY finished_at LIMIT 500`, before.UTC())
 		if err != nil {
 			return removed, err
 		}

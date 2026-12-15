@@ -29,6 +29,8 @@ var (
 	ErrOverQuota = errors.New("account is over quota")
 	// ErrInvalid: a value that is not allowed.
 	ErrInvalid = errors.New("not valid")
+	// ErrTooLate: a message was sent already, or will be in a moment.
+	ErrTooLate = errors.New("too late")
 	// ErrTooManyKeywords: the keywords of a message do not fit. It is an ErrInvalid as well.
 	ErrTooManyKeywords = fmt.Errorf("the keywords of a message have more than %d characters together: %w", maxKeywords, ErrInvalid)
 )

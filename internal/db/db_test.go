@@ -71,3 +71,30 @@ func TestMigrateAgain(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+// An account of before version 6 gets an identity for each address, the primary one first.
+func TestMigrateIdentities(t *testing.T) {
+	database := testdb.New(t)
+	for _, statement := range []string{
+		"DELETE FROM schema_migrations WHERE version >= 6", "DROP TABLE submissions", "DROP TABLE identities",
+		"INSERT INTO domains (name, created_at) VALUES ('example.com', NOW(3))",
+		"INSERT INTO accounts (name, password_hash, created_at) VALUES ('Ada', '', NOW(3)), ('', '', NOW(3))",
+		`INSERT INTO addresses (domain_id, local_part, account_id, is_primary, created_at)
+			SELECT d.id, x.local_part, (SELECT MIN(id) + x.account FROM accounts), x.is_primary, NOW(3) FROM domains d
+			JOIN (SELECT 'info' AS local_part, 0 AS account, 0 AS is_primary UNION ALL SELECT 'ada', 0, 1 UNION ALL SELECT 'bob', 1, 1) x`,
+	} {
+		if _, err := database.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := db.Migrate(context.Background(), database, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := database.QueryRow(`SELECT GROUP_CONCAT(i.name, '<', i.email, '>' ORDER BY i.account_id, i.id) FROM identities i`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Ada<ada@example.com>,Ada<info@example.com>,<bob@example.com>"; got != want {
+		t.Errorf("got %s", got)
+	}
+}

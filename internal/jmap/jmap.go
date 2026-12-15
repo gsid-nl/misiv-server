@@ -23,6 +23,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -32,6 +33,8 @@ type Options struct {
 	Hub     *changes.Hub
 	Auth    *auth.Authenticator
 	Spooler *blob.Spooler
+	// Outbox is nil on a server that does not send mail.
+	Outbox *outbox.Outbox
 	// MaxUploadBytes is the size of the largest message or file a client can upload.
 	MaxUploadBytes int64
 	Log            *slog.Logger

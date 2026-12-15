@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -25,19 +26,30 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
+	"github.com/gsid-nl/misiv-server/internal/delivery"
 	"github.com/gsid-nl/misiv-server/internal/jmap"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/mx"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/submission"
 	"github.com/gsid-nl/misiv-server/internal/worker"
 )
 
 // Server is what the roles share.
 type Server struct {
-	Store  *store.Store
-	Hub    *changes.Hub
-	config config.Config
-	log    *slog.Logger
+	Store   *store.Store
+	Hub     *changes.Hub
+	config  config.Config
+	log     *slog.Logger
+	spooler *blob.Spooler
+	// auth is one for all protocols, so a login in one is known in the others.
+	auth func() *auth.Authenticator
+	// queue and outbox are nil on a server that does not send mail.
+	queue  *queue.Queue
+	outbox *outbox.Outbox
 	close  func() error
 }
 
@@ -48,29 +60,35 @@ type Server struct {
 type role struct {
 	name  string
 	start func(s *Server) (run func(ctx context.Context) error, err error)
+	// sends: it has nothing to do on a server that does not send mail.
+	sends bool
 }
 
 var roles = []role{
-	{"smtp-in", startSMTPIn},
-	{"jmap", startJMAP},
-	{"worker", func(s *Server) (func(context.Context) error, error) {
+	{name: "smtp-in", start: startSMTPIn},
+	{name: "submission", start: startSubmission, sends: true},
+	{name: "jmap", start: startJMAP},
+	{name: "delivery", start: startDelivery, sends: true},
+	{name: "worker", start: func(s *Server) (func(context.Context) error, error) {
 		return func(ctx context.Context) error { return worker.Run(ctx, s.Store, s.log) }, nil
 	}},
 }
 
+var (
+	errHostname = errors.New("MISIV_HOSTNAME is not set: it is the name of this server in the MX records")
+	errNoTLS    = errors.New("MISIV_TLS_CERTIFICATE is not set, and passwords are not read without encryption")
+)
+
 func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	if s.config.Hostname == "" {
-		return nil, errors.New("MISIV_HOSTNAME is not set: it is the name of this server in the MX records")
+		return nil, errHostname
 	}
 	options := smtpin.Options{
-		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes,
+		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler,
 		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"),
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
 	var err error
-	if options.Spooler, err = blob.NewSpooler(filepath.Join(s.config.DataDir, "spool")); err != nil {
-		return nil, err
-	}
 	if s.config.TLSCertificate == "" {
 		s.log.Warn("MISIV_TLS_CERTIFICATE is not set: mail comes in without encryption")
 	} else if options.TLS, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
@@ -83,6 +101,70 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	return func(ctx context.Context) error { return smtpin.Serve(ctx, listener, options) }, nil
 }
 
+func loopback(listener net.Listener) bool {
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	return ok && addr.IP.IsLoopback()
+}
+
+func startSubmission(s *Server) (func(context.Context) error, error) {
+	options := submission.Options{
+		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Auth: s.auth(), Outbox: s.outbox, Spooler: s.spooler,
+		Log: s.log.With("role", "submission"), MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
+	}
+	var err error
+	if s.config.TLSCertificate != "" {
+		if options.TLS, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+			return nil, err
+		}
+	}
+	var runs []func(context.Context) error
+	listen := func(address string, immediate bool) error {
+		if address == "" {
+			return nil
+		}
+		listener, err := net.Listen("tcp", address)
+		if err != nil {
+			return err
+		}
+		if options.TLS == nil && (immediate || !loopback(listener)) {
+			return errors.Join(fmt.Errorf("%w on %s: set it, or leave MISIV_SUBMISSION_TLS_LISTEN empty and make MISIV_SUBMISSION_LISTEN an address of this machine only",
+				errNoTLS, address), listener.Close())
+		}
+		runs = append(runs, func(ctx context.Context) error { return submission.Serve(ctx, listener, immediate, options) })
+		return nil
+	}
+	if err := errors.Join(listen(s.config.SubmissionListen, false), listen(s.config.SubmissionTLSListen, true)); err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error {
+		group, ctx := errgroup.WithContext(ctx)
+		for _, run := range runs {
+			group.Go(func() error { return run(ctx) })
+		}
+		return group.Wait()
+	}, nil
+}
+
+func startDelivery(s *Server) (func(context.Context) error, error) {
+	log := s.log.With("role", "delivery")
+	resolver, err := mx.SystemResolver()
+	if err != nil {
+		return nil, err
+	}
+	connector := mx.New(s.config.Hostname, resolver, s.Store, log)
+	if s.config.Relay != "" {
+		if connector.Relay, err = mx.ParseRelay(s.config.Relay); err != nil {
+			return nil, fmt.Errorf("MISIV_RELAY: %w", err)
+		}
+	}
+	return func(ctx context.Context) error {
+		return delivery.Run(ctx, delivery.Options{
+			Hostname: s.config.Hostname, Store: s.Store, Queue: s.queue, Connector: connector, OneDestination: connector.Relay != nil,
+			Spooler: s.spooler, Log: log, AtOnce: s.config.DeliveriesAtOnce, PerDestination: s.config.ConnectionsPerDestination,
+		})
+	}, nil
+}
+
 func startJMAP(s *Server) (func(context.Context) error, error) {
 	listener, err := net.Listen("tcp", s.config.JMAPListen)
 	if err != nil {
@@ -90,20 +172,15 @@ func startJMAP(s *Server) (func(context.Context) error, error) {
 	}
 	log := s.log.With("role", "jmap")
 	var encryption *tls.Config
-	if addr, ok := listener.Addr().(*net.TCPAddr); ok && addr.IP.IsLoopback() {
-		log.Info("only for this machine, so without encryption: put a reverse proxy in front of it", "address", addr.String())
+	if loopback(listener) {
+		log.Info("only for this machine, so without encryption: put a reverse proxy in front of it", "address", listener.Addr().String())
 	} else if s.config.TLSCertificate == "" {
-		return nil, errors.Join(errors.New("MISIV_TLS_CERTIFICATE is not set, and passwords are not read without encryption: "+
-			"set it, or make MISIV_JMAP_LISTEN an address of this machine only, for a reverse proxy"), listener.Close())
+		return nil, errors.Join(fmt.Errorf("%w: set it, or make MISIV_JMAP_LISTEN an address of this machine only, for a reverse proxy", errNoTLS), listener.Close())
 	} else if encryption, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
 		return nil, errors.Join(err, listener.Close())
 	}
-	spooler, err := blob.NewSpooler(filepath.Join(s.config.DataDir, "spool"))
-	if err != nil {
-		return nil, errors.Join(err, listener.Close())
-	}
 	handler := jmap.New(jmap.Options{
-		Store: s.Store, Hub: s.Hub, Auth: auth.New(s.Store, log), Spooler: spooler, MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
+		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
 	})
 	return func(ctx context.Context) error { return jmap.Serve(ctx, listener, encryption, handler) }, nil
 }
@@ -111,6 +188,10 @@ func startJMAP(s *Server) (func(context.Context) error, error) {
 // Open connects to the database, brings its schema up to date and opens the messages.
 func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, error) {
 	blobs, err := blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
+	if err != nil {
+		return nil, err
+	}
+	spooler, err := blob.NewSpooler(filepath.Join(c.DataDir, "spool"))
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +204,11 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		return nil, err
 	}
 	hub := changes.NewHub()
-	return &Server{Store: store.New(database, blobs, hub), Hub: hub, config: c, log: log, close: database.Close}, nil
+	messages := store.New(database, blobs, hub)
+	return &Server{
+		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, close: database.Close,
+		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
+	}, nil
 }
 
 // Close closes the database.
@@ -140,6 +225,22 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 		return err
 	}
 	defer s.Close()
+	if c.LessorMQURL != "" {
+		if c.Hostname == "" {
+			return errHostname
+		}
+		s.queue = queue.New(c.LessorMQURL, c.LessorMQKey, log)
+		s.outbox = outbox.New(outbox.Options{
+			Hostname: c.Hostname, Store: s.Store, Queue: s.queue, Spooler: s.spooler, Log: log, RecipientsPerHour: c.RecipientsPerHour,
+		})
+		defer s.outbox.Close()
+	} else if i := slices.IndexFunc(selected, func(r role) bool { return r.sends }); i >= 0 {
+		if len(c.Roles) > 0 {
+			return fmt.Errorf("role %s: MISIV_LESSORMQ_URL is not set", selected[i].name)
+		}
+		log.Warn("MISIV_LESSORMQ_URL is not set: this server only receives mail, and nobody can send")
+		selected = slices.DeleteFunc(slices.Clone(selected), func(r role) bool { return r.sends })
+	}
 
 	listener, err := net.Listen("tcp", c.HTTPListen)
 	if err != nil {

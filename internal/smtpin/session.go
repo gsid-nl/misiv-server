@@ -22,29 +22,20 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/message"
+	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
-// The answers to the sender. A 4xx is one it tries again later, a 5xx goes back to the
-// person who wrote the message, so it says what is wrong.
+// The answers to the sender, besides those of smtpserver.
 var (
-	errTemporary  = reply(451, 4, 3, 0, "Temporary problem on this server, try again later")
-	errNoRelay    = reply(550, 5, 7, 1, "This server does not receive mail for that domain")
-	errNoUser     = reply(550, 5, 1, 1, "This address does not exist")
-	errFull       = reply(452, 4, 2, 2, "The mailbox is full")
-	errTooMany    = reply(421, 4, 7, 0, "Too many unknown recipients, closing the connection")
-	errTooLarge   = reply(552, 5, 3, 4, "The message is too large")
-	errLongLine   = reply(550, 5, 6, 0, "The message has a line that is too long")
-	errLoop       = reply(554, 5, 4, 6, "The message goes round in a loop: it passed too many servers")
-	errHeader     = reply(550, 5, 6, 0, "The header of the message is malformed")
-	errAuthor     = reply(550, 5, 6, 0, "The message must have one From field with one valid address")
-	errDMARC      = reply(550, 5, 7, 26, "The domain in From asks to refuse this message: SPF and DKIM do not pass for it (DMARC)")
-	errDMARCLater = reply(451, 4, 7, 26, "The DNS records for SPF or DKIM are not available, try again later")
+	errNoRelay    = smtpserver.Reply(550, 5, 7, 1, "This server does not receive mail for that domain")
+	errNoUser     = smtpserver.Reply(550, 5, 1, 1, "This address does not exist")
+	errFull       = smtpserver.Reply(452, 4, 2, 2, "The mailbox is full")
+	errTooMany    = smtpserver.Reply(421, 4, 7, 0, "Too many unknown recipients, closing the connection")
+	errLoop       = smtpserver.Reply(554, 5, 4, 6, "The message goes round in a loop: it passed too many servers")
+	errDMARC      = smtpserver.Reply(550, 5, 7, 26, "The domain in From asks to refuse this message: SPF and DKIM do not pass for it (DMARC)")
+	errDMARCLater = smtpserver.Reply(451, 4, 7, 26, "The DNS records for SPF or DKIM are not available, try again later")
 )
-
-func reply(code, class, subject, detail int, text string) error {
-	return &smtp.SMTPError{Code: code, EnhancedCode: smtp.EnhancedCode{class, subject, detail}, Message: text}
-}
 
 type recipient struct {
 	address string
@@ -74,7 +65,7 @@ func newSession(ctx context.Context, c *smtp.Conn, o *Options) (*session, error)
 	if tcp, ok := c.Conn().RemoteAddr().(*net.TCPAddr); ok {
 		s.ip = tcp.IP
 	} else {
-		return nil, errTemporary
+		return nil, smtpserver.ErrTemporary
 	}
 	if state, ok := c.TLSConnectionState(); ok {
 		s.tls = &state
@@ -108,7 +99,7 @@ func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
 		return nil
 	}
 	log := s.log.With("from", s.from, "to", to)
-	if errors.Is(err, errTemporary) {
+	if errors.Is(err, smtpserver.ErrTemporary) {
 		return err
 	}
 	log.Info("recipient refused", "reason", err.Error())
@@ -141,7 +132,7 @@ func (s *session) find(ctx context.Context, to string) (uint64, error) {
 		return 0, errFull
 	}
 	s.log.Error("looking up a recipient failed", "to", to, "error", err)
-	return 0, errTemporary
+	return 0, smtpserver.ErrTemporary
 }
 
 // Data takes the content. Only when it returns nil the server has answered for the message,
@@ -171,13 +162,12 @@ func (s *session) Data(r io.Reader) error {
 		log.Info("message refused", "reason", answer.Message)
 		return answer
 	}
-	var broken net.Error
-	if errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &broken) {
+	if smtpserver.BrokeOff(err) {
 		log.Info("the connection broke off in a message", "error", err)
 	} else {
 		log.Error("receiving a message failed", "error", err)
 	}
-	return errTemporary
+	return smtpserver.ErrTemporary
 }
 
 func dkimResults(list []mailauth.DKIM) []string {
@@ -192,13 +182,7 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 	// A bare LF becomes two bytes, so the size can double; go-smtp watches the limit.
 	incoming := s.Spooler.New(2 * s.MaxMessageBytes)
 	defer incoming.Close()
-	if _, err := io.Copy(incoming, message.NewNormalizer(r)); err != nil {
-		if errors.Is(err, smtp.ErrDataTooLarge) || errors.Is(err, blob.ErrTooLarge) {
-			return nil, incoming.Size(), errTooLarge
-		}
-		if errors.Is(err, smtp.ErrTooLongLine) {
-			return nil, incoming.Size(), errLongLine
-		}
+	if err := smtpserver.ReadContent(incoming, r); err != nil {
 		return nil, incoming.Size(), err
 	}
 	size := incoming.Size()
@@ -208,7 +192,7 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 
 	header, bodyStart, err := message.ReadHeader(incoming.Reader())
 	if errors.Is(err, message.ErrHeader) {
-		return nil, size, errHeader
+		return nil, size, smtpserver.ErrHeader
 	}
 	if err != nil {
 		return nil, size, err
@@ -218,7 +202,7 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 	}
 	author, err := header.Author()
 	if err != nil {
-		return nil, size, errAuthor
+		return nil, size, smtpserver.ErrAuthor
 	}
 	result, err := s.Checker.Check(ctx, mailauth.Message{
 		IP: s.ip, Helo: s.conn.Hostname(), MailFrom: s.from, Author: author,

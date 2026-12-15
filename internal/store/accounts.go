@@ -60,6 +60,9 @@ func (s *Store) AddAccount(ctx context.Context, a NewAccount) (uint64, error) {
 		if err := s.addAddress(ctx, tx, account, a.Address, true); err != nil {
 			return err
 		}
+		if _, err := addIdentity(ctx, tx, account, 1, Identity{Name: a.Name, Email: a.Address.String()}); err != nil {
+			return err
+		}
 		for _, m := range defaultMailboxes {
 			if _, err := s.addMailbox(ctx, tx, account, 1, NewMailbox{Name: m.name, Role: m.role}); err != nil {
 				return err
@@ -70,10 +73,18 @@ func (s *Store) AddAccount(ctx context.Context, a NewAccount) (uint64, error) {
 	return account, err
 }
 
-// AddAddress adds an alias to an account.
+// AddAddress adds an alias to an account, which can then send as that.
 func (s *Store) AddAddress(ctx context.Context, account uint64, a address.Address) error {
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		return s.addAddress(ctx, tx, account, a, false)
+	return s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
+		if err := s.addAddress(ctx, tx, account, a, false); err != nil {
+			return err
+		}
+		var name string
+		if err := tx.QueryRowContext(ctx, "SELECT name FROM accounts WHERE id = ?", account).Scan(&name); err != nil {
+			return err
+		}
+		_, err := addIdentity(ctx, tx, account, modseq, Identity{Name: name, Email: a.String()})
+		return err
 	})
 }
 
@@ -102,8 +113,8 @@ func (s *Store) FindAccount(ctx context.Context, a address.Address) (uint64, err
 // FindRecipient gives the account that mail for an address goes to: ada+shop@example.com
 // is ada@example.com, unless that whole address exists. It returns ErrNoDomain for a domain
 // that is not ours, ErrNotFound for an address that does not exist in one that is, and
-// ErrOverQuota when the account is full or has no room for a message of this size (0 when
-// the size is not known).
+// ErrOverQuota, with the account, when that is full or has no room for a message of this
+// size (0 when the size is not known).
 func (s *Store) FindRecipient(ctx context.Context, a address.Address, size int64) (uint64, error) {
 	base, _, _ := strings.Cut(a.Local, "+")
 	var account, used, quota sql.NullInt64
@@ -121,7 +132,7 @@ func (s *Store) FindRecipient(ctx context.Context, a address.Address, size int64
 		return 0, ErrNotFound
 	}
 	if quota.Valid && (used.Int64 >= quota.Int64 || used.Int64+size > quota.Int64) {
-		return 0, ErrOverQuota
+		return uint64(account.Int64), ErrOverQuota
 	}
 	return uint64(account.Int64), nil
 }

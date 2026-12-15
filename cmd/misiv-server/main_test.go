@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +73,17 @@ func TestServer(t *testing.T) {
 		}
 	}
 
+	var first, second bytes.Buffer
+	for _, out := range []*bytes.Buffer{&first, &second} {
+		if err := run(ctx, []string{"--config", conf, "domain:dns", "Example.com"}, nil, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := regexp.MustCompile(`(?m)^rsa-\d{6}\._domainkey\.example\.com\. 3600 IN TXT "v=DKIM1; k=rsa; p=[^"]{237}" "[^"]{50,255}"$`)
+	if !key.MatchString(first.String()) || !strings.Contains(first.String(), "\nexample.com. 3600 IN MX 10 mx.example.com.\n") || first.String() != second.String() {
+		t.Errorf("DNS records: %s", first.String())
+	}
+
 	stopped := make(chan error, 1)
 	go func() { stopped <- command("", "serve") }()
 	body := ""
@@ -98,6 +110,10 @@ func TestServer(t *testing.T) {
 		t.Fatal("the server does not stop")
 	}
 
+	t.Setenv("MISIV_ROLES", "worker,submission")
+	if err := run(context.Background(), []string{"--config", conf}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "role submission: MISIV_LESSORMQ_URL is not set") {
+		t.Errorf("sending without a queue: %v", err)
+	}
 	t.Setenv("MISIV_ROLES", "worker,teapot")
 	if err := run(context.Background(), []string{"--config", conf}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), `unknown role "teapot"`) {
 		t.Errorf("an unknown role: %v", err)

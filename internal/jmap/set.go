@@ -26,6 +26,9 @@ type setError struct {
 	Properties  []string `json:"properties,omitempty"`
 	// NotFound are the blobs that are not there.
 	NotFound []string `json:"notFound,omitempty"`
+	// MaxRecipients and InvalidRecipients are about a message that is sent.
+	MaxRecipients     int      `json:"maxRecipients,omitempty"`
+	InvalidRecipients []string `json:"invalidRecipients,omitempty"`
 	// ExistingID is what is there already.
 	ExistingID string `json:"existingId,omitempty"`
 }

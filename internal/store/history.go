@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -63,6 +64,9 @@ const (
 	KindMessage Kind = "message"
 	KindMailbox Kind = "mailbox"
 	KindThread  Kind = "thread"
+	// KindIdentity is as whom an account sends, and KindSubmission what it sent.
+	KindIdentity   Kind = "identity"
+	KindSubmission Kind = "submission"
 	// KindDelivery changes when there is a new message. It has no Changes.
 	KindDelivery Kind = "delivery"
 )
@@ -82,6 +86,10 @@ var changeQueries = map[Kind]string{
 		FROM (SELECT account_id, thread_id, created_modseq AS changed FROM messages WHERE account_id = ? AND modseq > ?
 			UNION ALL SELECT account_id, thread_id, modseq FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'message') c
 		GROUP BY c.account_id, c.thread_id`,
+	KindIdentity: `SELECT id, modseq AS changed, created_modseq AS created, 0 AS own FROM identities WHERE account_id = ? AND modseq > ?
+		UNION ALL SELECT object_id, modseq, 0, 0 FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'identity'`,
+	KindSubmission: `SELECT outgoing_id AS id, modseq AS changed, created_modseq AS created, 0 AS own FROM submissions WHERE account_id = ? AND modseq > ?
+		UNION ALL SELECT object_id, modseq, 0, 0 FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'submission'`,
 }
 
 // Changes gives what changed of a kind after a state: at most limit objects, in the order of
@@ -142,19 +150,23 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 	if now, err = s.State(ctx, account); err != nil || now.ModSeq <= since.ModSeq {
 		return now, nil, err
 	}
-	var message, mailbox, thread, delivery bool
+	var message, mailbox, thread, delivery, identity, submission bool
 	err = s.db.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ?),
 		EXISTS (SELECT 1 FROM mailboxes WHERE account_id = a.id AND GREATEST(modseq, counts_modseq) > ?)
 			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'mailbox'),
 		EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'message'),
-		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ? AND created_modseq > ?)
-		FROM accounts a WHERE a.id = ?`, since.ModSeq, since.ModSeq, since.ModSeq, since.ModSeq, since.ModSeq, since.ModSeq, account).
-		Scan(&message, &mailbox, &thread, &delivery)
+		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ? AND created_modseq > ?),
+		EXISTS (SELECT 1 FROM identities WHERE account_id = a.id AND modseq > ?)
+			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'identity'),
+		EXISTS (SELECT 1 FROM submissions WHERE account_id = a.id AND modseq > ?)
+			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'submission')
+		FROM accounts a WHERE a.id = ?`, append(slices.Repeat([]any{since.ModSeq}, 10), account)...).
+		Scan(&message, &mailbox, &thread, &delivery, &identity, &submission)
 	for _, k := range []struct {
 		kind    Kind
 		changed bool
-	}{{KindMessage, message || thread}, {KindMailbox, mailbox}, {KindThread, thread || delivery}, {KindDelivery, delivery}} {
+	}{{KindMessage, message || thread}, {KindMailbox, mailbox}, {KindThread, thread || delivery}, {KindDelivery, delivery}, {KindIdentity, identity}, {KindSubmission, submission}} {
 		if k.changed {
 			kinds = append(kinds, k.kind)
 		}

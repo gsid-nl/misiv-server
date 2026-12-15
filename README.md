@@ -3,8 +3,9 @@
 An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
 Status: early development. It receives mail for its own domains and stores it, after checking
-SPF, DKIM, DMARC and ARC. A JMAP client can read it, file it, write drafts and see at once what
-is new. It does not send mail yet.
+SPF, DKIM, DMARC and ARC. A JMAP client can read it, file it, write and send mail, and see at
+once what is new. Other mail programs can send through it (SMTP on ports 465 and 587). It has no
+IMAP yet, does not forward mail, and has no spam filter.
 
 ## Why
 
@@ -65,12 +66,27 @@ go run ./cmd/misiv-server serve
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |
 | `MISIV_SMTP_MAX_CONNECTIONS`, `MISIV_SMTP_MAX_CONNECTIONS_PER_IP` | `1000`, `50` | connections from other servers at one time |
 | `MISIV_JMAP_LISTEN` | `:443` | where mail clients connect with JMAP. It uses the certificate below; on an address of this machine only, such as `127.0.0.1:8080`, it speaks plain HTTP for a reverse proxy, which must pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto` on |
-| `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | files in PEM, read again when they change; without them mail comes in unencrypted |
+| `MISIV_SUBMISSION_TLS_LISTEN`, `MISIV_SUBMISSION_LISTEN` | `:465`, `:587` | where mail programs send, encrypted from the start and with STARTTLS. Empty turns one off. Both need the certificate below, except for 587 on an address of this machine only |
+| `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | files in PEM, read again when they change; without them mail comes in unencrypted, and nobody can log in over a network |
+| `MISIV_LESSORMQ_URL`, `MISIV_LESSORMQ_KEY` | | the LessorMQ server for outgoing mail, and the secret of a tenant there. Without them this server only receives mail |
+| `MISIV_RECIPIENTS_PER_HOUR` | `1000` | how many recipients one account can send to in an hour, for when somebody steals a password; `0` is no limit |
+| `MISIV_RELAY` | | a server that all outgoing mail goes through: `smtp://user:password@host:587`, or `smtps://`. Empty: straight to the servers of the recipients |
+| `MISIV_DELIVERIES_AT_ONCE` | `500` | how many deliveries are in hand at one time |
+| `MISIV_CONNECTIONS_PER_DESTINATION` | `20` | how many connections one other mail server gets at one time |
 | `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |
 | `MISIV_TRUSTED_ARC_SEALERS` | | domains of forwarders to believe, such as `google.com`, separated by commas: a message that fails DMARC because they forwarded it is accepted when they say it passed before (ARC) |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
-| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `jmap`, `worker`) |
+| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `submission`, `jmap`, `delivery`, `worker`) |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+
+To send mail, the server also needs a [LessorMQ](https://github.com/gsid-nl/lessormq) server,
+which can use the same MariaDB, and the DNS records of the domain:
+
+```sh
+export MISIV_LESSORMQ_URL=http://127.0.0.1:8081
+export MISIV_LESSORMQ_KEY=the-secret-of-a-tenant
+go run ./cmd/misiv-server domain:dns example.com
+```
 
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:
 the server counts on a file being there after a power failure once it is synced.
@@ -79,15 +95,24 @@ A message up to 256 KB is first stored in the database, in the transaction that 
 mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. That takes one
 write to the disk for a message, and less when many come in together. So leave
 `innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
-one of the messages. `bench/run.sh` measures receiving and reading, and compares them with
-Postfix and Dovecot.
+one of the messages. `bench/run.sh` measures receiving, reading and sending, and compares them
+with Postfix and Dovecot.
 
 A JMAP client needs the name of the server, the address of the account and its password; it
 starts at `https://mail.example.com/.well-known/jmap`. With a DNS record
 `_jmap._tcp.example.com. SRV 0 1 443 mail.example.com.` the address and the password are enough.
 Searching looks in the subject and the addresses, not yet in the text of the messages.
 
-What it refuses, besides unknown addresses and full mailboxes: a message that fails DMARC when
+What somebody sends is signed with the DKIM keys of the domain (RSA and Ed25519), which are made
+with the domain. An account can use the addresses it gets mail for, also in From. The message is
+stored before the server says yes, and then delivered at once to each domain. When that fails for
+a reason that can pass, the server tries again after 2, 5, 10, 20 and 40 minutes, an hour, and
+then every two hours; after five days, or at a refusal, the sender gets a report. It encrypts
+wherever the other server can, and insists on it, with a certificate that is right, when that
+server's domain asks for that with DANE or MTA-STS. DANE needs a resolver that checks DNSSEC. With
+JMAP a message can also wait up to 30 days, and be taken back until it goes.
+
+What it refuses from other servers, besides unknown addresses and full mailboxes: a message that fails DMARC when
 the domain in From asks for that (`p=reject`; with `p=quarantine` it goes to Junk), one without
 exactly one valid address in From, one with a malformed header, and one that passed more than
 100 servers. Every check is in the log, as JSON. A caching DNS resolver on the same machine is

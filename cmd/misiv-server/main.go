@@ -6,6 +6,7 @@
 //	misiv-server [--config FILE] [serve]                    run the server
 //	misiv-server [--config FILE] migrate                    only bring the database up to date
 //	misiv-server [--config FILE] domain:add DOMAIN          receive mail for a domain
+//	misiv-server [--config FILE] domain:dns DOMAIN          show the DNS records of a domain
 //	misiv-server [--config FILE] account:add ADDRESS [NAME] make an account; asks for the password
 //	misiv-server [--config FILE] address:add ACCOUNT ALIAS  add an address to the account of another
 //	misiv-server version
@@ -45,6 +46,7 @@ const usage = `misiv-server [--config FILE] COMMAND
   serve                     run the server (the default)
   migrate                   only bring the database up to date
   domain:add DOMAIN         receive mail for a domain
+  domain:dns DOMAIN         show the DNS records the domain needs
   account:add ADDRESS [NAME]  make an account; asks for its password
   address:add ACCOUNT ALIAS   add the address ALIAS to the account with the address ACCOUNT
   version
@@ -77,7 +79,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	// The number of arguments each command takes.
 	count, known := map[string][2]int{
 		"serve": {0, 0}, "migrate": {0, 0}, "version": {0, 0}, "help": {0, 0},
-		"domain:add": {1, 1}, "account:add": {1, 2}, "address:add": {2, 2},
+		"domain:add": {1, 1}, "domain:dns": {1, 1}, "account:add": {1, 2}, "address:add": {2, 2},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -107,6 +109,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	switch command {
 	case "domain:add":
 		return addDomain(ctx, s.Store, args[0])
+	case "domain:dns":
+		return showDNS(ctx, s.Store, c.Hostname, args[0], out)
 	case "account:add":
 		name := ""
 		if len(args) == 2 {
@@ -124,7 +128,11 @@ func addDomain(ctx context.Context, s *store.Store, name string) error {
 	if err != nil {
 		return err
 	}
-	return s.AddDomain(ctx, domain)
+	if err := s.AddDomain(ctx, domain); err != nil {
+		return err
+	}
+	_, err = addKeys(ctx, s, domain)
+	return err
 }
 
 func addAccount(ctx context.Context, s *store.Store, addr, name string, in io.Reader, out io.Writer) error {

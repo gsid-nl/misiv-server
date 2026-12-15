@@ -6,6 +6,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"time"
@@ -16,12 +17,28 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
+// keepOutgoing is how long it stays known what became of a message that was sent.
+const keepOutgoing = 30 * 24 * time.Hour
+
+// movePause is how long a new message stays in the database at least.
+const movePause = 3 * time.Second
+
 // Run works until the context is done. A job that fails is logged and tried again later:
 // the server goes on receiving mail without it.
 func Run(ctx context.Context, s *store.Store, log *slog.Logger) error {
 	var group errgroup.Group
 	group.Go(func() error {
-		repeat(ctx, time.Second, time.Minute, func() error { return movePending(ctx, s) }, func(err error) {
+		// A message that is only here to be sent is gone within seconds. It is not worth a file,
+		// so only what was there the last time is moved.
+		last := uint64(0)
+		repeat(ctx, movePause, time.Minute, func() error {
+			if err := movePending(ctx, s, last); err != nil {
+				return err
+			}
+			var err error
+			last, err = s.LastPendingBlob(ctx)
+			return err
+		}, func(err error) {
 			log.Error("moving new messages from the database to the disk failed", "error", err)
 		})
 		return nil
@@ -35,6 +52,15 @@ func Run(ctx context.Context, s *store.Store, log *slog.Logger) error {
 			return err
 		}, func(err error) {
 			log.Error("removing unused messages from the disk failed", "error", err)
+		})
+		return nil
+	})
+	group.Go(func() error {
+		repeat(ctx, time.Hour, time.Hour, func() error {
+			_, err := s.RemoveOldOutgoing(ctx, time.Now().Add(-keepOutgoing))
+			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx))
+		}, func(err error) {
+			log.Error("removing what is known of old outgoing mail failed", "error", err)
 		})
 		return nil
 	})
@@ -84,9 +110,9 @@ func repeat(ctx context.Context, pause, pauseAfterError time.Duration, job func(
 	}
 }
 
-func movePending(ctx context.Context, s *store.Store) error {
+func movePending(ctx context.Context, s *store.Store, last uint64) error {
 	for {
-		if moved, err := s.MovePendingBlobs(ctx); err != nil || moved == 0 {
+		if moved, err := s.MovePendingBlobs(ctx, last); err != nil || moved == 0 {
 			return err
 		}
 	}

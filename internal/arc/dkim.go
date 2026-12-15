@@ -139,3 +139,20 @@ func sign(key crypto.Signer, unsigned *signature, digest []byte) (*signature, er
 	}
 	return newSignature(strings.TrimSuffix(string(unsigned.raw), ";\r\n\tb=\r\n"), base64.StdEncoding.EncodeToString(value))
 }
+
+// GenerateKeys makes the keys of a domain. Every server can check an RSA signature; an
+// Ed25519 key is stronger and its signature is short, but not all of them know it yet, so
+// mail has both (RFC 8463). The month in the selector leaves room for new keys later.
+func GenerateKeys(domain string, now time.Time) ([]Key, error) {
+	// More than 2048 bits does not fit in every DNS server, and takes longer for every message.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	month := now.Format("200601")
+	return []Key{{domain, "rsa-" + month, rsaKey}, {domain, "ed25519-" + month, edKey}}, nil
+}

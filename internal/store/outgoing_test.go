@@ -6,6 +6,7 @@ package store
 import (
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -169,7 +170,7 @@ func TestOutgoingKeepsBytes(t *testing.T) {
 
 	// On the disk already: it goes after a day, as everything.
 	_, ids = f.send(NewOutgoing{Content: f.spool("moved"), Recipients: to("a@example.org")})
-	if _, err := f.MovePendingBlobs(f.ctx); err != nil {
+	if _, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil {
 		t.Fatal(err)
 	}
 	ref, _ = f.spool("moved").Ref()
@@ -272,5 +273,44 @@ func TestDKIMKeys(t *testing.T) {
 	key.Domain = "example.org"
 	if err := f.AddDKIMKey(f.ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Error("for another domain:", err)
+	}
+}
+
+// Messages that are sent while the same ones are moved to the disk: neither waits for the
+// other for ever.
+func TestFinishWhileMoving(t *testing.T) {
+	f := newFixture(t)
+	const together = 50
+	for round := range 8 {
+		attempts := make([]Attempt, together)
+		for i := range attempts {
+			id, due, err := f.AddOutgoing(f.ctx, NewOutgoing{
+				Account: f.account, Content: f.spool(fmt.Sprintf("message %d of round %d", i, round)), Recipients: []NewRecipient{{Address: address.Address{Local: "bob", Domain: "example.org"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts[i] = Attempt{Outgoing: id, Delivery: due[0].Delivery}
+		}
+		var wg sync.WaitGroup
+		for part := range slices.Chunk(attempts, together/5) {
+			wg.Go(func() {
+				if _, err := f.FinishAttempts(f.ctx, part); err != nil {
+					t.Error("finishing:", err)
+				}
+			})
+		}
+		for range 2 {
+			wg.Go(func() {
+				if _, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil {
+					t.Error("moving:", err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	var left int
+	if err := f.db.QueryRow("SELECT COUNT(*) FROM outgoing WHERE finished_at IS NULL").Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d messages are not finished, %v", left, err)
 	}
 }

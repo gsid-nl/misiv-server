@@ -130,6 +130,7 @@ func (h *Handler) serveEvents(w http.ResponseWriter, r *http.Request, user auth.
 		for _, kind := range kinds {
 			name := map[store.Kind]string{
 				store.KindMessage: "Email", store.KindMailbox: "Mailbox", store.KindThread: "Thread", store.KindDelivery: "EmailDelivery",
+				store.KindIdentity: "Identity", store.KindSubmission: "EmailSubmission",
 			}[kind]
 			if all || slices.Contains(types, name) {
 				changed[name] = state.String()

@@ -130,7 +130,11 @@ func (f *fixture) call(calls ...string) []string {
 	for i := 0; i < len(calls); i += 2 {
 		list = append(list, fmt.Sprintf("[%q, %s, \"c%d\"]", calls[i], f.fill(calls[i+1]), i/2))
 	}
-	res, body := f.request("POST", "/jmap/api", `{"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], "methodCalls": [`+strings.Join(list, ",")+`]}`)
+	using := `"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"`
+	if f.handler.Outbox != nil {
+		using += `, "urn:ietf:params:jmap:submission"`
+	}
+	res, body := f.request("POST", "/jmap/api", `{"using": [`+using+`], "methodCalls": [`+strings.Join(list, ",")+`]}`)
 	if res.StatusCode != 200 {
 		f.t.Fatalf("%s: %s", res.Status, body)
 	}
