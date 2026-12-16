@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/acme/autocert"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/gsid-nl/misiv-server/internal/admin"
@@ -53,6 +54,8 @@ type Server struct {
 	spooler *blob.Spooler
 	// auth is one for all protocols, so a login in one is known in the others.
 	auth func() *auth.Authenticator
+	// issuer is nil on a server that does not get its certificate by itself.
+	issuer *certs.Issuer
 	// queue and outbox are nil on a server that does not send mail.
 	queue  *queue.Queue
 	outbox *outbox.Outbox
@@ -89,8 +92,38 @@ const watchOthers = 5 * time.Second
 
 var (
 	errHostname = errors.New("MISIV_HOSTNAME is not set: it is the name of this server in the MX records")
-	errNoTLS    = errors.New("MISIV_TLS_CERTIFICATE is not set, and passwords are not read without encryption")
+	errNoTLS    = errors.New("MISIV_ACME and MISIV_TLS_CERTIFICATE are not set, and passwords are not read without encryption")
 )
+
+// encryption gives the configuration of TLS, or nil when there is no certificate.
+func (s *Server) encryption() (*tls.Config, error) {
+	if s.issuer != nil {
+		return s.issuer.Config(), nil
+	}
+	if s.config.TLSCertificate == "" {
+		return nil, nil
+	}
+	return certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log)
+}
+
+// acmeCache keeps in the database what comes from ACME, for all servers that use it.
+type acmeCache struct{ store *store.Store }
+
+func (c acmeCache) Get(ctx context.Context, name string) ([]byte, error) {
+	content, err := c.store.ACMEFile(ctx, name)
+	if errors.Is(err, store.ErrNotFound) {
+		err = autocert.ErrCacheMiss
+	}
+	return content, err
+}
+
+func (c acmeCache) Put(ctx context.Context, name string, content []byte) error {
+	return c.store.PutACMEFile(ctx, name, content)
+}
+
+func (c acmeCache) Delete(ctx context.Context, name string) error {
+	return c.store.RemoveACMEFile(ctx, name)
+}
 
 func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	if s.config.Hostname == "" {
@@ -109,10 +142,11 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	if options.Filter, err = s.filter(); err != nil {
 		return nil, err
 	}
-	if s.config.TLSCertificate == "" {
-		s.log.Warn("MISIV_TLS_CERTIFICATE is not set: mail comes in without encryption")
-	} else if options.TLS, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+	if options.TLS, err = s.encryption(); err != nil {
 		return nil, err
+	}
+	if options.TLS == nil {
+		s.log.Warn("MISIV_ACME and MISIV_TLS_CERTIFICATE are not set: mail comes in without encryption")
 	}
 	listener, err := net.Listen("tcp", s.config.SMTPListen)
 	if err != nil {
@@ -168,12 +202,9 @@ func startIMAP(s *Server) (func(context.Context) error, error) {
 // starttls, and encrypted from the start. setting is how the names of their settings begin.
 func (s *Server) forPrograms(setting, starttls, encrypted string,
 	serve func(ctx context.Context, listener net.Listener, immediate bool, encryption *tls.Config) error) (func(context.Context) error, error) {
-	var encryption *tls.Config
-	var err error
-	if s.config.TLSCertificate != "" {
-		if encryption, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
-			return nil, err
-		}
+	encryption, err := s.encryption()
+	if err != nil {
+		return nil, err
 	}
 	var runs []func(context.Context) error
 	listen := func(address string, immediate bool) error {
@@ -185,7 +216,7 @@ func (s *Server) forPrograms(setting, starttls, encrypted string,
 			return err
 		}
 		if encryption == nil && (immediate || !loopback(listener)) {
-			return errors.Join(fmt.Errorf("%w on %s: set it, or leave %s_TLS_LISTEN empty and make %s_LISTEN an address of this machine only",
+			return errors.Join(fmt.Errorf("%w on %s: set one of them, or leave %s_TLS_LISTEN empty and make %s_LISTEN an address of this machine only",
 				errNoTLS, address, setting, setting), listener.Close())
 		}
 		runs = append(runs, func(ctx context.Context) error { return serve(ctx, listener, immediate, encryption) })
@@ -231,9 +262,12 @@ func (s *Server) forHTTP(setting, address string, log *slog.Logger) (listener ne
 	}
 	if loopback(listener) {
 		log.Info("only for this machine, so without encryption: put a reverse proxy in front of it for others", "address", listener.Addr().String())
-	} else if s.config.TLSCertificate == "" {
-		return nil, nil, errors.Join(fmt.Errorf("%w: set it, or make %s an address of this machine only, for a reverse proxy", errNoTLS, setting), listener.Close())
-	} else if encryption, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+		return listener, nil, nil
+	}
+	if encryption, err = s.encryption(); err == nil && encryption == nil {
+		err = fmt.Errorf("%w: set one of them, or make %s an address of this machine only, for a reverse proxy", errNoTLS, setting)
+	}
+	if err != nil {
 		return nil, nil, errors.Join(err, listener.Close())
 	}
 	return listener, encryption, nil
@@ -257,6 +291,12 @@ func startJMAP(s *Server) (func(context.Context) error, error) {
 	listener, encryption, err := s.forHTTP("MISIV_JMAP_LISTEN", s.config.JMAPListen, log)
 	if err != nil {
 		return nil, err
+	}
+	if s.issuer != nil {
+		if encryption == nil {
+			return nil, errors.Join(errors.New("MISIV_ACME needs MISIV_JMAP_LISTEN on port 443 for everybody, because the authority looks there: use MISIV_TLS_CERTIFICATE behind a reverse proxy"), listener.Close())
+		}
+		encryption = s.issuer.HTTPSConfig()
 	}
 	handler := jmap.New(jmap.Options{
 		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
@@ -305,6 +345,9 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	}
 	defer s.Close()
 	s.version = version
+	if c.ACME != "" {
+		s.issuer = certs.NewIssuer(c.Hostname, c.ACME, acmeCache{s.Store}, log)
+	}
 	if c.LessorMQURL != "" {
 		if c.Hostname == "" {
 			return errHostname
@@ -337,6 +380,9 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return serveHTTP(ctx, listener, nil, s.handler(), log) })
 	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers) })
+	if s.issuer != nil {
+		group.Go(func() error { return s.issuer.Run(ctx) })
+	}
 	for i, run := range runs {
 		group.Go(func() error {
 			if err := run(ctx); err != nil {

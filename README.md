@@ -81,7 +81,8 @@ go run ./cmd/misiv-server serve
 | `MISIV_SUBMISSION_TLS_LISTEN`, `MISIV_SUBMISSION_LISTEN` | `:465`, `:587` | where mail programs send, encrypted from the start and with STARTTLS. Empty turns one off. Both need the certificate below, except for 587 on an address of this machine only |
 | `MISIV_IMAP_TLS_LISTEN`, `MISIV_IMAP_LISTEN` | `:993`, `:143` | where mail programs read, in the same way |
 | `MISIV_IMAP_MAX_CONNECTIONS`, `MISIV_IMAP_MAX_CONNECTIONS_PER_IP` | `20000`, `500` | connections of IMAP at one time. A mail program keeps several open |
-| `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | files in PEM, read again when they change; without them mail comes in unencrypted, and nobody can log in over a network |
+| `MISIV_ACME` | | `letsencrypt`: the server gets and renews the certificate for its name by itself, and you agree to the terms of Let's Encrypt. Others have to reach `MISIV_JMAP_LISTEN` on port 443. Or the `https://` address of the directory of another authority that speaks ACME |
+| `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | a certificate from somewhere else: files in PEM, read again when they change. Without any certificate mail comes in unencrypted, and nobody can log in over a network |
 | `MISIV_LESSORMQ_URL`, `MISIV_LESSORMQ_KEY` | | the LessorMQ server for outgoing mail, and the secret of a tenant there. Without them this server only receives mail |
 | `MISIV_RECIPIENTS_PER_HOUR` | `1000` | how many recipients one account can send to in an hour, for when somebody steals a password; `0` is no limit |
 | `MISIV_RELAY` | | a server that all outgoing mail goes through: `smtp://user:password@host:587`, or `smtps://`. Empty: straight to the servers of the recipients |

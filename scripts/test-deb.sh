@@ -4,7 +4,6 @@
 #
 #   sudo scripts/test-deb.sh dist/misiv-server_*.deb
 #
-# The certificate is one of our own, because only a real server gets one from Let's Encrypt.
 set -euo pipefail
 DEB=$(realpath "$1")
 export DEBIAN_FRONTEND=noninteractive
@@ -51,12 +50,24 @@ operator=$(runuser -u lessormq -- lessormq operator-key:create --name=misiv 2>/d
 key=$(curl -fsS -X POST http://127.0.0.1:8080/v1/tenants -H "Authorization: Bearer $operator" -H 'Content-Type: application/json' \
   -d '{"name": "Misiv server"}' | grep -o '"secret": *"[^"]*"' | cut -d'"' -f4)
 
-step "the certificate and the settings"
-certificate() {
-  openssl req -x509 -newkey rsa:2048 -nodes -days 10 -subj "/CN=$1" -addext subjectAltName=DNS:mail.example.com -keyout privkey.pem -out fullchain.pem 2>/dev/null
-  RENEWED_LINEAGE=$PWD /usr/share/misiv-server/certbot-hook
-}
-certificate first
+step "the settings"
+# Pebble, the authority that Let's Encrypt made for tests, in the place of Let's Encrypt itself.
+echo "127.0.0.1 mail.example.com" >>/etc/hosts
+certificate() { openssl req -x509 -newkey rsa:2048 -nodes -days 10 -subj "/CN=$1" -addext "subjectAltName=DNS:$1" -keyout privkey.pem -out fullchain.pem 2>/dev/null; }
+certificate localhost
+mkdir pebble
+mv fullchain.pem privkey.pem pebble
+cp pebble/fullchain.pem /usr/local/share/ca-certificates/pebble.crt
+update-ca-certificates >/dev/null 2>&1
+curl -fsSL "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-$arch.tar.gz" | tar -xz
+cat >pebble/config.json <<EOF
+{"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000", "httpPort": 80, "tlsPort": 443,
+ "certificate": "$PWD/pebble/fullchain.pem", "privateKey": "$PWD/pebble/privkey.pem", "profiles": {"default": {"description": "", "validityPeriod": ${PEBBLE_SECONDS:-7776000}}}}}
+EOF
+pebble=$(find . -name pebble -type f)
+chmod +x "$pebble"
+PEBBLE_VA_NOSLEEP=1 "$pebble" -config pebble/config.json >/var/log/pebble.log 2>&1 &
+sed -i 's|^MISIV_ACME=.*|MISIV_ACME=https://localhost:14000/dir|' /etc/misiv-server/misiv-server.conf
 cat >>/etc/misiv-server/misiv-server.conf <<EOF
 MISIV_HOSTNAME=mail.example.com
 MISIV_LESSORMQ_URL=http://127.0.0.1:8080
@@ -66,6 +77,12 @@ EOF
 step "start"
 systemctl enable -q --now misiv-server
 curl -fsS http://127.0.0.1:8090/healthz
+issuer() { echo | openssl s_client -connect "127.0.0.1:$1" ${2:+-starttls $2} 2>/dev/null | sed -n 's/^issuer=.*CN *= *//p'; }
+for _ in $(seq 60); do [ -z "$(issuer 993)" ] || break; sleep 0.5; done
+for port in 993 465 443 "25 smtp" "143 imap"; do
+  # shellcheck disable=SC2086
+  [[ $(issuer $port) == Pebble* ]] || { echo "no certificate of the authority on port $port" >&2; exit 1; }
+done
 for domain in example.com example.net; do misiv-server domain:add $domain 2>/dev/null; done
 for account in ada@example.com bob@example.net; do echo "correct horse" | misiv-server account:add $account 2>/dev/null; done
 misiv-server domain:dns example.com 2>/dev/null | grep -q '^example.com. 3600 IN MX 10 mail.example.com.$'
@@ -94,6 +111,13 @@ before=$(systemctl show -p MainPID --value misiv-server)
 apt-get -q -y install --reinstall "$DEB" >/dev/null
 [ "$before" != "$(systemctl show -p MainPID --value misiv-server)" ] || { echo "the server was not restarted" >&2; exit 1; }
 python3 mail.py second
+
+step "the files of a certificate"
+certificate mail.example.com
+RENEWED_LINEAGE=$PWD /usr/share/misiv-server/certbot-hook
+sed -i 's|^MISIV_ACME=|#&|; s|^#\(MISIV_TLS_\)|\1|' /etc/misiv-server/misiv-server.conf
+systemctl restart misiv-server
+[ "$(issuer 993)" = mail.example.com ]
 
 step "everything belongs to the server"
 [ -z "$(find /var/lib/misiv-server ! -user misiv-server)" ]

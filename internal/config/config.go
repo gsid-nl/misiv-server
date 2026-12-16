@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/certs"
 )
 
 // DefaultFile is read when it exists and no --config is given.
@@ -66,8 +68,12 @@ type Config struct {
 	JMAPListen string
 	// AdminListen is the address for control panels, in the same way.
 	AdminListen string
-	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS.
+	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS, unless ACME is
+	// set.
 	TLSCertificate, TLSKey string
+	// ACME is the directory of an authority that the server gets its certificate from by itself.
+	// Empty is none.
+	ACME string
 	// Blocklists are lists in DNS. Mail from a server on one of them is refused, and from one on
 	// JunkBlocklists it is spam.
 	Blocklists, JunkBlocklists []string
@@ -110,6 +116,7 @@ const (
 	adminListen            = "MISIV_ADMIN_LISTEN"
 	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
 	tlsKey                 = "MISIV_TLS_KEY"
+	acme                   = "MISIV_ACME"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
 	trustedARCSealers      = "MISIV_TRUSTED_ARC_SEALERS"
 	blocklists             = "MISIV_BLOCKLISTS"
@@ -145,6 +152,7 @@ var defaults = map[string]string{
 	adminListen:            "127.0.0.1:8091",
 	tlsCertificate:         "",
 	tlsKey:                 "",
+	acme:                   "",
 	maxMessageMB:           "50",
 	trustedARCSealers:      "",
 	blocklists:             "",
@@ -272,6 +280,15 @@ func parse(values map[string]string) (Config, error) {
 	if (c.TLSCertificate == "") != (c.TLSKey == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", tlsCertificate, tlsKey)
 	}
+	if c.ACME, err = directory(values[acme]); err != nil {
+		return c, err
+	}
+	if c.ACME != "" && c.TLSCertificate != "" {
+		return c, fmt.Errorf("%s and %s are both set: one of them is enough", acme, tlsCertificate)
+	}
+	if c.ACME != "" && c.Hostname == "" {
+		return c, fmt.Errorf("%s needs %s, the name that the certificate is for", acme, hostname)
+	}
 	if (c.LessorMQURL == "") != (c.LessorMQKey == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", lessorMQURL, lessorMQKey)
 	}
@@ -300,6 +317,20 @@ func parse(values map[string]string) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// directory reads where to get certificates: letsencrypt, or the directory of another authority.
+func directory(s string) (string, error) {
+	if s == "" {
+		return "", nil
+	}
+	if s == "letsencrypt" {
+		return certs.LetsEncrypt, nil
+	}
+	if u, err := url.Parse(s); err != nil || u.Scheme != "https" || u.Host == "" {
+		return "", fmt.Errorf("%s: %q is not letsencrypt or an https address", acme, s)
+	}
+	return s, nil
 }
 
 // domains reads domain names with commas between them.

@@ -28,7 +28,7 @@ machine.
 apt update && apt install ./misiv-server_*.deb
 ```
 
-The server does not run yet. First it needs the next four steps.
+The server does not run yet. First it needs the next three steps.
 
 ## 2. The database
 
@@ -66,21 +66,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/tenants -H "Authorization: Bearer $OPE
 
 Without LessorMQ the server only receives mail.
 
-## 4. The certificate
-
-With [certbot](https://certbot.eff.org), and port 80 free and open:
-
-```sh
-apt install certbot
-certbot certonly --standalone -d mail.example.com --deploy-hook /usr/share/misiv-server/certbot-hook
-```
-
-The hook copies the certificate to `/etc/misiv-server/tls`, now and each time certbot renews it, and
-the server uses the new one without a restart. With a certificate from somewhere else, put
-`fullchain.pem` and `privkey.pem` in that directory yourself, so that the group `misiv-server` can
-read them and nobody else can.
-
-## 5. The settings
+## 4. The settings
 
 In `/etc/misiv-server/misiv-server.conf`, set the name of the server and the key of step 3:
 
@@ -90,24 +76,30 @@ MISIV_LESSORMQ_URL=http://127.0.0.1:8080
 MISIV_LESSORMQ_KEY=...
 ```
 
-The other settings are explained there and in the [README](../README.md).
+The server gets a certificate for that name from [Let's Encrypt](https://letsencrypt.org) and renews
+it, by itself. With the line `MISIV_ACME=letsencrypt` in the file you agree to their terms. When there
+is a web server on port 443 already, see [below](#another-certificate).
 
-## 6. Start
+The other settings are explained there and in the [README](../README.md#settings).
+
+## 5. Start
 
 ```sh
 systemctl enable --now misiv-server
 ```
 
-It comes back by itself after a restart of the machine. When it does not start, this says why:
+It comes back by itself after a restart of the machine. Some seconds later it has its certificate;
+until then nobody can connect with encryption. When it does not start or gets no certificate, this
+says why:
 
 ```sh
 journalctl -u misiv-server -n 20
 ```
 
 Open these ports in the firewall: 25 for mail from other servers, 465 and 587 for mail programs that
-send, 993 and 143 for reading, and 443 for JMAP. Port 80 is for certbot.
+send, 993 and 143 for reading, and 443 for JMAP and the certificate.
 
-## 7. The first domain
+## 6. The first domain
 
 ```sh
 misiv-server domain:add example.com
@@ -121,6 +113,24 @@ that others need.
 
 `misiv-server help` shows the other commands. They work as the user of the server, also when root
 gives them.
+
+## Another certificate
+
+A server that others do not reach on port 443, because there is a web server for one, needs the files
+of a certificate. With [certbot](https://certbot.eff.org), through a web server that has port 80 and
+the files in `/var/www/html`:
+
+```sh
+apt install certbot
+certbot certonly --webroot -w /var/www/html -d mail.example.com --deploy-hook /usr/share/misiv-server/certbot-hook
+```
+
+The hook copies the certificate to `/etc/misiv-server/tls`, now and each time certbot renews it. In
+`misiv-server.conf`, turn the lines with `MISIV_TLS_CERTIFICATE` and `MISIV_TLS_KEY` on and the one with
+`MISIV_ACME` off. The server uses a new certificate without a restart.
+
+A certificate from somewhere else works in the same way: put `fullchain.pem` and `privkey.pem` in that
+directory, so that the group `misiv-server` can read them and nobody else can.
 
 ## Good to know
 

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gsid-nl/misiv-server/internal/certs"
 )
 
 func write(t *testing.T, content string) string {
@@ -29,6 +31,8 @@ MISIV_ROLES = smtp-in, imap,imap
 MISIV_LOG_LEVEL=warn
 MISIV_TRUSTED_ARC_SEALERS=Google.com, example.org
 MISIV_BLOCKLISTS=zen.spamhaus.org
+MISIV_HOSTNAME=mail.example.com
+MISIV_ACME=letsencrypt
 `)
 	t.Setenv("MISIV_LOG_LEVEL", "debug")
 	c, err := Load(path)
@@ -46,6 +50,9 @@ MISIV_BLOCKLISTS=zen.spamhaus.org
 	}
 	if !slices.Equal(c.Blocklists, []string{"zen.spamhaus.org"}) || c.JunkBlocklists != nil {
 		t.Errorf("blocklists: %q and %q", c.Blocklists, c.JunkBlocklists)
+	}
+	if c.ACME != certs.LetsEncrypt {
+		t.Errorf("authority: %q", c.ACME)
 	}
 	if c.LogLevel != slog.LevelDebug {
 		t.Errorf("the environment does not override the file: %v", c.LogLevel)
@@ -66,6 +73,9 @@ func TestLoadRefuses(t *testing.T) {
 		"relative path":   {db + "MISIV_DATA_DIR=data", "not an absolute path"},
 		"hostname":        {db + "MISIV_HOSTNAME=mail", "MISIV_HOSTNAME"},
 		"no key":          {db + "MISIV_TLS_CERTIFICATE=/etc/ssl/mail.pem", "set both or none"},
+		"two ways":        {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=letsencrypt\nMISIV_TLS_CERTIFICATE=/a.pem\nMISIV_TLS_KEY=/b.pem", "one of them is enough"},
+		"no name":         {db + "MISIV_ACME=letsencrypt", "MISIV_ACME needs MISIV_HOSTNAME"},
+		"authority":       {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=yes", "not letsencrypt or an https address"},
 		"message size":    {db + "MISIV_MAX_MESSAGE_MB=0", "not a number from 1 to 1024"},
 		"blocklist":       {db + "MISIV_JUNK_BLOCKLISTS=bl.example.com,no", "MISIV_JUNK_BLOCKLISTS"},
 		"log level":       {db + "MISIV_LOG_LEVEL=loud", "not debug, info, warn or error"},
