@@ -9,13 +9,21 @@ import (
 	"fmt"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/arc"
 )
 
-// AddDomain adds a domain the server receives mail for; name comes from address.Domain.
-func (s *Store) AddDomain(ctx context.Context, name string) error {
+// AddDomain adds a domain the server receives mail for; name comes from address.Domain. Mail
+// from it is signed with the keys.
+func (s *Store) AddDomain(ctx context.Context, name string, keys ...arc.Key) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if _, err := insert(ctx, tx, "INSERT INTO domains (name, created_at) VALUES (?, ?)", name, s.now()); err != nil {
+		id, err := insert(ctx, tx, "INSERT INTO domains (name, created_at) VALUES (?, ?)", name, s.now())
+		if err != nil {
 			return fmt.Errorf("domain %s: %w", name, err)
+		}
+		for _, key := range keys {
+			if err := s.addDKIMKey(ctx, tx, id, key, true); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -24,6 +32,8 @@ func (s *Store) AddDomain(ctx context.Context, name string) error {
 // NewAccount is an account to make.
 type NewAccount struct {
 	Address address.Address
+	// Aliases are the other addresses it gets.
+	Aliases []address.Address
 	// Name is for people to read.
 	Name string
 	// PasswordHash comes from password.Hash; empty is an account without a password.
@@ -42,8 +52,7 @@ var defaultMailboxes = []struct{ name, role string }{
 	{"Trash", RoleTrash},
 }
 
-// AddAccount makes an account with its first address, in a domain that exists, and its
-// mailboxes.
+// AddAccount makes an account with its addresses, in domains that exist, and its mailboxes.
 func (s *Store) AddAccount(ctx context.Context, a NewAccount) (uint64, error) {
 	var account uint64
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -55,11 +64,13 @@ func (s *Store) AddAccount(ctx context.Context, a NewAccount) (uint64, error) {
 		if err != nil {
 			return err
 		}
-		if err := s.addAddress(ctx, tx, account, a.Address, true); err != nil {
-			return err
-		}
-		if _, err := addIdentity(ctx, tx, account, 1, Identity{Name: a.Name, Email: a.Address.String()}); err != nil {
-			return err
+		for i, one := range append([]address.Address{a.Address}, a.Aliases...) {
+			if err := s.addAddress(ctx, tx, account, one, i == 0); err != nil {
+				return err
+			}
+			if _, err := addIdentity(ctx, tx, account, 1, Identity{Name: a.Name, Email: one.String()}); err != nil {
+				return err
+			}
 		}
 		for _, m := range defaultMailboxes {
 			if _, err := s.addMailbox(ctx, tx, account, 1, NewMailbox{Name: m.name, Role: m.role}); err != nil {

@@ -1,0 +1,357 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package admin
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/gsid-nl/misiv-server/internal/auth"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testdb"
+)
+
+type fixture struct {
+	t     *testing.T
+	store *store.Store
+	url   string
+	key   string
+	log   *bytes.Buffer
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	disk, err := blob.NewDisk(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, store: store.New(testdb.New(t), disk, changes.NewHub()), log: &bytes.Buffer{}}
+	if f.key, err = f.store.AddAPIKey(t.Context(), "panel"); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(Options{
+		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Log: slog.New(slog.NewTextHandler(f.log, nil)),
+	}))
+	t.Cleanup(server.Close)
+	f.url = server.URL
+	return f
+}
+
+// do does a request, and gives the status and the answer.
+func (f *fixture) do(method, path, body string) (int, string) {
+	f.t.Helper()
+	r, err := http.NewRequest(method, f.url+path, strings.NewReader(body))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	r.Header.Set("Authorization", "Bearer "+f.key)
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	answer, err := io.ReadAll(res.Body)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return res.StatusCode, strings.TrimSpace(string(answer))
+}
+
+// step is a request and what has to come back: want is the status, and the fields that the
+// answer has at least.
+type step struct{ request, body, want string }
+
+func (f *fixture) steps(list ...step) {
+	f.t.Helper()
+	for _, s := range list {
+		method, path, _ := strings.Cut(s.request, " ")
+		status, answer := f.do(method, path, s.body)
+		code, fields, _ := strings.Cut(s.want, " ")
+		if fmt.Sprint(status) != code {
+			f.t.Errorf("%s %s: %d %s, want %s", s.request, s.body, status, answer, s.want)
+			continue
+		}
+		if fields == "" {
+			if answer != "" && status == http.StatusNoContent {
+				f.t.Errorf("%s: %s", s.request, answer)
+			}
+			continue
+		}
+		var got, want any
+		if err := json.Unmarshal([]byte(fields), &want); err != nil {
+			f.t.Fatal(s.want, err)
+		}
+		if err := json.Unmarshal([]byte(answer), &got); err != nil || !has(got, want) {
+			f.t.Errorf("%s %s:\n got %s\nwant %s", s.request, s.body, answer, fields)
+		}
+	}
+}
+
+// has tells whether an answer has all fields that are wanted. Lists have to be the same length.
+func has(got, want any) bool {
+	switch want := want.(type) {
+	case map[string]any:
+		got, ok := got.(map[string]any)
+		for name, value := range want {
+			have, there := got[name]
+			ok = ok && there && has(have, value)
+		}
+		return ok
+	case []any:
+		got, ok := got.([]any)
+		if !ok || len(got) != len(want) {
+			return false
+		}
+		for i := range want {
+			if !has(got[i], want[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return got == want
+}
+
+func TestKeyNeeded(t *testing.T) {
+	f := newFixture(t)
+	for _, header := range []string{"", "Bearer", "Bearer ", "Bearer misiv_wrong", "Basic " + f.key, f.key} {
+		for _, path := range []string{"/v1/domains", "/v1/nothing"} {
+			r, _ := http.NewRequest("GET", f.url+path, nil)
+			r.Header.Set("Authorization", header)
+			res, err := http.DefaultClient.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusUnauthorized || res.Header.Get("WWW-Authenticate") != "Bearer" {
+				t.Errorf("%q at %s: %s", header, path, res.Status)
+			}
+		}
+	}
+	f.steps(
+		step{"GET /v1/server", "", `200 {"hostname": "mx.example.net", "version": "1.2", "sends": true}`},
+		step{"GET /v1/nothing", "", `404 {"error": "not_found"}`},
+		step{"PUT /v1/domains", "", `404 {"error": "not_found"}`},
+	)
+	if err := f.store.RemoveAPIKey(t.Context(), "panel"); err != nil {
+		t.Fatal(err)
+	}
+	f.steps(step{"GET /v1/server", "", `401 {"error": "unauthorized"}`})
+	if strings.Contains(f.log.String(), f.key) {
+		t.Error("the log has the key")
+	}
+}
+
+func TestDomains(t *testing.T) {
+	f := newFixture(t)
+	f.steps(
+		step{"GET /v1/domains", "", `200 {"domains": [], "next": null}`},
+		step{"POST /v1/domains", `{"name": "Bücher.example"}`, `201 {"name": "xn--bcher-kva.example", "accounts": 0, "addresses": 0, "usedBytes": 0}`},
+		step{"POST /v1/domains", `{"name": "bücher.example"}`, `409 {"error": "exists"}`},
+		step{"POST /v1/domains", `{"name": "example.com"}`, `201 {"name": "example.com"}`},
+		step{"POST /v1/domains", `{"name": "localhost"}`, `400 {"error": "invalid"}`},
+		step{"POST /v1/domains", `{"domain": "example.org"}`, `400 {"error": "invalid", "message": "the body is not the JSON it should be: unknown field \"domain\""}`},
+		step{"POST /v1/domains", `{"name": "example.org"} {}`, `400 {"error": "invalid"}`},
+		step{"POST /v1/domains", ``, `400 {"error": "invalid"}`},
+		step{"POST /v1/domains", `{"name": "` + strings.Repeat("x", maxBody) + `"}`, `413 {"error": "too_large"}`},
+		step{"GET /v1/domains", "", `200 {"domains": [{"name": "example.com"}, {"name": "xn--bcher-kva.example"}], "next": null}`},
+		step{"GET /v1/domains?limit=1", "", `200 {"domains": [{"name": "example.com"}], "next": "example.com"}`},
+		step{"GET /v1/domains?limit=1&after=example.com", "", `200 {"domains": [{"name": "xn--bcher-kva.example"}], "next": null}`},
+		step{"GET /v1/domains?limit=0", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/domains/EXAMPLE.com", "", `200 {"name": "example.com"}`},
+		step{"GET /v1/domains/example.org", "", `404 {"error": "not_found", "message": "domain example.org: not found"}`},
+		step{"POST /v1/accounts", `{"address": "ada@example.com"}`, `201`},
+		step{"DELETE /v1/domains/example.com", "", `409 {"error": "in_use", "message": "domain example.com: still in use by 1 of its addresses"}`},
+		step{"DELETE /v1/domains/b%C3%BCcher.example", "", `204`},
+		step{"DELETE /v1/domains/b%C3%BCcher.example", "", `404`},
+	)
+}
+
+func TestDNS(t *testing.T) {
+	f := newFixture(t)
+	f.steps(step{"POST /v1/domains", `{"name": "example.com"}`, `201`})
+	status, answer := f.do("GET", "/v1/domains/example.com/dkim", "")
+	var keys struct {
+		Keys []struct {
+			Selector, Algorithm string
+			Signs               bool
+			Record              Record
+		}
+	}
+	if err := json.Unmarshal([]byte(answer), &keys); err != nil || status != 200 || len(keys.Keys) != 2 || keys.Keys[0].Algorithm != "rsa" || keys.Keys[1].Algorithm != "ed25519" ||
+		!keys.Keys[0].Signs || !strings.HasPrefix(keys.Keys[0].Record.Value, "v=DKIM1; k=rsa; p=") {
+		t.Fatalf("%d %s", status, answer)
+	}
+	rsaSelector, edSelector := keys.Keys[0].Selector, keys.Keys[1].Selector
+	records := fmt.Sprintf(`200 {"records": [
+		{"purpose": "mx", "name": "example.com", "type": "MX", "ttl": 3600, "priority": 10, "value": "mx.example.net"},
+		{"purpose": "spf", "name": "example.com", "type": "TXT", "value": "v=spf1 mx ~all"},
+		{"purpose": "dkim", "name": "%s._domainkey.example.com", "type": "TXT", "value": %q},
+		{"purpose": "dkim", "name": "%s._domainkey.example.com", "type": "TXT"},
+		{"purpose": "dmarc", "name": "_dmarc.example.com", "type": "TXT", "value": "v=DMARC1; p=quarantine"},
+		{"purpose": "clients", "name": "_jmap._tcp.example.com", "type": "SRV", "priority": 0, "weight": 1, "port": 443, "value": "mx.example.net"},
+		{"purpose": "clients", "name": "_imaps._tcp.example.com", "port": 993},
+		{"purpose": "clients", "name": "_submissions._tcp.example.com", "port": 465},
+		{"purpose": "clients", "name": "_submission._tcp.example.com", "port": 587}]}`, rsaSelector, keys.Keys[0].Record.Value, edSelector)
+
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As OpenSSL and OpenDKIM write it.
+	old := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(private)})
+	imported, _ := json.Marshal(map[string]any{"selector": "default", "privateKey": string(old), "signs": true})
+	f.steps(
+		step{"GET /v1/domains/example.com/dns", "", records},
+		step{"GET /v1/domains/example.org/dns", "", `404`},
+		step{"GET /v1/domains/example.org/dkim", "", `404`},
+		step{"POST /v1/domains/example.com/dkim", string(imported), `201 {"selector": "default", "algorithm": "rsa", "signs": true, "record": {"name": "default._domainkey.example.com"}}`},
+		step{"POST /v1/domains/example.com/dkim", string(imported), `409 {"error": "exists"}`},
+		step{"POST /v1/domains/example.com/dkim", `{"algorithm": "rsa"}`, `409 {"error": "exists"}`},
+		step{"POST /v1/domains/example.com/dkim", `{"algorithm": "ed25519", "selector": "next"}`, `201 {"selector": "next", "algorithm": "ed25519", "signs": false}`},
+		step{"POST /v1/domains/example.com/dkim", `{"algorithm": "dsa"}`, `400`},
+		step{"POST /v1/domains/example.com/dkim", `{"algorithm": "rsa", "selector": "a b"}`, `400`},
+		step{"POST /v1/domains/example.com/dkim", `{"privateKey": "x"}`, `400`},
+		step{"POST /v1/domains/example.com/dkim", `{"privateKey": "x", "selector": "x"}`, `400 {"message": "the key is not in PEM"}`},
+		step{"POST /v1/domains/example.com/dkim", `{}`, `400`},
+		step{"POST /v1/domains/example.org/dkim", `{"algorithm": "ed25519"}`, `404`},
+		step{"PATCH /v1/domains/example.com/dkim/next", `{"signs": true}`, `200 {"selector": "next", "signs": true}`},
+		step{"PATCH /v1/domains/example.com/dkim/next", `{}`, `200 {"selector": "next", "signs": true}`},
+		step{"PATCH /v1/domains/example.com/dkim/other", `{"signs": true}`, `404`},
+		step{"PATCH /v1/domains/example.com/dkim/other", `{}`, `404`},
+		step{"DELETE /v1/domains/example.com/dkim/" + edSelector, ``, `204`},
+		step{"DELETE /v1/domains/example.com/dkim/" + edSelector, ``, `404`},
+	)
+	signing, err := f.store.DKIMKeys(t.Context(), "example.com")
+	if err != nil || len(signing) != 3 || !private.Equal(signing[1].Signer) {
+		t.Errorf("signing: %v, %v", signing, err)
+	}
+	if _, answer := f.do("GET", "/v1/domains/example.com/dkim", ""); strings.Contains(strings.ToLower(answer), "private") {
+		t.Errorf("a private key comes out: %s", answer)
+	}
+}
+
+func TestAccounts(t *testing.T) {
+	f := newFixture(t)
+	login := func(pw string, ok bool) {
+		t.Helper()
+		_, err := auth.New(f.store, slog.New(slog.DiscardHandler)).Login(context.Background(), netip.MustParseAddr("192.0.2.1"), "ada@example.com", pw)
+		if (err == nil) != ok {
+			t.Errorf("logging in with %q: %v", pw, err)
+		}
+	}
+	f.steps(
+		step{"POST /v1/domains", `{"name": "example.com"}`, `201`},
+		step{"POST /v1/domains", `{"name": "example.org"}`, `201`},
+		step{"GET /v1/accounts", ``, `200 {"accounts": [], "next": null}`},
+		step{"POST /v1/accounts", `{"address": "Ada@example.com", "name": "Ada", "password": "correct horse", "aliases": ["info@example.org"], "quotaBytes": 1000}`,
+			`201 {"address": "ada@example.com", "name": "Ada", "aliases": ["info@example.org"], "quotaBytes": 1000, "usedBytes": 0, "hasPassword": true, "suspended": false}`},
+		step{"POST /v1/accounts", `{"address": "ada@example.com"}`, `409 {"error": "exists", "message": "address ada@example.com: already exists"}`},
+		step{"POST /v1/accounts", `{"address": "bob@example.net"}`, `404 {"message": "domain example.net: not found"}`},
+		step{"POST /v1/accounts", `{"address": "bob"}`, `400`},
+		step{"POST /v1/accounts", `{"address": "bob@example.com", "aliases": ["b"]}`, `400`},
+		step{"POST /v1/accounts", `{"address": "bob@example.com", "password": "short"}`, `400 {"message": "the password must have at least 8 characters"}`},
+		step{"POST /v1/accounts", `{"address": "bob@example.com", "quotaBytes": 0}`, `400`},
+		step{"POST /v1/accounts", `{"address": "bob@example.com", "name": "` + strings.Repeat("x", 256) + `"}`, `400`},
+		step{"POST /v1/accounts", `{"address": "a+b/c&d@example.org"}`, `201 {"address": "a+b/c&d@example.org", "aliases": [], "quotaBytes": null, "hasPassword": false}`},
+		step{"GET /v1/accounts/a+b%2Fc&d@example.org", ``, `200 {"address": "a+b/c&d@example.org"}`},
+		step{"GET /v1/accounts", ``, `200 {"accounts": [{"address": "ada@example.com"}, {"address": "a+b/c&d@example.org"}], "next": null}`},
+		step{"GET /v1/accounts?domain=example.com&limit=1", ``, `200 {"accounts": [{"address": "ada@example.com"}], "next": null}`},
+		step{"GET /v1/accounts?domain=x", ``, `400`},
+		step{"GET /v1/accounts?after=x", ``, `400`},
+		step{"GET /v1/accounts/info@example.org", ``, `200 {"address": "ada@example.com"}`},
+		step{"GET /v1/accounts/bob@example.com", ``, `404 {"message": "account bob@example.com: not found"}`},
+	)
+	login("correct horse", true)
+
+	// The second page begins where the first one ended.
+	_, answer := f.do("GET", "/v1/accounts?limit=1", "")
+	var page struct{ Next string }
+	if err := json.Unmarshal([]byte(answer), &page); err != nil || page.Next == "" {
+		t.Fatal(answer, err)
+	}
+	f.steps(
+		step{"GET /v1/accounts?limit=1&after=" + page.Next, ``, `200 {"accounts": [{"address": "a+b/c&d@example.org"}], "next": null}`},
+
+		step{"PATCH /v1/accounts/ada@example.com", `{"name": "Ada Lovelace", "quotaBytes": null}`, `200 {"name": "Ada Lovelace", "quotaBytes": null, "hasPassword": true}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"quotaBytes": 5}`, `200 {"name": "Ada Lovelace", "quotaBytes": 5}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"quotaBytes": -5}`, `400`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"quotaBytes": "5"}`, `400`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"suspended": true}`, `200 {"suspended": true, "hasPassword": true}`},
+		step{"PATCH /v1/accounts/bob@example.com", `{"suspended": true}`, `404`},
+	)
+	login("correct horse", false)
+	f.steps(
+		step{"PATCH /v1/accounts/ada@example.com", `{"suspended": false}`, `200 {"suspended": false, "quotaBytes": 5}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"password": "short"}`, `400`},
+	)
+	login("correct horse", true)
+	f.steps(step{"PATCH /v1/accounts/ada@example.com", `{"password": "battery staple"}`, `200 {"hasPassword": true}`})
+	login("correct horse", false)
+	login("battery staple", true)
+	f.steps(step{"PATCH /v1/accounts/ada@example.com", `{"password": null}`, `200 {"hasPassword": false}`})
+	login("battery staple", false)
+
+	f.steps(
+		step{"POST /v1/accounts/ada@example.com/aliases", `{"address": "sales@example.com"}`, `201 {"aliases": ["sales@example.com", "info@example.org"]}`},
+		step{"POST /v1/accounts/ada@example.com/aliases", `{"address": "sales@example.com"}`, `409`},
+		step{"POST /v1/accounts/ada@example.com/aliases", `{"address": "sales@example.net"}`, `404`},
+		step{"POST /v1/accounts/bob@example.com/aliases", `{"address": "x@example.com"}`, `404`},
+		step{"DELETE /v1/accounts/ada@example.com/aliases/info@example.org", ``, `204`},
+		step{"DELETE /v1/accounts/ada@example.com/aliases/info@example.org", ``, `404`},
+		step{"DELETE /v1/accounts/ada@example.com/aliases/ada@example.com", ``, `400`},
+		// Not the mailbox of somebody who only wanted to be rid of an alias.
+		step{"DELETE /v1/accounts/sales@example.com", ``, `409 {"error": "alias", "message": "sales@example.com is an alias of the account ada@example.com"}`},
+		step{"DELETE /v1/accounts/ada@example.com", ``, `204`},
+		step{"DELETE /v1/accounts/ada@example.com", ``, `404`},
+		step{"GET /v1/accounts?domain=example.com", ``, `200 {"accounts": []}`},
+		step{"DELETE /v1/domains/example.com", ``, `204`},
+	)
+	for _, secret := range []string{"correct horse", "battery staple", f.key} {
+		if strings.Contains(f.log.String(), secret) {
+			t.Errorf("the log has %q", secret)
+		}
+	}
+	if !strings.Contains(f.log.String(), "key=panel") || !strings.Contains(f.log.String(), "path=/v1/accounts/ada@example.com") {
+		t.Errorf("the log does not say who did what: %s", f.log)
+	}
+}
+
+func TestForwards(t *testing.T) {
+	f := newFixture(t)
+	f.steps(
+		step{"POST /v1/domains", `{"name": "example.com"}`, `201`},
+		step{"POST /v1/accounts", `{"address": "ada@example.com"}`, `201`},
+		step{"GET /v1/forwards", ``, `200 {"forwards": []}`},
+		step{"GET /v1/forwards/ada@example.com", ``, `404 {"error": "not_found"}`},
+		step{"PUT /v1/forwards/ada@example.com", `{"to": ["Ada@example.org"], "keep": false}`, `200 {"address": "ada@example.com", "to": ["Ada@example.org"], "keep": false}`},
+		step{"PUT /v1/forwards/ada@example.com", `{"to": ["b@example.org", "a@example.org"]}`, `200 {"to": ["a@example.org", "b@example.org"], "keep": true}`},
+		step{"PUT /v1/forwards/sales@example.com", `{"to": ["ada@example.com"]}`, `200 {"address": "sales@example.com", "keep": false}`},
+		step{"PUT /v1/forwards/sales@example.com", `{"to": ["ada@example.com"], "keep": true}`, `400 {"error": "invalid"}`},
+		step{"PUT /v1/forwards/sales@example.com", `{"to": ["sales@example.com"]}`, `400 {"error": "invalid"}`},
+		step{"PUT /v1/forwards/sales@example.com", `{"to": []}`, `400`},
+		step{"PUT /v1/forwards/sales@example.com", `{"to": ["ada"]}`, `400`},
+		step{"PUT /v1/forwards/sales@example.net", `{"to": ["ada@example.com"]}`, `404`},
+		step{"GET /v1/forwards?domain=example.com", ``, `200 {"forwards": [{"address": "ada@example.com", "keep": true}, {"address": "sales@example.com", "to": ["ada@example.com"]}]}`},
+		step{"GET /v1/forwards?domain=example.org", ``, `200 {"forwards": []}`},
+		step{"DELETE /v1/forwards/sales@example.com", ``, `204`},
+		step{"DELETE /v1/forwards/sales@example.com", ``, `404`},
+		step{"GET /v1/accounts/ada@example.com", ``, `200`},
+	)
+}

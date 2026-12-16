@@ -7,12 +7,19 @@
 //	misiv-server [--config FILE] migrate                    only bring the database up to date
 //	misiv-server [--config FILE] domain:add DOMAIN          receive mail for a domain
 //	misiv-server [--config FILE] domain:dns DOMAIN          show the DNS records of a domain
+//	misiv-server [--config FILE] domain:remove DOMAIN       stop doing that; it has no addresses any more
 //	misiv-server [--config FILE] account:add ADDRESS [NAME] make an account; asks for the password
+//	misiv-server [--config FILE] account:password ADDRESS   give an account another password; asks for it
+//	misiv-server [--config FILE] account:remove ADDRESS     remove an account with all its mail
 //	misiv-server [--config FILE] address:add ACCOUNT ALIAS  add an address to the account of another
+//	misiv-server [--config FILE] address:remove ALIAS       take an address from its account
 //	misiv-server [--config FILE] forward:add ADDRESS TO     send the mail for an address on to another
 //	misiv-server [--config FILE] forward:remove ADDRESS TO  stop doing that
 //	misiv-server [--config FILE] forward:keep ADDRESS yes|no  keep a copy of it in the mailbox, or not
 //	misiv-server [--config FILE] forward:list [DOMAIN]      show what is sent on to where
+//	misiv-server [--config FILE] key:add NAME               make a key for the administration API
+//	misiv-server [--config FILE] key:remove NAME            make a key useless
+//	misiv-server [--config FILE] key:list                   show the names of the keys
 //	misiv-server version
 //
 // The configuration is /etc/misiv-server/misiv-server.conf, or the file given with
@@ -31,11 +38,12 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"unicode/utf8"
+	"time"
 
 	"golang.org/x/term"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/admin"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/server"
@@ -51,12 +59,19 @@ const usage = `misiv-server [--config FILE] COMMAND
   migrate                   only bring the database up to date
   domain:add DOMAIN         receive mail for a domain
   domain:dns DOMAIN         show the DNS records the domain needs
+  domain:remove DOMAIN      stop receiving mail for a domain; its addresses have to be gone
   account:add ADDRESS [NAME]  make an account; asks for its password
+  account:password ADDRESS    give the account another password; asks for it
+  account:remove ADDRESS      remove the account with ALL its mail; this cannot be undone
   address:add ACCOUNT ALIAS   add the address ALIAS to the account with the address ACCOUNT
+  address:remove ALIAS        take the address ALIAS from the account that has it
   forward:add ADDRESS TO      send the mail for ADDRESS, which can be a new one, on to the address TO
   forward:remove ADDRESS TO   stop doing that
   forward:keep ADDRESS yes|no keep a copy of it in the mailbox of ADDRESS (yes, the default), or not
   forward:list [DOMAIN]       show which addresses send their mail on, and to where
+  key:add NAME                make a key for a program that uses the administration API
+  key:remove NAME             make that key useless
+  key:list                    show the names of the keys, and when they were used
   version
 `
 
@@ -87,7 +102,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	// The number of arguments each command takes.
 	count, known := map[string][2]int{
 		"serve": {0, 0}, "migrate": {0, 0}, "version": {0, 0}, "help": {0, 0},
-		"domain:add": {1, 1}, "domain:dns": {1, 1}, "account:add": {1, 2}, "address:add": {2, 2},
+		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:remove": {1, 1},
+		"account:add": {1, 2}, "account:password": {1, 1}, "account:remove": {1, 1}, "address:add": {2, 2}, "address:remove": {1, 1},
+		"key:add": {1, 1}, "key:remove": {1, 1}, "key:list": {0, 0},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
@@ -120,6 +137,29 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return addDomain(ctx, s.Store, args[0])
 	case "domain:dns":
 		return showDNS(ctx, s.Store, c.Hostname, args[0], out)
+	case "domain:remove":
+		domain, err := address.Domain(args[0])
+		if err != nil {
+			return err
+		}
+		return s.Store.RemoveDomain(ctx, domain)
+	case "account:password":
+		return changePassword(ctx, s.Store, args[0], in, out)
+	case "account:remove":
+		return removeAccount(ctx, s.Store, args[0])
+	case "address:remove":
+		return removeAddress(ctx, s.Store, args[0])
+	case "key:add":
+		key, err := s.Store.AddAPIKey(ctx, args[0])
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, key)
+		return nil
+	case "key:remove":
+		return s.Store.RemoveAPIKey(ctx, args[0])
+	case "key:list":
+		return listKeys(ctx, s.Store, out)
 	case "account:add":
 		name := ""
 		if len(args) == 2 {
@@ -152,11 +192,7 @@ func addDomain(ctx context.Context, s *store.Store, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.AddDomain(ctx, domain); err != nil {
-		return err
-	}
-	_, err = addKeys(ctx, s, domain)
-	return err
+	return admin.AddDomain(ctx, s, domain)
 }
 
 func addAccount(ctx context.Context, s *store.Store, addr, name string, in io.Reader, out io.Writer) error {
@@ -164,15 +200,73 @@ func addAccount(ctx context.Context, s *store.Store, addr, name string, in io.Re
 	if err != nil {
 		return err
 	}
-	pw, err := readPassword(in, out)
+	hash, err := newPassword(in, out)
 	if err != nil {
 		return err
 	}
-	if utf8.RuneCountInString(pw) < 8 {
-		return errors.New("the password must have at least 8 characters")
-	}
-	_, err = s.AddAccount(ctx, store.NewAccount{Address: a, Name: name, PasswordHash: password.Hash(pw)})
+	_, err = s.AddAccount(ctx, store.NewAccount{Address: a, Name: name, PasswordHash: hash})
 	return err
+}
+
+func changePassword(ctx context.Context, s *store.Store, addr string, in io.Reader, out io.Writer) error {
+	a, err := findAccount(ctx, s, addr)
+	if err != nil {
+		return err
+	}
+	hash, err := newPassword(in, out)
+	if err != nil {
+		return err
+	}
+	return s.UpdateAccount(ctx, a.ID, store.AccountUpdate{PasswordHash: &hash})
+}
+
+func findAccount(ctx context.Context, s *store.Store, addr string) (store.Account, error) {
+	a, err := address.Parse(addr)
+	if err != nil {
+		return store.Account{}, err
+	}
+	return s.Account(ctx, a)
+}
+
+func removeAccount(ctx context.Context, s *store.Store, addr string) error {
+	a, err := findAccount(ctx, s, addr)
+	if err != nil {
+		return err
+	}
+	// Who wants to be rid of an alias must not lose the mailbox.
+	if given, err := address.Parse(addr); err != nil || given != a.Address {
+		return errors.Join(err, fmt.Errorf("%s is an alias of the account %s: use address:remove, or that address", addr, a.Address))
+	}
+	return s.RemoveAccount(ctx, a.ID)
+}
+
+func removeAddress(ctx context.Context, s *store.Store, alias string) error {
+	a, err := findAccount(ctx, s, alias)
+	if err != nil {
+		return err
+	}
+	given, err := address.Parse(alias)
+	if err != nil {
+		return err
+	}
+	return s.RemoveAddress(ctx, a.ID, given)
+}
+
+func listKeys(ctx context.Context, s *store.Store, out io.Writer) error {
+	list, err := s.APIKeys(ctx)
+	if err != nil {
+		return err
+	}
+	for _, key := range list {
+		used := "never used"
+		if !key.LastUsedAt.IsZero() {
+			used = "last used " + key.LastUsedAt.Format(time.DateOnly)
+		}
+		if _, err := fmt.Fprintf(out, "%s, made %s, %s\n", key.Name, key.CreatedAt.Format(time.DateOnly), used); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addAddress(ctx context.Context, s *store.Store, existing, alias string) error {
@@ -189,6 +283,18 @@ func addAddress(ctx context.Context, s *store.Store, existing, alias string) err
 		return fmt.Errorf("address %s: %w", of, err)
 	}
 	return s.AddAddress(ctx, account, a)
+}
+
+// newPassword asks for a password and gives its hash.
+func newPassword(in io.Reader, out io.Writer) (string, error) {
+	pw, err := readPassword(in, out)
+	if err == nil {
+		err = password.Check(pw)
+	}
+	if err != nil {
+		return "", err
+	}
+	return password.Hash(pw), nil
 }
 
 // readPassword asks for it on a terminal, without showing it, or reads one line.

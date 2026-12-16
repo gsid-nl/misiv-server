@@ -64,6 +64,8 @@ type Config struct {
 	// JMAPListen is the address for mail clients over HTTP: with TLS, unless it is only for
 	// this machine, where a reverse proxy does that.
 	JMAPListen string
+	// AdminListen is the address for control panels, in the same way.
+	AdminListen string
 	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS.
 	TLSCertificate, TLSKey string
 	// Blocklists are lists in DNS. Mail from a server on one of them is refused, and from one on
@@ -105,6 +107,7 @@ const (
 	deliveriesAtOnce       = "MISIV_DELIVERIES_AT_ONCE"
 	perDestination         = "MISIV_CONNECTIONS_PER_DESTINATION"
 	jmapListen             = "MISIV_JMAP_LISTEN"
+	adminListen            = "MISIV_ADMIN_LISTEN"
 	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
 	tlsKey                 = "MISIV_TLS_KEY"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
@@ -139,6 +142,7 @@ var defaults = map[string]string{
 	deliveriesAtOnce:       "500",
 	perDestination:         "20",
 	jmapListen:             ":443",
+	adminListen:            "127.0.0.1:8091",
 	tlsCertificate:         "",
 	tlsKey:                 "",
 	maxMessageMB:           "50",
@@ -220,6 +224,7 @@ func parse(values map[string]string) (Config, error) {
 		Hostname:    values[hostname],
 		SMTPListen:  values[smtpListen],
 		JMAPListen:  values[jmapListen],
+		AdminListen: values[adminListen],
 
 		SubmissionListen:    values[submissionListen],
 		SubmissionTLSListen: values[submissionTLSListen],

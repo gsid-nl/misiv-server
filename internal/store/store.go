@@ -69,7 +69,7 @@ var errUnchanged = errors.New("unchanged")
 func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, modseq uint64) error) error {
 	var modseq uint64
 	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		modseq, err = next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account)
+		modseq, err = next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ? AND removed_at IS NULL", account)
 		if err != nil {
 			return err
 		}

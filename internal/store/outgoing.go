@@ -464,36 +464,89 @@ func (s *Store) RemoveOldOutgoing(ctx context.Context, before time.Time) (int, e
 	}
 }
 
-// AddDKIMKey adds a key to a domain of this server. Every key signs.
-func (s *Store) AddDKIMKey(ctx context.Context, key arc.Key) error {
+// DKIMKey is a key of a domain.
+type DKIMKey struct {
+	arc.Key
+	// Signs: mail gets a signature with it. A new key has to be in DNS first, and an old one
+	// stays there until the last mail with its signature has arrived.
+	Signs     bool
+	CreatedAt time.Time
+}
+
+// AddDKIMKey adds a key to a domain of this server.
+func (s *Store) AddDKIMKey(ctx context.Context, key arc.Key, signs bool) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		domain, err := domainID(ctx, tx, key.Domain)
+		if err != nil {
+			return err
+		}
+		return s.addDKIMKey(ctx, tx, domain, key, signs)
+	})
+}
+
+func (s *Store) addDKIMKey(ctx context.Context, tx *sql.Tx, domain uint64, key arc.Key, signs bool) error {
 	der, err := x509.MarshalPKCS8PrivateKey(key.Signer)
 	if err != nil {
 		return err
 	}
-	result, err := s.exec(ctx, "INSERT INTO dkim_keys (domain_id, selector, private_key, created_at) SELECT id, ?, ?, ? FROM domains WHERE name = ?",
-		key.Selector, der, s.now(), key.Domain)
-	if err != nil {
-		return err
-	}
-	if n, err := result.RowsAffected(); err != nil || n == 0 {
-		return errors.Join(err, fmt.Errorf("domain %s: %w", key.Domain, ErrNotFound))
+	if _, err := insert(ctx, tx, "INSERT INTO dkim_keys (domain_id, selector, private_key, signs, created_at) VALUES (?, ?, ?, ?, ?)",
+		domain, key.Selector, der, signs, s.now()); err != nil {
+		return fmt.Errorf("key %s of %s: %w", key.Selector, key.Domain, err)
 	}
 	return nil
 }
 
-// DKIMKeys gives the keys of a domain, or ErrNotFound when it is not one of this server.
+// SetDKIMKeySigns says whether mail is signed with a key. It takes a minute before all servers
+// do that.
+func (s *Store) SetDKIMKeySigns(ctx context.Context, domain, selector string, signs bool) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		var id uint64
+		if err := tx.QueryRowContext(ctx, "SELECT k.id FROM dkim_keys k JOIN domains d ON d.id = k.domain_id WHERE d.name = ? AND k.selector = ? FOR UPDATE",
+			domain, selector).Scan(&id); err != nil {
+			return fmt.Errorf("key %s of %s: %w", selector, domain, notFound(err))
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE dkim_keys SET signs = ? WHERE id = ?", signs, id)
+		return err
+	})
+}
+
+// RemoveDKIMKey removes a key of a domain.
+func (s *Store) RemoveDKIMKey(ctx context.Context, domain, selector string) error {
+	if err := one(s.exec(ctx, "DELETE k FROM dkim_keys k JOIN domains d ON d.id = k.domain_id WHERE d.name = ? AND k.selector = ?", domain, selector)); err != nil {
+		return fmt.Errorf("key %s of %s: %w", selector, domain, err)
+	}
+	return nil
+}
+
+// DKIMKeys gives the keys to sign with for a domain, or ErrNotFound when it is not one of this
+// server.
 func (s *Store) DKIMKeys(ctx context.Context, domain string) ([]arc.Key, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT k.selector, k.private_key FROM domains d LEFT JOIN dkim_keys k ON k.domain_id = d.id
+	all, err := s.AllDKIMKeys(ctx, domain)
+	var keys []arc.Key
+	for _, key := range all {
+		if key.Signs {
+			keys = append(keys, key.Key)
+		}
+	}
+	return keys, err
+}
+
+// AllDKIMKeys gives every key of a domain, also those that do not sign, or ErrNotFound when it
+// is not one of this server.
+func (s *Store) AllDKIMKeys(ctx context.Context, domain string) ([]DKIMKey, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT k.selector, k.private_key, k.signs, k.created_at FROM domains d LEFT JOIN dkim_keys k ON k.domain_id = d.id
 		WHERE d.name = ? ORDER BY k.id`, domain)
 	if err != nil {
 		return nil, err
 	}
 	found := false
-	var keys []arc.Key
+	var keys []DKIMKey
 	err = scanAll(rows, func() error {
 		var selector sql.NullString
 		var der []byte
-		if err := rows.Scan(&selector, &der); err != nil {
+		var signs sql.NullBool
+		var created sql.NullTime
+		if err := rows.Scan(&selector, &der, &signs, &created); err != nil {
 			return err
 		}
 		if found = true; !selector.Valid {
@@ -507,7 +560,7 @@ func (s *Store) DKIMKeys(ctx context.Context, domain string) ([]arc.Key, error) 
 		if !ok {
 			return fmt.Errorf("key %s of %s: %w", selector.String, domain, ErrInvalid)
 		}
-		keys = append(keys, arc.Key{Domain: domain, Selector: selector.String, Signer: signer})
+		keys = append(keys, DKIMKey{arc.Key{Domain: domain, Selector: selector.String, Signer: signer}, signs.Bool, created.Time})
 		return nil
 	})
 	if err == nil && !found {

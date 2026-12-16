@@ -1,0 +1,510 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+)
+
+// ErrInUse: there are still addresses in the domain.
+var ErrInUse = errors.New("still in use")
+
+// Domain is a domain of this server, and what is in it.
+type Domain struct {
+	Name      string
+	CreatedAt time.Time
+	// Accounts are those that have their first address in it.
+	Accounts int
+	// Addresses are all of them: also aliases, and those that only forward.
+	Addresses int
+	// Used is what the messages of the accounts take, in bytes.
+	Used int64
+}
+
+// Domains gives at most limit domains that come after a name, in the order of their names.
+func (s *Store) Domains(ctx context.Context, after string, limit int) ([]Domain, error) {
+	return s.domains(ctx, "name > ? ORDER BY name LIMIT ?", after, limit)
+}
+
+// Domain gives one domain, or ErrNotFound.
+func (s *Store) Domain(ctx context.Context, name string) (Domain, error) {
+	list, err := s.domains(ctx, "name = ?", name)
+	if err == nil && len(list) == 0 {
+		err = fmt.Errorf("domain %s: %w", name, ErrNotFound)
+	}
+	if err != nil {
+		return Domain{}, err
+	}
+	return list[0], nil
+}
+
+func (s *Store) domains(ctx context.Context, where string, args ...any) ([]Domain, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(IF(a.is_primary, c.used_bytes, 0)), 0)
+		FROM (SELECT id, name, created_at FROM domains WHERE `+where+`) d
+		LEFT JOIN addresses a ON a.domain_id = d.id LEFT JOIN accounts c ON c.id = a.account_id
+		GROUP BY d.id, d.name, d.created_at ORDER BY d.name`, args...)
+	if err != nil {
+		return nil, err
+	}
+	var list []Domain
+	err = scanAll(rows, func() error {
+		var d Domain
+		err := rows.Scan(&d.Name, &d.CreatedAt, &d.Accounts, &d.Addresses, &d.Used)
+		list = append(list, d)
+		return err
+	})
+	return list, err
+}
+
+// RemoveDomain removes a domain that has no addresses any more, with its DKIM keys. It returns
+// ErrInUse when it has.
+func (s *Store) RemoveDomain(ctx context.Context, name string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		// The lock keeps new addresses out.
+		var id uint64
+		if err := tx.QueryRowContext(ctx, "SELECT id FROM domains WHERE name = ? FOR UPDATE", name).Scan(&id); err != nil {
+			return fmt.Errorf("domain %s: %w", name, notFound(err))
+		}
+		var addresses int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM addresses WHERE domain_id = ?", id).Scan(&addresses); err != nil {
+			return err
+		}
+		if addresses > 0 {
+			return fmt.Errorf("domain %s: %w by %d of its addresses", name, ErrInUse, addresses)
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM domains WHERE id = ?", id)
+		return err
+	})
+}
+
+// Account is somebody with a mailbox here.
+type Account struct {
+	ID uint64
+	// Address is the one the account was made with, Aliases are the others.
+	Address address.Address
+	Aliases []address.Address
+	Name    string
+	// Used and Quota are in bytes; a Quota of 0 is no limit.
+	Used, Quota int64
+	// HasPassword: without one nobody can log in.
+	HasPassword bool
+	// Suspended: nobody can log in for now, while mail still comes in.
+	Suspended bool
+	CreatedAt time.Time
+}
+
+// Accounts gives at most limit accounts with an ID above after, in that order: those that have
+// their first address in a domain, or all when that is empty.
+func (s *Store) Accounts(ctx context.Context, domain string, after uint64, limit int) ([]Account, error) {
+	if domain == "" {
+		return s.accounts(ctx, "c.id > ? ORDER BY c.id LIMIT ?", after, limit)
+	}
+	return s.accounts(ctx, "d.name = ? AND c.id > ? ORDER BY c.id LIMIT ?", domain, after, limit)
+}
+
+// Account gives the account that has an address, or ErrNotFound.
+func (s *Store) Account(ctx context.Context, a address.Address) (Account, error) {
+	id, err := s.FindAccount(ctx, a)
+	var list []Account
+	if err == nil {
+		list, err = s.accounts(ctx, "c.id = ?", id)
+	}
+	if err == nil && len(list) == 0 {
+		err = ErrNotFound // it was removed just now
+	}
+	if err != nil {
+		return Account{}, fmt.Errorf("account %s: %w", a, err)
+	}
+	return list[0], nil
+}
+
+func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Account, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT c.id, a.local_part, d.name, c.name, c.used_bytes, COALESCE(c.quota_bytes, 0), c.password_hash IS NOT NULL, c.is_suspended, c.created_at
+		FROM accounts c JOIN addresses a ON a.account_id = c.id AND a.is_primary = 1 JOIN domains d ON d.id = a.domain_id WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	var list []Account
+	index := map[uint64]int{}
+	var ids []uint64
+	if err := scanAll(rows, func() error {
+		var a Account
+		err := rows.Scan(&a.ID, &a.Address.Local, &a.Address.Domain, &a.Name, &a.Used, &a.Quota, &a.HasPassword, &a.Suspended, &a.CreatedAt)
+		index[a.ID] = len(list)
+		list, ids = append(list, a), append(ids, a.ID)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	for part := range slices.Chunk(ids, chunk) {
+		rows, err := s.db.QueryContext(ctx, `SELECT a.account_id, a.local_part, d.name FROM addresses a JOIN domains d ON d.id = a.domain_id
+			WHERE a.is_primary = 0 AND a.account_id IN (`+marks(len(part), "?")+") ORDER BY d.name, a.local_part", values(part)...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanAll(rows, func() error {
+			var id uint64
+			var alias address.Address
+			err := rows.Scan(&id, &alias.Local, &alias.Domain)
+			account := &list[index[id]]
+			account.Aliases = append(account.Aliases, alias)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
+}
+
+// AccountUpdate is a change of an account. What is nil stays as it is.
+type AccountUpdate struct {
+	Name *string
+	// PasswordHash comes from password.Hash; empty is an account without a password.
+	PasswordHash *string
+	// Quota is in bytes; 0 is no limit.
+	Quota     *int64
+	Suspended *bool
+}
+
+// UpdateAccount changes an account. Who is logged in with the old password, or to an account
+// that is suspended now, is out within minutes.
+func (s *Store) UpdateAccount(ctx context.Context, account uint64, u AccountUpdate) error {
+	var set []string
+	var args []any
+	add := func(column string, value any) {
+		set, args = append(set, column+" = ?"), append(args, value)
+	}
+	if u.Name != nil {
+		add("name", *u.Name)
+	}
+	if u.PasswordHash != nil {
+		add("password_hash", optional(*u.PasswordHash))
+	}
+	if u.Quota != nil {
+		add("quota_bytes", sql.NullInt64{Int64: *u.Quota, Valid: *u.Quota != 0})
+	}
+	if u.Suspended != nil {
+		add("is_suspended", *u.Suspended)
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := lockAccount(ctx, tx, account); err != nil || len(set) == 0 {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE accounts SET "+strings.Join(set, ", ")+" WHERE id = ?", append(args, account)...)
+		return err
+	})
+}
+
+// lockAccount locks the row of an account, or returns ErrNotFound when that was removed.
+func lockAccount(ctx context.Context, tx *sql.Tx, account uint64) error {
+	var id uint64
+	return notFound(tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id = ? AND removed_at IS NULL FOR UPDATE", account).Scan(&id))
+}
+
+// RemoveAddress takes an alias from an account, which can no longer send as that. When the
+// address forwards its mail it goes on with that, and then it only forwards.
+func (s *Store) RemoveAddress(ctx context.Context, account uint64, a address.Address) error {
+	return s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
+		domain, err := domainID(ctx, tx, a.Domain)
+		if err != nil {
+			return err
+		}
+		var primary, forwards bool
+		if err := tx.QueryRowContext(ctx, "SELECT is_primary, has_forwards FROM addresses WHERE domain_id = ? AND local_part = ? AND account_id = ? FOR UPDATE",
+			domain, a.Local, account).Scan(&primary, &forwards); err != nil {
+			return fmt.Errorf("address %s: %w", a, notFound(err))
+		}
+		if primary {
+			return fmt.Errorf("%s is the first address of the account, not an alias: %w", a, ErrInvalid)
+		}
+		change := "DELETE FROM addresses"
+		if forwards {
+			change = "UPDATE addresses SET account_id = NULL, keep_mail = 1"
+		}
+		if _, err := tx.ExecContext(ctx, change+" WHERE domain_id = ? AND local_part = ?", domain, a.Local); err != nil {
+			return err
+		}
+		return removeIdentities(ctx, tx, account, modseq, a)
+	})
+}
+
+// removeIdentities removes what an account has to send as an address.
+func removeIdentities(ctx context.Context, tx *sql.Tx, account, modseq uint64, a address.Address) error {
+	rows, err := tx.QueryContext(ctx, "SELECT id, email FROM identities WHERE account_id = ?", account)
+	if err != nil {
+		return err
+	}
+	var ids []uint64
+	if err := scanAll(rows, func() error {
+		var id uint64
+		var email string
+		err := rows.Scan(&id, &email)
+		if of, parseErr := address.Parse(email); parseErr == nil && of == a {
+			ids = append(ids, id)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := destroyOne(ctx, tx, "DELETE FROM identities WHERE id = ? AND account_id = ?", account, id, modseq, KindIdentity); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RemoveAccount removes an account with all its addresses and mail. From then on nobody can log
+// in and no mail comes in; what it already sent still goes out. The messages can be many, so
+// EmptyRemovedAccount does the rest of the work.
+func (s *Store) RemoveAccount(ctx context.Context, account uint64) error {
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := lockAccount(ctx, tx, account); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE accounts SET removed_at = ? WHERE id = ?", s.now(), account); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM addresses WHERE account_id = ?", account)
+		return err
+	})
+	if err == nil {
+		s.hub.Changed(account)
+	}
+	return err
+}
+
+// EmptyRemovedAccount removes a part of what is left of an account that was removed, and tells
+// whether there was one. Several servers can run it at the same time.
+func (s *Store) EmptyRemovedAccount(ctx context.Context) (worked bool, err error) {
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		worked = false
+		var account uint64
+		// The lock keeps out a message that was on its way when the account was removed.
+		err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE removed_at IS NOT NULL ORDER BY removed_at LIMIT 1 FOR UPDATE").Scan(&account)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		worked = true
+		if more, err := s.emptyAccount(ctx, tx, account); err != nil || more {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM accounts WHERE id = ?", account)
+		return err
+	})
+	return worked && err == nil, err
+}
+
+// emptyAccount removes some of the rows of an account, and tells whether there can be more.
+func (s *Store) emptyAccount(ctx context.Context, tx *sql.Tx, account uint64) (more bool, err error) {
+	for _, from := range []struct{ list, remove string }{
+		{"SELECT id, blob_hash FROM messages WHERE account_id = ? LIMIT ?", "DELETE FROM messages WHERE id IN (%s)"},
+		{"SELECT DISTINCT message_id, blob_hash FROM deleted_messages WHERE account_id = ? LIMIT ?", "DELETE FROM deleted_messages WHERE message_id IN (%s)"},
+	} {
+		rows, err := tx.QueryContext(ctx, from.list, account, chunk)
+		if err != nil {
+			return false, err
+		}
+		var ids, hashes []any
+		if err := scanAll(rows, func() error {
+			var id uint64
+			var hash []byte
+			err := rows.Scan(&id, &hash)
+			ids, hashes = append(ids, id), append(hashes, hash)
+			return err
+		}); err != nil {
+			return false, err
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		in := marks(len(ids), "?")
+		for _, query := range []string{"DELETE FROM mailbox_messages WHERE message_id IN (%s)", from.remove} {
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(query, in), ids...); err != nil {
+				return false, err
+			}
+		}
+		return true, s.checkLater(ctx, tx, hashes)
+	}
+	// These can have many rows for each message.
+	const most = 10_000
+	for _, table := range []string{"spam_lessons", "spam_learned", "spam_words", "thread_refs", "destroyed"} {
+		result, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id = ? LIMIT ?", account, most)
+		if err != nil {
+			return false, err
+		}
+		if n, err := result.RowsAffected(); err != nil || n == most {
+			return true, err
+		}
+	}
+	for _, query := range []string{
+		"DELETE FROM submissions WHERE account_id = ?",
+		"UPDATE outgoing SET account_id = NULL WHERE account_id = ?",
+		"DELETE FROM mailboxes WHERE account_id = ?",
+	} {
+		if _, err := tx.ExecContext(ctx, query, account); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// SetForwards makes an address forward its mail to a list of others, and to nothing else. The
+// address can be one of an account, or a new one in a domain of this server. keep says whether
+// the account gets a copy; nil is yes.
+func (s *Store) SetForwards(ctx context.Context, a address.Address, to []address.Address, keep *bool) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		domain, err := domainID(ctx, tx, a.Domain)
+		if err != nil {
+			return err
+		}
+		var list []address.Address
+		for _, one := range to {
+			if one, err = stored(ctx, tx, one); err != nil {
+				return err
+			}
+			if one == a {
+				return fmt.Errorf("%s: %w", a, ErrLoop)
+			}
+			if !slices.Contains(list, one) {
+				list = append(list, one)
+			}
+		}
+		if len(list) == 0 || len(list) > maxForwards {
+			return fmt.Errorf("%s forwards to %d addresses, and it has to be 1 to %d: %w", a, len(list), maxForwards, ErrInvalid)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, has_forwards, created_at) VALUES (?, ?, NULL, 1, ?)
+			ON DUPLICATE KEY UPDATE has_forwards = 1`, domain, a.Local, s.now()); err != nil {
+			return err
+		}
+		var account sql.NullInt64
+		if err := tx.QueryRowContext(ctx, "SELECT account_id FROM addresses WHERE domain_id = ? AND local_part = ?", domain, a.Local).Scan(&account); err != nil {
+			return err
+		}
+		if !account.Valid && keep != nil && *keep {
+			return fmt.Errorf("%s only forwards, it has no mailbox to keep a copy in: %w", a, ErrInvalid)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE addresses SET keep_mail = ? WHERE domain_id = ? AND local_part = ?",
+			!account.Valid || keep == nil || *keep, domain, a.Local); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM forwards WHERE domain_id = ? AND local_part = ?", domain, a.Local); err != nil {
+			return err
+		}
+		var args []any
+		for _, one := range list {
+			args = append(args, domain, a.Local, one.String(), one.Domain, s.now())
+		}
+		_, err = tx.ExecContext(ctx, "INSERT INTO forwards (domain_id, local_part, destination, destination_domain, created_at) VALUES "+
+			marks(len(list), "(?, ?, ?, ?, ?)"), args...)
+		return err
+	})
+}
+
+// RemoveForwards makes an address forward nothing any more. One of an account keeps its mail
+// from then on, and one that only forwards is gone.
+func (s *Store) RemoveForwards(ctx context.Context, a address.Address) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		domain, err := domainID(ctx, tx, a.Domain)
+		if err != nil {
+			return err
+		}
+		var account sql.NullInt64
+		if err := tx.QueryRowContext(ctx, "SELECT account_id FROM addresses WHERE domain_id = ? AND local_part = ? AND has_forwards = 1 FOR UPDATE",
+			domain, a.Local).Scan(&account); err != nil {
+			return fmt.Errorf("forwards of %s: %w", a, notFound(err))
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM forwards WHERE domain_id = ? AND local_part = ?", domain, a.Local); err != nil {
+			return err
+		}
+		change := "UPDATE addresses SET keep_mail = 1, has_forwards = 0"
+		if !account.Valid {
+			change = "DELETE FROM addresses"
+		}
+		_, err = tx.ExecContext(ctx, change+" WHERE domain_id = ? AND local_part = ?", domain, a.Local)
+		return err
+	})
+}
+
+// APIKey is a key of the administration API.
+type APIKey struct {
+	Name      string
+	CreatedAt time.Time
+	// LastUsedAt is right to about an hour, and zero for one that was never used.
+	LastUsedAt time.Time
+}
+
+// apiKeyPrefix makes a key recognisable, for those who look for secrets in places where they
+// should not be.
+const apiKeyPrefix = "misiv_"
+
+// AddAPIKey makes a key and gives it. It cannot be read again.
+func (s *Store) AddAPIKey(ctx context.Context, name string) (string, error) {
+	if name == "" || len(name) > 64 || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' }) {
+		return "", fmt.Errorf("the name of a key has 1 to 64 bytes: %w", ErrInvalid)
+	}
+	key := apiKeyPrefix + strings.ToLower(rand.Text()+rand.Text())
+	hash := sha256.Sum256([]byte(key))
+	return key, s.transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := insert(ctx, tx, "INSERT INTO api_keys (name, hash, created_at) VALUES (?, ?, ?)", name, hash[:], s.now()); err != nil {
+			return fmt.Errorf("key %s: %w", name, err)
+		}
+		return nil
+	})
+}
+
+// CheckAPIKey gives the name of a key, or ErrNotFound for what is not one.
+func (s *Store) CheckAPIKey(ctx context.Context, key string) (string, error) {
+	hash := sha256.Sum256([]byte(key))
+	var name string
+	var used sql.NullTime
+	if err := s.db.QueryRowContext(ctx, "SELECT name, last_used_at FROM api_keys WHERE hash = ?", hash[:]).Scan(&name, &used); err != nil {
+		return "", notFound(err)
+	}
+	if now := s.now(); !used.Valid || now.Sub(used.Time) > time.Hour {
+		if _, err := s.exec(ctx, "UPDATE api_keys SET last_used_at = ? WHERE hash = ?", now, hash[:]); err != nil {
+			return "", err
+		}
+	}
+	return name, nil
+}
+
+// APIKeys gives all keys, in the order of their names.
+func (s *Store) APIKeys(ctx context.Context) ([]APIKey, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT name, created_at, last_used_at FROM api_keys ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	var list []APIKey
+	err = scanAll(rows, func() error {
+		var k APIKey
+		var used sql.NullTime
+		err := rows.Scan(&k.Name, &k.CreatedAt, &used)
+		k.LastUsedAt = used.Time
+		list = append(list, k)
+		return err
+	})
+	return list, err
+}
+
+// RemoveAPIKey removes a key, which is useless at once.
+func (s *Store) RemoveAPIKey(ctx context.Context, name string) error {
+	if err := one(s.exec(ctx, "DELETE FROM api_keys WHERE name = ?", name)); err != nil {
+		return fmt.Errorf("key %s: %w", name, err)
+	}
+	return nil
+}

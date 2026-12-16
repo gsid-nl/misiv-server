@@ -66,6 +66,11 @@ type fixture struct {
 
 func newFixture(t *testing.T, change func(*outbox.Options)) *fixture {
 	t.Helper()
+	return newFixtureWith(t, change, 0)
+}
+
+func newFixtureWith(t *testing.T, change func(*outbox.Options), checkEvery time.Duration) *fixture {
+	t.Helper()
 	dir, ctx := t.TempDir(), context.Background()
 	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
 	if err != nil {
@@ -83,7 +88,7 @@ func newFixture(t *testing.T, change func(*outbox.Options)) *fixture {
 		t.Fatal(err)
 	}
 	for _, key := range f.keys {
-		if err := f.store.AddDKIMKey(ctx, key); err != nil {
+		if err := f.store.AddDKIMKey(ctx, key, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -109,7 +114,7 @@ func newFixture(t *testing.T, change func(*outbox.Options)) *fixture {
 	f.outbox = outbox.New(options)
 	o := Options{
 		Hostname: "mail.example.com", MaxMessageBytes: 1 << 20, TLS: config, Auth: auth.New(f.store, log), Outbox: f.outbox, Spooler: spooler, Log: log,
-		MaxConnections: 100, MaxConnectionsPerIP: 100,
+		MaxConnections: 100, MaxConnectionsPerIP: 100, checkEvery: checkEvery,
 	}
 	ctx, stop := context.WithCancel(ctx)
 	var running sync.WaitGroup
@@ -421,4 +426,20 @@ func TestLarge(t *testing.T) {
 		t.Errorf("%d bytes: %.500q", len(content), content)
 	}
 	f.checkSignatures(content)
+}
+
+// Who is logged in and may not be any more, has to stop: a stolen password is often used over one
+// connection that stays open.
+func TestSuspendWhileConnected(t *testing.T) {
+	f := newFixtureWith(t, nil, time.Millisecond)
+	c := f.login()
+	c.send("ada@example.com", "From: ada@example.com\r\n\r\nHello\r\n", "250", "bob@example.org")
+	if err := f.store.UpdateAccount(t.Context(), f.ada, store.AccountUpdate{Suspended: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	c.do("MAIL FROM:<ada@example.com>", "530 5.7.0")
+	if line, err := c.ReadLine(); err == nil {
+		t.Errorf("the connection goes on: %s", line)
+	}
 }

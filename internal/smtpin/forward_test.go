@@ -47,7 +47,7 @@ func forwarding(t *testing.T, change ...func(*Options)) (*fixture, due) {
 		t.Fatal(err)
 	}
 	for _, key := range keys {
-		if err := f.store.AddDKIMKey(t.Context(), key); err != nil {
+		if err := f.store.AddDKIMKey(t.Context(), key, true); err != nil {
 			t.Fatal(err)
 		}
 		record, err := key.Record()

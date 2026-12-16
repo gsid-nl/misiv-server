@@ -175,10 +175,10 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 }
 
 // Login gives the account of an address and the hash of its password, which is empty when it
-// has none.
+// has none, or when the account is suspended.
 func (s *Store) Login(ctx context.Context, local, domain string) (account uint64, passwordHash string, err error) {
 	var hash sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT c.id, c.password_hash FROM domains d JOIN addresses a ON a.domain_id = d.id JOIN accounts c ON c.id = a.account_id
+	err = s.db.QueryRowContext(ctx, `SELECT c.id, IF(c.is_suspended, NULL, c.password_hash) FROM domains d JOIN addresses a ON a.domain_id = d.id JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? AND a.local_part = ?`, domain, local).Scan(&account, &hash)
 	return account, hash.String, notFound(err)
 }

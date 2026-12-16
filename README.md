@@ -6,7 +6,7 @@ Status: early development. It receives mail for its own domains and stores it, a
 SPF, DKIM, DMARC and ARC. Mail programs read and file it over IMAP, and send through it (SMTP on
 ports 465 and 587). A JMAP client can do all of that too. Both see at once what is new. Addresses
 can forward their mail to other servers. Every account has a spam filter that learns from what
-is moved to Junk.
+is moved to Junk. A control panel manages all of it over HTTP.
 
 ## Why
 
@@ -69,6 +69,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |
 | `MISIV_SMTP_MAX_CONNECTIONS`, `MISIV_SMTP_MAX_CONNECTIONS_PER_IP` | `1000`, `50` | connections from other servers at one time |
 | `MISIV_JMAP_LISTEN` | `:443` | where mail clients connect with JMAP. It uses the certificate below; on an address of this machine only, such as `127.0.0.1:8080`, it speaks plain HTTP for a reverse proxy, which must pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto` on |
+| `MISIV_ADMIN_LISTEN` | `127.0.0.1:8091` | where control panels connect, see [docs/admin-api.md](docs/admin-api.md). It works as `MISIV_JMAP_LISTEN` does |
 | `MISIV_SUBMISSION_TLS_LISTEN`, `MISIV_SUBMISSION_LISTEN` | `:465`, `:587` | where mail programs send, encrypted from the start and with STARTTLS. Empty turns one off. Both need the certificate below, except for 587 on an address of this machine only |
 | `MISIV_IMAP_TLS_LISTEN`, `MISIV_IMAP_LISTEN` | `:993`, `:143` | where mail programs read, in the same way |
 | `MISIV_IMAP_MAX_CONNECTIONS`, `MISIV_IMAP_MAX_CONNECTIONS_PER_IP` | `20000`, `500` | connections of IMAP at one time. A mail program keeps several open |
@@ -84,7 +85,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_JUNK_BLOCKLISTS` | | the same, but the mail is accepted and goes to Junk |
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
-| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `submission`, `jmap`, `imap`, `delivery`, `worker`) |
+| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `admin`, `delivery`, `worker`) |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 To send mail, the server also needs a [LessorMQ](https://github.com/gsid-nl/lessormq) server,
@@ -94,6 +95,14 @@ which can use the same MariaDB, and the DNS records of the domain:
 export MISIV_LESSORMQ_URL=http://127.0.0.1:8081
 export MISIV_LESSORMQ_KEY=the-secret-of-a-tenant
 go run ./cmd/misiv-server domain:dns example.com
+```
+
+Domains, accounts, aliases, forwards and keys can be changed while the server runs, with the commands
+(`misiv-server help` has them all) or with the [administration API](docs/admin-api.md), which a control
+panel can use with a key:
+
+```sh
+go run ./cmd/misiv-server key:add panel
 ```
 
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:

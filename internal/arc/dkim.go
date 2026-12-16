@@ -12,9 +12,11 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -133,12 +135,16 @@ func (k Key) Record() (string, error) {
 
 var errKey = errors.New("the key is not an RSA or an Ed25519 key")
 
-func (k Key) algorithm() string {
+// Algorithm gives RSA or Ed25519.
+func (k Key) Algorithm() string {
 	if _, ok := k.Signer.Public().(ed25519.PublicKey); ok {
-		return "ed25519-sha256"
+		return Ed25519
 	}
-	return "rsa-sha256"
+	return RSA
 }
+
+// algorithm gives what a signature says about itself (a=).
+func (k Key) algorithm() string { return k.Algorithm() + "-sha256" }
 
 // The fields a DKIM signature is over, as RFC 6376 (5.4.1) advises: those a person sees and
 // those that say how to read the message. Servers on the way add and change others.
@@ -239,17 +245,82 @@ func sign(key crypto.Signer, unsigned *signature, digest []byte) (*signature, er
 
 // GenerateKeys makes the keys of a domain. Every server can check an RSA signature; an
 // Ed25519 key is stronger and its signature is short, but not all of them know it yet, so
-// mail has both (RFC 8463). The month in the selector leaves room for new keys later.
+// mail has both (RFC 8463).
 func GenerateKeys(domain string, now time.Time) ([]Key, error) {
-	// More than 2048 bits does not fit in every DNS server, and takes longer for every message.
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, err
+	var keys []Key
+	for _, algorithm := range []string{RSA, Ed25519} {
+		key, err := NewKey(domain, "", algorithm, now)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
 	}
-	_, edKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
+	return keys, nil
+}
+
+// The algorithms of keys, as in the k= of their records.
+const (
+	RSA     = "rsa"
+	Ed25519 = "ed25519"
+)
+
+// NewKey makes a key. Without a selector it gets one with the month in it, which leaves room
+// for new keys later.
+func NewKey(domain, selector, algorithm string, now time.Time) (Key, error) {
+	if selector == "" {
+		selector = algorithm + "-" + now.Format("200601")
 	}
-	month := now.Format("200601")
-	return []Key{{domain, "rsa-" + month, rsaKey}, {domain, "ed25519-" + month, edKey}}, nil
+	var signer crypto.Signer
+	var err error
+	switch algorithm {
+	case RSA:
+		// More than 2048 bits does not fit in every DNS server, and takes longer for every message.
+		signer, err = rsa.GenerateKey(rand.Reader, 2048)
+	case Ed25519:
+		_, signer, err = ed25519.GenerateKey(rand.Reader)
+	default:
+		err = fmt.Errorf("algorithm %q is not %s or %s", algorithm, RSA, Ed25519)
+	}
+	if err == nil {
+		err = checkSelector(selector)
+	}
+	return Key{domain, selector, signer}, err
+}
+
+// ReadKey reads a private key in PEM: PKCS #8, or PKCS #1 as OpenSSL and OpenDKIM make them.
+func ReadKey(domain, selector, text string) (Key, error) {
+	if err := checkSelector(selector); err != nil {
+		return Key{}, err
+	}
+	block, _ := pem.Decode([]byte(text))
+	if block == nil {
+		return Key{}, errors.New("the key is not in PEM")
+	}
+	private, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		if private, err = x509.ParsePKCS1PrivateKey(block.Bytes); err != nil {
+			return Key{}, errors.New("the PEM has no private key that can be read")
+		}
+	}
+	switch signer := private.(type) {
+	case ed25519.PrivateKey:
+		return Key{domain, selector, signer}, nil
+	case *rsa.PrivateKey:
+		// Others do not believe a shorter one (RFC 8301), and may refuse a longer one.
+		if bits := signer.N.BitLen(); bits < 1024 || bits > 4096 {
+			return Key{}, fmt.Errorf("an RSA key has 1024 to 4096 bits, and this one %d", bits)
+		}
+		return Key{domain, selector, signer}, nil
+	}
+	return Key{}, errKey
+}
+
+// selectors are names in DNS, of one or more parts.
+var selectors = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+
+func checkSelector(selector string) error {
+	if len(selector) > 63 || !selectors.MatchString(selector) {
+		return fmt.Errorf("selector %q is not a name in DNS of at most 63 characters, in lower case", selector)
+	}
+	return nil
 }

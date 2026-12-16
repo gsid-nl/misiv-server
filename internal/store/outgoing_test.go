@@ -260,7 +260,7 @@ func TestDKIMKeys(t *testing.T) {
 	}
 	_, private, _ := ed25519.GenerateKey(nil)
 	key := arc.Key{Domain: "example.com", Selector: "s1", Signer: private}
-	if err := f.AddDKIMKey(f.ctx, key); err != nil {
+	if err := f.AddDKIMKey(f.ctx, key, true); err != nil {
 		t.Fatal(err)
 	}
 	keys, err := f.DKIMKeys(f.ctx, "example.com")
@@ -271,7 +271,7 @@ func TestDKIMKeys(t *testing.T) {
 		t.Error("of another domain:", err)
 	}
 	key.Domain = "example.org"
-	if err := f.AddDKIMKey(f.ctx, key); !errors.Is(err, ErrNotFound) {
+	if err := f.AddDKIMKey(f.ctx, key, true); !errors.Is(err, ErrNotFound) {
 		t.Error("for another domain:", err)
 	}
 }

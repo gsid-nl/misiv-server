@@ -1,0 +1,173 @@
+# The administration API
+
+Everything a control panel needs to do with domains, accounts, aliases, forwards and DKIM keys, over
+HTTP with JSON. It does the same as the commands of `misiv-server`, and what it changes counts at
+once: there are no files to write and nothing to reload.
+
+The `admin` role serves it, on `MISIV_ADMIN_LISTEN` (`127.0.0.1:8091`). On an address of this
+machine only it speaks plain HTTP, for a program on the same machine or a reverse proxy. On any other
+address it uses the certificate of the server (`MISIV_TLS_CERTIFICATE`).
+
+## Keys
+
+Every request needs a key. A key can do everything, so give each program its own, and keep it out
+of browsers. It is shown once, when it is made:
+
+```sh
+misiv-server key:add panel
+misiv-server key:list
+misiv-server key:remove panel
+```
+
+```sh
+curl -H "Authorization: Bearer $KEY" http://127.0.0.1:8091/v1/server
+```
+
+That answers `{"hostname": "mail.example.com", "version": "...", "sends": true}`. `sends` is false on
+a server without LessorMQ, which cannot send or forward mail.
+
+Every change is in the log, with the name of the key.
+
+## Answers
+
+| Status | |
+|---|---|
+| `200`, `201` | done; the answer has the thing as it is now |
+| `204` | removed |
+| `400` `invalid` | something in the request is not right |
+| `401` `unauthorized` | no key, or not one of this server |
+| `404` `not_found` | there is no such domain, account, address or key |
+| `409` `exists`, `in_use`, `alias` | the name is taken; the domain still has addresses; the address is an alias and not the account |
+| `413` `too_large` | the request has more than 1 MB |
+| `500` `failed` | the server has a problem, and its log says which |
+
+An error has a code for programs and a text for people:
+
+```json
+{"error": "exists", "message": "address ada@example.com: already exists"}
+```
+
+A field that does not exist is an error, so a typing mistake never goes unnoticed. Sizes are in
+bytes and times in UTC. Domains with other letters (`bücher.example`) can be given as they are, and
+come back in the form that DNS has (`xn--bcher-kva.example`). Characters that mean something in a URL
+have to be encoded, such as a `/` in an address.
+
+Lists have at most 1000 domains or accounts, or fewer with `?limit=`. When there are more, `next` is
+not `null`, and `?after=` with that value gives the ones that follow.
+
+## Domains
+
+| | |
+|---|---|
+| `GET /v1/domains` | all of them, in the order of their names |
+| `POST /v1/domains` | `{"name": "example.com"}`: receive mail for a domain, and make its DKIM keys |
+| `GET /v1/domains/example.com` | one |
+| `DELETE /v1/domains/example.com` | stop; its accounts and forwards have to be removed first |
+| `GET /v1/domains/example.com/dns` | the DNS records it needs |
+
+```json
+{"name": "example.com", "createdAt": "2026-12-16T12:00:00Z", "accounts": 1, "addresses": 3, "usedBytes": 52428800}
+```
+
+`accounts` are the ones with their first address in the domain, and `usedBytes` is what their mail
+takes. `addresses` are all of them, with aliases and addresses that only forward.
+
+The DNS records are ready for the API of a DNS server. A `value` is a name without a dot at the end,
+or the whole text of a TXT record, which can be longer than the 255 bytes that fit in one part of it.
+
+```json
+{"records": [
+  {"purpose": "mx", "name": "example.com", "type": "MX", "ttl": 3600, "priority": 10, "value": "mail.example.com"},
+  {"purpose": "spf", "name": "example.com", "type": "TXT", "ttl": 3600, "value": "v=spf1 mx ~all"},
+  {"purpose": "dkim", "name": "rsa-202612._domainkey.example.com", "type": "TXT", "ttl": 3600, "value": "v=DKIM1; k=rsa; p=..."},
+  {"purpose": "clients", "name": "_imaps._tcp.example.com", "type": "SRV", "ttl": 3600, "priority": 0, "weight": 1, "port": 993, "value": "mail.example.com"}
+]}
+```
+
+`purpose` is `mx`, `spf`, `dkim`, `dmarc` or `clients`. The domain can have an SPF or DMARC record
+already, for others that send its mail: add to that one, because two of them count as none.
+
+## Accounts
+
+An account is a mailbox with one or more addresses. In a URL it goes by any of them.
+
+| | |
+|---|---|
+| `GET /v1/accounts` | all of them, or with `?domain=example.com` those with their first address there |
+| `POST /v1/accounts` | make one |
+| `GET /v1/accounts/ada@example.com` | one |
+| `PATCH /v1/accounts/ada@example.com` | change what is in the request, and nothing else |
+| `DELETE /v1/accounts/ada@example.com` | remove it with all its mail. Only by its first address |
+| `POST /v1/accounts/ada@example.com/aliases` | `{"address": "info@example.com"}`: add an address |
+| `DELETE /v1/accounts/ada@example.com/aliases/info@example.com` | take it away |
+
+A new account needs only an address:
+
+```json
+{"address": "ada@example.com", "name": "Ada Lovelace", "password": "correct horse", "quotaBytes": 10737418240, "aliases": ["info@example.com"]}
+```
+
+This is what comes back, and `PATCH` takes `name`, `password`, `quotaBytes` and `suspended`:
+
+```json
+{"id": 7, "address": "ada@example.com", "aliases": ["info@example.com"], "name": "Ada Lovelace", "usedBytes": 52428800,
+ "quotaBytes": 10737418240, "hasPassword": true, "suspended": false, "createdAt": "2026-12-16T12:00:00Z"}
+```
+
+- `password` has at least 8 characters. The server keeps only a hash of it (Argon2id). With `null`
+  nobody can log in.
+- `quotaBytes` is `null` for no limit. A full account gets no new mail.
+- `suspended` keeps people out without losing their password: nobody can log in or send, and mail
+  still comes in. Who is connected is out within a few minutes. The same goes for a new password.
+- `id` is the number the log has for the account.
+- An alias that is taken away gets no mail any more, unless it forwards: then it only forwards from
+  then on. Remove its forwards as well to be rid of it.
+
+What is removed cannot be brought back. The account is gone at once, so the address is free again,
+and the server removes the mail itself in the next minutes. Mail that was sent before still goes out.
+
+## Forwards
+
+An address can send its mail on to others, here or elsewhere. It can be one of an account, or one
+that only forwards.
+
+| | |
+|---|---|
+| `GET /v1/forwards` | all of them, or with `?domain=example.com` those of one domain |
+| `GET /v1/forwards/sales@example.com` | one |
+| `PUT /v1/forwards/sales@example.com` | forward to exactly these addresses, at most 100 |
+| `DELETE /v1/forwards/sales@example.com` | stop. An address that only forwards is gone then |
+
+```json
+{"to": ["ada@example.com", "grace@example.org"], "keep": true}
+```
+
+`keep` is for an address of an account: whether that gets the mail too. Without it, it does.
+
+## DKIM keys
+
+A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.
+
+| | |
+|---|---|
+| `GET /v1/domains/example.com/dkim` | all keys, each with its DNS record |
+| `POST /v1/domains/example.com/dkim` | add one |
+| `PATCH /v1/domains/example.com/dkim/SELECTOR` | `{"signs": true}` or `false` |
+| `DELETE /v1/domains/example.com/dkim/SELECTOR` | remove it |
+
+To replace a key:
+
+1. Add a new one: `{"algorithm": "rsa"}`, or `ed25519`. Its selector has the month in it, so a second
+   one in the same month needs a `selector` in the request. It does not sign yet.
+2. Put its `record` in DNS, and wait until every DNS server has it: a day is enough.
+3. Have it sign, with `{"signs": true}`, and the old one not, with `{"signs": false}`. The servers do
+   that within a minute.
+4. Remove the old one a week later, here and in DNS, when all mail with its signature has arrived.
+
+To move a domain here without changing DNS, bring its key along, as PEM:
+
+```json
+{"selector": "default", "privateKey": "-----BEGIN PRIVATE KEY-----\n...", "signs": true}
+```
+
+Private keys never come out again.

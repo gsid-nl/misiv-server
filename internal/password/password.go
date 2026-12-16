@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -28,6 +29,17 @@ const (
 
 // ErrFormat: the hash is not one this package made.
 var ErrFormat = errors.New("not an argon2id hash")
+
+// shortest is how many characters a password has at least.
+const shortest = 8
+
+// Check tells whether a password may be used.
+func Check(password string) error {
+	if utf8.RuneCountInString(password) < shortest {
+		return fmt.Errorf("the password must have at least %d characters", shortest)
+	}
+	return nil
+}
 
 // Hash gives the hash of a password in PHC format.
 func Hash(password string) string {

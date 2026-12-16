@@ -4,9 +4,17 @@
 package arc
 
 import (
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/testdns"
@@ -88,5 +96,60 @@ func BenchmarkSignDKIM(b *testing.B) {
 		if _, err := SignDKIM(header, strings.NewReader(body), keys, now); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestKeys(t *testing.T) {
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	for _, test := range []struct{ selector, algorithm, want string }{
+		{"", RSA, "rsa-202612"}, {"", Ed25519, "ed25519-202612"}, {"mail.s1", Ed25519, "mail.s1"},
+		{"", "dsa", ""}, {"Mail", Ed25519, ""}, {"a..b", Ed25519, ""}, {"-a", Ed25519, ""}, {strings.Repeat("a", 64), Ed25519, ""},
+	} {
+		key, err := NewKey("example.com", test.selector, test.algorithm, now)
+		if (err == nil) != (test.want != "") || err == nil && (key.Selector != test.want || key.Algorithm() != test.algorithm) {
+			t.Errorf("%+v: %s, %v", test, key.Selector, err)
+		}
+	}
+
+	in := func(kind string, der []byte, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}))
+	}
+	long, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, short, _ := ed25519.GenerateKey(rand.Reader)
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkcs8 := func(key any) string { der, err := x509.MarshalPKCS8PrivateKey(key); return in("PRIVATE KEY", der, err) }
+	for what, test := range map[string]struct {
+		text string
+		want interface{ Equal(crypto.PrivateKey) bool }
+	}{
+		"RSA":                {pkcs8(long), long},
+		"RSA as PKCS #1":     {in("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(long), nil), long},
+		"Ed25519":            {"a comment\n" + pkcs8(short), short},
+		"another kind":       {pkcs8(other), nil},
+		"no PEM":             {"MIIB", nil},
+		"PEM of nothing":     {in("PRIVATE KEY", []byte("x"), nil), nil},
+		"the public half":    {func() string { der, err := x509.MarshalPKIXPublicKey(long.Public()); return in("PUBLIC KEY", der, err) }(), nil},
+		"nothing whatsoever": {"", nil},
+	} {
+		key, err := ReadKey("example.com", "s1", test.text)
+		if test.want == nil {
+			if err == nil {
+				t.Errorf("%s is a key", what)
+			}
+			continue
+		}
+		if err != nil || !test.want.Equal(key.Signer) || key.Domain != "example.com" || key.Selector != "s1" {
+			t.Errorf("%s: %+v, %v", what, key, err)
+		}
+	}
+	if _, err := ReadKey("example.com", "not a name", pkcs8(short)); err == nil {
+		t.Error("a selector that is no name")
 	}
 }

@@ -1,0 +1,78 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package admin
+
+import (
+	"context"
+
+	"github.com/gsid-nl/misiv-server/internal/arc"
+	"github.com/gsid-nl/misiv-server/internal/store"
+)
+
+// What a DNS record is for.
+const (
+	ForMX      = "mx"
+	ForSPF     = "spf"
+	ForDKIM    = "dkim"
+	ForDMARC   = "dmarc"
+	ForClients = "clients"
+)
+
+// Record is a DNS record a domain needs.
+type Record struct {
+	// Purpose is one of the constants above.
+	Purpose string `json:"purpose"`
+	// Name is the whole name, without a dot at the end.
+	Name string `json:"name"`
+	Type string `json:"type"`
+	TTL  int    `json:"ttl"`
+	// Priority is for MX and SRV, the other two only for SRV.
+	Priority *int `json:"priority,omitempty"`
+	Weight   *int `json:"weight,omitempty"`
+	Port     *int `json:"port,omitempty"`
+	// Value is a name without a dot at the end, or the text of a TXT record: one text, also when
+	// it is longer than the 255 bytes that go in one string of it.
+	Value string `json:"value"`
+}
+
+const recordTTL = 3600
+
+// Records gives the DNS records a domain needs when its mail is on the server with a hostname.
+func Records(ctx context.Context, s *store.Store, hostname, domain string) ([]Record, error) {
+	keys, err := s.AllDKIMKeys(ctx, domain)
+	if err != nil {
+		return nil, err
+	}
+	txt := func(purpose, name, value string) Record {
+		return Record{Purpose: purpose, Name: name, Type: "TXT", TTL: recordTTL, Value: value}
+	}
+	list := []Record{
+		{Purpose: ForMX, Name: domain, Type: "MX", TTL: recordTTL, Priority: new(10), Value: hostname},
+		txt(ForSPF, domain, "v=spf1 mx ~all"),
+	}
+	for _, key := range keys {
+		record, err := keyRecord(key.Key)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, record)
+	}
+	list = append(list, txt(ForDMARC, "_dmarc."+domain, "v=DMARC1; p=quarantine"))
+	for _, service := range []struct {
+		name string
+		port int
+	}{{"_jmap", 443}, {"_imaps", 993}, {"_submissions", 465}, {"_submission", 587}} {
+		list = append(list, Record{
+			Purpose: ForClients, Name: service.name + "._tcp." + domain, Type: "SRV", TTL: recordTTL,
+			Priority: new(0), Weight: new(1), Port: new(service.port), Value: hostname,
+		})
+	}
+	return list, nil
+}
+
+// keyRecord gives the record other servers find the public half of a key in.
+func keyRecord(key arc.Key) (Record, error) {
+	value, err := key.Record()
+	return Record{Purpose: ForDKIM, Name: key.Selector + "._domainkey." + key.Domain, Type: "TXT", TTL: recordTTL, Value: value}, err
+}

@@ -1,0 +1,209 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package admin
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/arc"
+	"github.com/gsid-nl/misiv-server/internal/store"
+)
+
+type domain struct {
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"createdAt"`
+	Accounts  int       `json:"accounts"`
+	Addresses int       `json:"addresses"`
+	UsedBytes int64     `json:"usedBytes"`
+}
+
+func domainFrom(d store.Domain) domain {
+	return domain{d.Name, d.CreatedAt, d.Accounts, d.Addresses, d.Used}
+}
+
+func (h *handler) listDomains(r *http.Request) (answer, error) {
+	limit, err := limitOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	// One more than wanted tells whether there are more.
+	list, err := h.Store.Domains(r.Context(), r.URL.Query().Get("after"), limit+1)
+	if err != nil {
+		return answer{}, err
+	}
+	out := struct {
+		Domains []domain `json:"domains"`
+		Next    *string  `json:"next"`
+	}{Domains: []domain{}}
+	if len(list) > limit {
+		list = list[:limit]
+		out.Next = &list[limit-1].Name
+	}
+	for _, d := range list {
+		out.Domains = append(out.Domains, domainFrom(d))
+	}
+	return answer{http.StatusOK, out}, nil
+}
+
+// AddDomain adds a domain to a server, with new keys to sign its mail.
+func AddDomain(ctx context.Context, s *store.Store, name string) error {
+	keys, err := arc.GenerateKeys(name, time.Now())
+	if err != nil {
+		return err
+	}
+	return s.AddDomain(ctx, name, keys...)
+}
+
+func (h *handler) addDomain(r *http.Request) (answer, error) {
+	var in struct{ Name string }
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	name, err := parseDomain(in.Name)
+	if err != nil {
+		return answer{}, err
+	}
+	if err := AddDomain(r.Context(), h.Store, name); err != nil {
+		return answer{}, err
+	}
+	return h.domain(r.Context(), name, http.StatusCreated)
+}
+
+func (h *handler) showDomain(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	return h.domain(r.Context(), name, http.StatusOK)
+}
+
+func (h *handler) domain(ctx context.Context, name string, status int) (answer, error) {
+	d, err := h.Store.Domain(ctx, name)
+	return answer{status, domainFrom(d)}, err
+}
+
+func (h *handler) removeDomain(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	return answer{status: http.StatusNoContent}, h.Store.RemoveDomain(r.Context(), name)
+}
+
+func (h *handler) listRecords(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	list, err := Records(r.Context(), h.Store, h.Hostname, name)
+	return answer{http.StatusOK, map[string][]Record{"records": list}}, err
+}
+
+type key struct {
+	Selector  string    `json:"selector"`
+	Algorithm string    `json:"algorithm"`
+	Signs     bool      `json:"signs"`
+	CreatedAt time.Time `json:"createdAt"`
+	Record    Record    `json:"record"`
+}
+
+func (h *handler) listKeys(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	list, err := h.keys(r.Context(), name)
+	return answer{http.StatusOK, map[string][]key{"keys": list}}, err
+}
+
+func (h *handler) keys(ctx context.Context, name string) ([]key, error) {
+	list, err := h.Store.AllDKIMKeys(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	out := []key{}
+	for _, k := range list {
+		record, err := keyRecord(k.Key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, key{k.Selector, k.Algorithm(), k.Signs, k.CreatedAt, record})
+	}
+	return out, nil
+}
+
+// oneKey answers with one key.
+func (h *handler) oneKey(ctx context.Context, name, selector string, status int) (answer, error) {
+	list, err := h.keys(ctx, name)
+	if err != nil {
+		return answer{}, err
+	}
+	i := slices.IndexFunc(list, func(k key) bool { return k.Selector == selector })
+	if i < 0 {
+		return answer{}, store.ErrNotFound
+	}
+	return answer{status, list[i]}, nil
+}
+
+func (h *handler) addKey(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	var in struct {
+		Algorithm, Selector, PrivateKey string
+		Signs                           bool
+	}
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	if (in.Algorithm == "") == (in.PrivateKey == "") {
+		return answer{}, invalid("give an algorithm for a new key, or the privateKey of one that exists")
+	}
+	var k arc.Key
+	if in.PrivateKey != "" {
+		if in.Selector == "" {
+			return answer{}, invalid("a key that exists needs its selector")
+		}
+		k, err = arc.ReadKey(name, in.Selector, in.PrivateKey)
+	} else {
+		k, err = arc.NewKey(name, in.Selector, in.Algorithm, time.Now())
+	}
+	if err != nil {
+		return answer{}, invalid("%v", err)
+	}
+	if err := h.Store.AddDKIMKey(r.Context(), k, in.Signs); err != nil {
+		return answer{}, err
+	}
+	return h.oneKey(r.Context(), name, k.Selector, http.StatusCreated)
+}
+
+func (h *handler) changeKey(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	var in struct{ Signs *bool }
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	selector := r.PathValue("selector")
+	if in.Signs != nil {
+		if err := h.Store.SetDKIMKeySigns(r.Context(), name, selector, *in.Signs); err != nil {
+			return answer{}, err
+		}
+	}
+	return h.oneKey(r.Context(), name, selector, http.StatusOK)
+}
+
+func (h *handler) removeKey(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	return answer{status: http.StatusNoContent}, h.Store.RemoveDKIMKey(r.Context(), name, r.PathValue("selector"))
+}

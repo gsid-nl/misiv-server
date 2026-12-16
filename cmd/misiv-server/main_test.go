@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -32,16 +33,19 @@ func TestServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.Path = "/" + name
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	free := func() string {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		return listener.Addr().String()
 	}
-	addr := free.Addr().String()
-	free.Close()
+	addr, adminAddr := free(), free()
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "misiv-server.conf")
 	lines := "MISIV_DATABASE_URL=" + u.String() + "\nMISIV_DATA_DIR=" + dir + "\nMISIV_HTTP_LISTEN=" + addr + "\nMISIV_LOG_LEVEL=error" +
-		"\nMISIV_HOSTNAME=mx.example.com\nMISIV_SMTP_LISTEN=127.0.0.1:0\nMISIV_JMAP_LISTEN=127.0.0.1:0\nMISIV_IMAP_LISTEN=127.0.0.1:0\nMISIV_IMAP_TLS_LISTEN=\n"
+		"\nMISIV_HOSTNAME=mx.example.com\nMISIV_SMTP_LISTEN=127.0.0.1:0\nMISIV_JMAP_LISTEN=127.0.0.1:0\nMISIV_ADMIN_LISTEN=" + adminAddr + "\nMISIV_IMAP_LISTEN=127.0.0.1:0\nMISIV_IMAP_TLS_LISTEN=\n"
 	if err := os.WriteFile(conf, []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +69,22 @@ func TestServer(t *testing.T) {
 		{"", []string{"address:add", "ada@example.com", "info@example.com"}, ""},
 		{"", []string{"address:add", "bob@example.com", "sales@example.com"}, "address bob@example.com: not found"},
 		{"", []string{"address:add", "ada@example.com"}, "wrong number of arguments"},
+		{"", []string{"address:add", "ada@example.com", "old@example.com"}, ""},
+		{"", []string{"account:remove", "old@example.com"}, "is an alias of the account ada@example.com"},
+		{"", []string{"address:remove", "old@example.com"}, ""},
+		{"", []string{"address:remove", "ada@example.com"}, "is the first address of the account"},
+		{"", []string{"domain:remove", "example.com"}, "still in use"},
+		{"", []string{"domain:add", "example.net"}, ""},
+		{"correct horse\n", []string{"account:add", "bob@example.net"}, ""},
+		{"short\n", []string{"account:password", "bob@example.net"}, "at least 8 characters"},
+		{"battery staple\n", []string{"account:password", "bob@example.net"}, ""},
+		{"battery staple\n", []string{"account:password", "eve@example.net"}, "account eve@example.net: not found"},
+		{"", []string{"account:remove", "bob@example.net"}, ""},
+		{"", []string{"domain:remove", "example.net"}, ""},
+		{"", []string{"key:add", "old panel"}, ""},
+		{"", []string{"key:add", "old panel"}, "already exists"},
+		{"", []string{"key:remove", "old panel"}, ""},
+		{"", []string{"key:remove", "old panel"}, "not found"},
 		{"", []string{"forward:add", "Info@example.com", "Ada@example.org"}, ""},
 		{"", []string{"forward:add", "info@example.com", "ada@example.org"}, ""},
 		{"", []string{"forward:add", "info@example.com", "ada@example.org"}, "already exists"},
@@ -101,9 +121,17 @@ func TestServer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	key := regexp.MustCompile(`(?m)^rsa-\d{6}\._domainkey\.example\.com\. 3600 IN TXT "v=DKIM1; k=rsa; p=[^"]{237}" "[^"]{50,255}"$`)
-	if !key.MatchString(first.String()) || !strings.Contains(first.String(), "\nexample.com. 3600 IN MX 10 mx.example.com.\n") || first.String() != second.String() {
+	rsaKey := regexp.MustCompile(`(?m)^rsa-\d{6}\._domainkey\.example\.com\. 3600 IN TXT "v=DKIM1; k=rsa; p=[^"]{237}" "[^"]{50,255}"$`)
+	if !rsaKey.MatchString(first.String()) || !strings.Contains(first.String(), "\nexample.com. 3600 IN MX 10 mx.example.com.\n") || first.String() != second.String() {
 		t.Errorf("DNS records: %s", first.String())
+	}
+
+	var key, keys bytes.Buffer
+	if err := errors.Join(run(ctx, []string{"--config", conf, "key:add", "panel"}, nil, &key), run(ctx, []string{"--config", conf, "key:list"}, nil, &keys)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(keys.String(), "panel, made ") || !strings.HasSuffix(keys.String(), ", never used\n") {
+		t.Errorf("keys: %q", keys.String())
 	}
 
 	stopped := make(chan error, 1)
@@ -121,6 +149,17 @@ func TestServer(t *testing.T) {
 	}
 	if body != "200 OK ok" {
 		t.Errorf("healthz: %q", body)
+	}
+	r, _ := http.NewRequest("GET", "http://"+adminAddr+"/v1/accounts/info@example.com", nil)
+	r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key.String()))
+	if res, err := http.DefaultClient.Do(r); err != nil {
+		t.Error(err)
+	} else {
+		got, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK || !strings.Contains(string(got), `"name":"Ada Lovelace"`) {
+			t.Errorf("the administration API: %s %s", res.Status, got)
+		}
 	}
 	stop()
 	select {

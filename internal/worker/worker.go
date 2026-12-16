@@ -24,6 +24,9 @@ const keepOutgoing = 30 * 24 * time.Hour
 // movePause is how long a new message stays in the database at least.
 const movePause = 3 * time.Second
 
+// emptyPause is how long the mail of an account can stay after somebody removed the account.
+const emptyPause = 10 * time.Second
+
 const (
 	// learnPause is how long it takes at most before a filter learns from what somebody moved.
 	learnPause = 2 * time.Second
@@ -61,6 +64,18 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 			return err
 		}, func(err error) {
 			log.Error("removing unused messages from the disk failed", "error", err)
+		})
+		return nil
+	})
+	group.Go(func() error {
+		repeat(ctx, emptyPause, time.Minute, func() error {
+			for {
+				if worked, err := s.EmptyRemovedAccount(ctx); err != nil || !worked {
+					return err
+				}
+			}
+		}, func(err error) {
+			log.Error("removing the mail of an account that was removed failed", "error", err)
 		})
 		return nil
 	})

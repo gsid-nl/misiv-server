@@ -28,6 +28,9 @@ const (
 	maxFailures = 5
 	// handleTimeout is for what comes after the content. A mail program waits for minutes.
 	handleTimeout = 2 * time.Minute
+	// checkEvery is how often a connection that sends more than one message looks whether its
+	// account is still there, with the same password.
+	checkEvery = time.Minute
 )
 
 // The answers to a mail program, besides those of smtpserver. It shows them to the person
@@ -57,11 +60,16 @@ type Options struct {
 	Log     *slog.Logger
 	// MaxConnections and MaxConnectionsPerIP bound the connections at one time.
 	MaxConnections, MaxConnectionsPerIP int
+	// checkEvery is another one for a test.
+	checkEvery time.Duration
 }
 
 // Serve takes mail until the context is done. Connections are encrypted from the start when
 // immediate is true (port 465), and otherwise after STARTTLS (port 587).
 func Serve(ctx context.Context, listener net.Listener, immediate bool, o Options) error {
+	if o.checkEvery == 0 {
+		o.checkEvery = checkEvery
+	}
 	return smtpserver.Serve(ctx, listener, smtpserver.Options{
 		Hostname: o.Hostname, MaxMessageBytes: o.MaxMessageBytes, MaxRecipients: maxRecipients, TLS: o.TLS, Immediate: immediate, Log: o.Log,
 		MaxConnections: o.MaxConnections, MaxConnectionsPerIP: o.MaxConnectionsPerIP,
@@ -77,7 +85,9 @@ type session struct {
 	conn *smtpserver.Conn
 	log  *slog.Logger
 
-	user     auth.User
+	user auth.User
+	// checked is when user was seen to be right.
+	checked  time.Time
 	failures int
 
 	// message is the one that is coming in.
@@ -93,7 +103,7 @@ func (s *session) Login(username, password string) error {
 	user, err := s.Options.Auth.Login(ctx, s.conn.IP(), username, password)
 	switch {
 	case err == nil:
-		s.user = user
+		s.user, s.checked = user, time.Now()
 		return nil
 	case errors.Is(err, auth.ErrWrong):
 		err = errWrong
@@ -109,6 +119,28 @@ func (s *session) Login(username, password string) error {
 	return err
 }
 
+// checkUser refuses somebody who could not log in again now. A program can keep its connection,
+// and whoever stole a password has to stop when it is another one, or the account suspended.
+func (s *session) checkUser() error {
+	if time.Since(s.checked) < s.checkEvery {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
+	defer cancel()
+	still, err := s.Options.Auth.Still(ctx, s.user)
+	if err != nil {
+		s.log.Error("looking up an account again failed", "account", s.user.Account, "error", err)
+		return errUnchecked
+	}
+	if !still {
+		s.user = auth.User{}
+		s.conn.HangUp()
+		return errLogin
+	}
+	s.checked = time.Now()
+	return nil
+}
+
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
 	encrypted := s.conn.TLS() != nil
 	if s.user.Account == 0 {
@@ -116,6 +148,9 @@ func (s *session) Mail(from string, o smtpserver.MailOptions) error {
 			return errEncrypt
 		}
 		return errLogin
+	}
+	if err := s.checkUser(); err != nil {
+		return err
 	}
 	protocol := "ESMTP"
 	if o.UTF8 {

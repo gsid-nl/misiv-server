@@ -5,6 +5,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -92,6 +93,19 @@ func TestRun(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Error("the other filter did not hear of it")
+	}
+
+	// The mail of an account goes after the account.
+	if err := s.RemoveAccount(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if _, _, _, err := s.Usage(ctx, account); errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the account that was removed is still in the database")
+		}
 	}
 	stop()
 	if err := <-stopped; err != nil {

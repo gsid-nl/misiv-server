@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/gsid-nl/misiv-server/internal/admin"
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
@@ -46,6 +47,7 @@ type Server struct {
 	Store   *store.Store
 	Hub     *changes.Hub
 	config  config.Config
+	version string
 	log     *slog.Logger
 	spooler *blob.Spooler
 	// auth is one for all protocols, so a login in one is known in the others.
@@ -72,6 +74,7 @@ var roles = []role{
 	{name: "submission", start: startSubmission, sends: true},
 	{name: "jmap", start: startJMAP},
 	{name: "imap", start: startIMAP},
+	{name: "admin", start: startAdmin},
 	{name: "delivery", start: startDelivery, sends: true},
 	{name: "worker", start: func(s *Server) (func(context.Context) error, error) {
 		other, err := s.filter()
@@ -219,19 +222,40 @@ func startDelivery(s *Server) (func(context.Context) error, error) {
 	}, nil
 }
 
-func startJMAP(s *Server) (func(context.Context) error, error) {
-	listener, err := net.Listen("tcp", s.config.JMAPListen)
+// forHTTP listens for HTTP on the address in a setting: with encryption, unless it is an address
+// of this machine only.
+func (s *Server) forHTTP(setting, address string, log *slog.Logger) (listener net.Listener, encryption *tls.Config, err error) {
+	if listener, err = net.Listen("tcp", address); err != nil {
+		return nil, nil, err
+	}
+	if loopback(listener) {
+		log.Info("only for this machine, so without encryption: put a reverse proxy in front of it for others", "address", listener.Addr().String())
+	} else if s.config.TLSCertificate == "" {
+		return nil, nil, errors.Join(fmt.Errorf("%w: set it, or make %s an address of this machine only, for a reverse proxy", errNoTLS, setting), listener.Close())
+	} else if encryption, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+		return nil, nil, errors.Join(err, listener.Close())
+	}
+	return listener, encryption, nil
+}
+
+func startAdmin(s *Server) (func(context.Context) error, error) {
+	if s.config.Hostname == "" {
+		return nil, errHostname
+	}
+	log := s.log.With("role", "admin")
+	listener, encryption, err := s.forHTTP("MISIV_ADMIN_LISTEN", s.config.AdminListen, log)
 	if err != nil {
 		return nil, err
 	}
+	handler := admin.New(admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Log: log})
+	return func(ctx context.Context) error { return serveHTTP(ctx, listener, encryption, handler, log) }, nil
+}
+
+func startJMAP(s *Server) (func(context.Context) error, error) {
 	log := s.log.With("role", "jmap")
-	var encryption *tls.Config
-	if loopback(listener) {
-		log.Info("only for this machine, so without encryption: put a reverse proxy in front of it", "address", listener.Addr().String())
-	} else if s.config.TLSCertificate == "" {
-		return nil, errors.Join(fmt.Errorf("%w: set it, or make MISIV_JMAP_LISTEN an address of this machine only, for a reverse proxy", errNoTLS), listener.Close())
-	} else if encryption, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
-		return nil, errors.Join(err, listener.Close())
+	listener, encryption, err := s.forHTTP("MISIV_JMAP_LISTEN", s.config.JMAPListen, log)
+	if err != nil {
+		return nil, err
 	}
 	handler := jmap.New(jmap.Options{
 		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
@@ -279,6 +303,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 		return err
 	}
 	defer s.Close()
+	s.version = version
 	if c.LessorMQURL != "" {
 		if c.Hostname == "" {
 			return errHostname
@@ -309,7 +334,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 		}
 	}
 	group, ctx := errgroup.WithContext(ctx)
-	group.Go(func() error { return serveHTTP(ctx, listener, s.handler()) })
+	group.Go(func() error { return serveHTTP(ctx, listener, nil, s.handler(), log) })
 	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers) })
 	for i, run := range runs {
 		group.Go(func() error {
@@ -344,8 +369,14 @@ func selectRoles(names []string) ([]role, error) {
 	return selected, nil
 }
 
-func serveHTTP(ctx context.Context, listener net.Listener, handler http.Handler) error {
-	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+// serveHTTP answers short requests until the context is done, with encryption when there is a
+// configuration for it.
+func serveHTTP(ctx context.Context, listener net.Listener, encryption *tls.Config, handler http.Handler, log *slog.Logger) error {
+	srv := &http.Server{
+		Handler: handler, TLSConfig: encryption.Clone(), ReadTimeout: time.Minute, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		// Mostly scanners that do not speak TLS.
+		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+	}
 	stopped := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
@@ -353,7 +384,13 @@ func serveHTTP(ctx context.Context, listener net.Listener, handler http.Handler)
 		defer cancel()
 		stopped <- srv.Shutdown(deadline)
 	}()
-	if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+	var err error
+	if encryption == nil {
+		err = srv.Serve(listener)
+	} else {
+		err = srv.ServeTLS(listener, "", "")
+	}
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return <-stopped

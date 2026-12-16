@@ -281,7 +281,7 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 		}()
 		for _, account := range accounts {
 			modseq, err := next(ctx, tx,
-				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", message.ref.Size, account)
+				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ? AND removed_at IS NULL", message.ref.Size, account)
 			if err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}

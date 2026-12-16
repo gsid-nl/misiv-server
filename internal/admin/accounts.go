@@ -1,0 +1,338 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package admin
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/store"
+)
+
+type account struct {
+	// ID is the number that the log of the server has for it.
+	ID          uint64    `json:"id"`
+	Address     string    `json:"address"`
+	Aliases     []string  `json:"aliases"`
+	Name        string    `json:"name"`
+	UsedBytes   int64     `json:"usedBytes"`
+	QuotaBytes  *int64    `json:"quotaBytes"`
+	HasPassword bool      `json:"hasPassword"`
+	Suspended   bool      `json:"suspended"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+func accountFrom(a store.Account) account {
+	out := account{a.ID, a.Address.String(), texts(a.Aliases), a.Name, a.Used, nil, a.HasPassword, a.Suspended, a.CreatedAt}
+	if a.Quota != 0 {
+		out.QuotaBytes = &a.Quota
+	}
+	return out
+}
+
+func texts(list []address.Address) []string {
+	out := make([]string, len(list))
+	for i, a := range list {
+		out[i] = a.String()
+	}
+	return out
+}
+
+func (h *handler) listAccounts(r *http.Request) (answer, error) {
+	limit, err := limitOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	name, err := domainWanted(r)
+	if err != nil {
+		return answer{}, err
+	}
+	var after uint64
+	if text := r.URL.Query().Get("after"); text != "" {
+		if after, err = strconv.ParseUint(text, 10, 64); err != nil {
+			return answer{}, invalid("after is what next was in the answer before")
+		}
+	}
+	list, err := h.Store.Accounts(r.Context(), name, after, limit+1)
+	if err != nil {
+		return answer{}, err
+	}
+	out := struct {
+		Accounts []account `json:"accounts"`
+		Next     *string   `json:"next"`
+	}{Accounts: []account{}}
+	if len(list) > limit {
+		list = list[:limit]
+		out.Next = new(strconv.FormatUint(list[limit-1].ID, 10))
+	}
+	for _, a := range list {
+		out.Accounts = append(out.Accounts, accountFrom(a))
+	}
+	return answer{http.StatusOK, out}, nil
+}
+
+// domainWanted gives the domain a list is limited to, or nothing.
+func domainWanted(r *http.Request) (string, error) {
+	name := r.URL.Query().Get("domain")
+	if name == "" {
+		return "", nil
+	}
+	return parseDomain(name)
+}
+
+func (h *handler) addAccount(r *http.Request) (answer, error) {
+	var in struct {
+		Address, Name string
+		Aliases       []string
+		Password      *string
+		QuotaBytes    *int64
+	}
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	a := store.NewAccount{Name: in.Name}
+	var err error
+	if a.Address, err = parseAddress(in.Address); err != nil {
+		return answer{}, err
+	}
+	for _, text := range in.Aliases {
+		alias, err := parseAddress(text)
+		if err != nil {
+			return answer{}, err
+		}
+		a.Aliases = append(a.Aliases, alias)
+	}
+	if err := checkName(in.Name); err != nil {
+		return answer{}, err
+	}
+	if a.Quota, err = quota(in.QuotaBytes); err != nil {
+		return answer{}, err
+	}
+	if a.PasswordHash, err = hash(in.Password); err != nil {
+		return answer{}, err
+	}
+	if _, err := h.Store.AddAccount(r.Context(), a); err != nil {
+		return answer{}, err
+	}
+	return h.account(r.Context(), a.Address, http.StatusCreated)
+}
+
+func checkName(name string) error {
+	if utf8.RuneCountInString(name) > 255 {
+		return invalid("the name has more than 255 characters")
+	}
+	return nil
+}
+
+// quota gives the number that the store has for a quota: 0 is no limit there, and here that is
+// null, so that nobody takes 0 for nothing at all.
+func quota(bytes *int64) (int64, error) {
+	if bytes == nil {
+		return 0, nil
+	}
+	if *bytes < 1 {
+		return 0, invalid("quotaBytes is at least 1, or null for no limit")
+	}
+	return *bytes, nil
+}
+
+// hash gives the hash of a password, which is empty for none.
+func hash(pw *string) (string, error) {
+	if pw == nil {
+		return "", nil
+	}
+	if err := password.Check(*pw); err != nil {
+		return "", invalid("%v", err)
+	}
+	return password.Hash(*pw), nil
+}
+
+func (h *handler) account(ctx context.Context, a address.Address, status int) (answer, error) {
+	found, err := h.Store.Account(ctx, a)
+	return answer{status, accountFrom(found)}, err
+}
+
+func (h *handler) showAccount(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	return h.account(r.Context(), a, http.StatusOK)
+}
+
+func (h *handler) changeAccount(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	var in struct {
+		Name       *string
+		Password   maybe[string]
+		QuotaBytes maybe[int64]
+		Suspended  *bool
+	}
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	u := store.AccountUpdate{Name: in.Name, Suspended: in.Suspended}
+	if in.Name != nil {
+		if err := checkName(*in.Name); err != nil {
+			return answer{}, err
+		}
+	}
+	if in.QuotaBytes.set {
+		n, err := quota(in.QuotaBytes.value)
+		if err != nil {
+			return answer{}, err
+		}
+		u.Quota = &n
+	}
+	if in.Password.set {
+		text, err := hash(in.Password.value)
+		if err != nil {
+			return answer{}, err
+		}
+		u.PasswordHash = &text
+	}
+	found, err := h.Store.Account(r.Context(), a)
+	if err != nil {
+		return answer{}, err
+	}
+	if err := h.Store.UpdateAccount(r.Context(), found.ID, u); err != nil {
+		return answer{}, err
+	}
+	return h.account(r.Context(), a, http.StatusOK)
+}
+
+func (h *handler) removeAccount(r *http.Request) (answer, error) {
+	found, err := h.byFirstAddress(r)
+	if err != nil {
+		return answer{}, err
+	}
+	return answer{status: http.StatusNoContent}, h.Store.RemoveAccount(r.Context(), found.ID)
+}
+
+// byFirstAddress gives the account in the path, which has to be named by its first address.
+func (h *handler) byFirstAddress(r *http.Request) (store.Account, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return store.Account{}, err
+	}
+	found, err := h.Store.Account(r.Context(), a)
+	if err == nil && found.Address != a {
+		// Who wants to be rid of an alias must not lose the mailbox.
+		err = &problem{http.StatusConflict, "alias", a.String() + " is an alias of the account " + found.Address.String()}
+	}
+	return found, err
+}
+
+func (h *handler) addAlias(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	var in struct{ Address string }
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	alias, err := parseAddress(in.Address)
+	if err != nil {
+		return answer{}, err
+	}
+	found, err := h.Store.Account(r.Context(), a)
+	if err != nil {
+		return answer{}, err
+	}
+	if err := h.Store.AddAddress(r.Context(), found.ID, alias); err != nil {
+		return answer{}, err
+	}
+	return h.account(r.Context(), a, http.StatusCreated)
+}
+
+func (h *handler) removeAlias(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	alias, err := parseAddress(r.PathValue("alias"))
+	if err != nil {
+		return answer{}, err
+	}
+	found, err := h.Store.Account(r.Context(), a)
+	if err != nil {
+		return answer{}, err
+	}
+	return answer{status: http.StatusNoContent}, h.Store.RemoveAddress(r.Context(), found.ID, alias)
+}
+
+type forwards struct {
+	Address string   `json:"address"`
+	To      []string `json:"to"`
+	// Keep: the account that has the address gets the mail too.
+	Keep bool `json:"keep"`
+}
+
+func (h *handler) listForwards(r *http.Request) (answer, error) {
+	name, err := domainWanted(r)
+	if err != nil {
+		return answer{}, err
+	}
+	list, err := h.Store.Forwards(r.Context(), name)
+	if err != nil {
+		return answer{}, err
+	}
+	out := []forwards{}
+	for _, f := range list {
+		out = append(out, forwards{f.Address.String(), texts(f.To), f.Keep})
+	}
+	return answer{http.StatusOK, map[string][]forwards{"forwards": out}}, nil
+}
+
+func (h *handler) showForwards(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	f, err := h.Store.Forwarding(r.Context(), a)
+	return answer{http.StatusOK, forwards{a.String(), texts(f.To), f.Keep}}, err
+}
+
+func (h *handler) setForwards(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	var in struct {
+		To   []string
+		Keep *bool
+	}
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	var to []address.Address
+	for _, text := range in.To {
+		one, err := address.ParseRemote(text)
+		if err != nil {
+			return answer{}, invalid("%v", err)
+		}
+		to = append(to, one)
+	}
+	if err := h.Store.SetForwards(r.Context(), a, to, in.Keep); err != nil {
+		return answer{}, err
+	}
+	return h.showForwards(r)
+}
+
+func (h *handler) removeForwards(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	return answer{status: http.StatusNoContent}, h.Store.RemoveForwards(r.Context(), a)
+}

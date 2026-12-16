@@ -352,9 +352,25 @@ type Forwarding struct {
 // Forwards gives the addresses that forward their mail, of one domain or of all when that is
 // empty.
 func (s *Store) Forwards(ctx context.Context, domain string) ([]Forwarding, error) {
+	return s.forwardings(ctx, "d.name = ? OR ? = ''", domain, domain)
+}
+
+// Forwarding gives to where one address forwards its mail, or ErrNotFound when it does not.
+func (s *Store) Forwarding(ctx context.Context, a address.Address) (Forwarding, error) {
+	list, err := s.forwardings(ctx, "d.name = ? AND a.local_part = ?", a.Domain, a.Local)
+	if err == nil && len(list) == 0 {
+		err = fmt.Errorf("forwards of %s: %w", a, ErrNotFound)
+	}
+	if err != nil {
+		return Forwarding{}, err
+	}
+	return list[0], nil
+}
+
+func (s *Store) forwardings(ctx context.Context, where string, args ...any) ([]Forwarding, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT a.local_part, d.name, a.account_id IS NOT NULL AND a.keep_mail = 1, f.destination
 		FROM forwards f JOIN addresses a ON a.domain_id = f.domain_id AND a.local_part = f.local_part JOIN domains d ON d.id = f.domain_id
-		WHERE d.name = ? OR ? = '' ORDER BY d.name, a.local_part, f.created_at, f.destination`, domain, domain)
+		WHERE `+where+` ORDER BY d.name, a.local_part, f.created_at, f.destination`, args...)
 	if err != nil {
 		return nil, err
 	}
