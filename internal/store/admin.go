@@ -52,6 +52,12 @@ func (s *Store) Domain(ctx context.Context, name string) (Domain, error) {
 	return list[0], nil
 }
 
+// HasDomain tells whether mail for a domain comes here, or for one below it.
+func (s *Store) HasDomain(ctx context.Context, name string) (has bool, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM domains WHERE name = ? OR name LIKE CONCAT('%.', ?))", name, name).Scan(&has)
+	return has, err
+}
+
 func (s *Store) domains(ctx context.Context, where string, args ...any) ([]Domain, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(IF(a.is_primary, c.used_bytes, 0)), 0),
 			COALESCE((SELECT CONCAT(p.local_part, '@', n.name) FROM addresses p JOIN domains n ON n.id = p.domain_id WHERE p.account_id = d.catch_all_account_id AND p.is_primary LIMIT 1), '')

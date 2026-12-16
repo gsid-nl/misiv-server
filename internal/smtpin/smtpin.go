@@ -44,6 +44,8 @@ type Options struct {
 	Checker *mailauth.Checker
 	// Listed asks blocklists about the address of a server. It is nil without any.
 	Listed func(context.Context, netip.Addr) []blocklist.Listing
+	// DomainsListed asks blocklists about the domains in a message. It is nil without any.
+	DomainsListed func(context.Context, []string) []blocklist.Listing
 	// Filter is another program that looks at every message, or nil. Then DNS is needed as well.
 	Filter *filter.Client
 	DNS    mailauth.Resolver

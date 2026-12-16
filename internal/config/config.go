@@ -78,8 +78,8 @@ type Config struct {
 	// Empty is none.
 	ACME string
 	// Blocklists are lists in DNS. Mail from a server on one of them is refused, and from one on
-	// JunkBlocklists it is spam.
-	Blocklists, JunkBlocklists []string
+	// JunkBlocklists it is spam. Mail with a domain in it that is on one of DomainBlocklists is too.
+	Blocklists, JunkBlocklists, DomainBlocklists []string
 	// FilterURL is another spam filter, which speaks the protocol of rspamd. Empty is none.
 	FilterURL, FilterPassword string
 	// MaxMessageBytes is the size of the largest message that is accepted.
@@ -125,6 +125,7 @@ const (
 	trustedARCSealers      = "MISIV_TRUSTED_ARC_SEALERS"
 	blocklists             = "MISIV_BLOCKLISTS"
 	junkBlocklists         = "MISIV_JUNK_BLOCKLISTS"
+	domainBlocklists       = "MISIV_DOMAIN_BLOCKLISTS"
 	filterURL              = "MISIV_FILTER_URL"
 	filterPassword         = "MISIV_FILTER_PASSWORD"
 	roles                  = "MISIV_ROLES"
@@ -161,6 +162,7 @@ var defaults = map[string]string{
 	maxMessageMB:           "50",
 	trustedARCSealers:      "",
 	blocklists:             "",
+	domainBlocklists:       "",
 	junkBlocklists:         "",
 	filterURL:              "",
 	filterPassword:         "",
@@ -312,7 +314,9 @@ func parse(values map[string]string) (Config, error) {
 	if err := c.LogLevel.UnmarshalText([]byte(values[logLevel])); err != nil {
 		return c, fmt.Errorf("%s: %q is not debug, info, warn or error", logLevel, values[logLevel])
 	}
-	for name, list := range map[string]*[]string{trustedARCSealers: &c.TrustedARCSealers, blocklists: &c.Blocklists, junkBlocklists: &c.JunkBlocklists} {
+	for name, list := range map[string]*[]string{
+		trustedARCSealers: &c.TrustedARCSealers, blocklists: &c.Blocklists, junkBlocklists: &c.JunkBlocklists, domainBlocklists: &c.DomainBlocklists,
+	} {
 		if *list, err = domains(values[name]); err != nil {
 			return c, fmt.Errorf("%s: %w", name, err)
 		}

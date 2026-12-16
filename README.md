@@ -95,6 +95,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_TRUSTED_ARC_SEALERS` | | domains of forwarders to believe, such as `google.com`, separated by commas: a message that fails DMARC because they forwarded it is accepted when they say it passed before (ARC) |
 | `MISIV_BLOCKLISTS` | | blocklists in DNS, such as `zen.spamhaus.org`, separated by commas: mail from a server on one of them is refused |
 | `MISIV_JUNK_BLOCKLISTS` | | the same, but the mail is accepted and goes to Junk |
+| `MISIV_DOMAIN_BLOCKLISTS` | | blocklists with domains, such as `dbl.spamhaus.org` and `multi.surbl.org`: mail from a domain on one of them, or with a link to it, goes to Junk |
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
 | `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `admin`, `delivery`, `worker`) |
@@ -171,7 +172,9 @@ Spam is recognised in three ways, while the sender is still on the line:
 
 - Blocklists in DNS know the servers that send it. None is asked until you set `MISIV_BLOCKLISTS`,
   because most lists have rules for who may use them. Spamhaus, for one, only answers when the
-  server has a DNS resolver of its own, and asks money of larger users.
+  server has a DNS resolver of its own, and asks money of larger users. Other lists know the domains
+  in spam: those of the sender and of the links. With `MISIV_DOMAIN_BLOCKLISTS` they are asked too,
+  and so they hear which domains are in the mail that comes in.
 - Every account has a filter of its own, which learns when somebody moves a message to Junk or
   back, in any mail program. People do not tell it what is right, so it takes mail that was read
   and stayed where it was as examples of that. It starts to work once ten messages were moved to

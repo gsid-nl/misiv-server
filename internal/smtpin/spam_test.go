@@ -62,6 +62,53 @@ func TestJunkBlocklist(t *testing.T) {
 	}
 }
 
+func TestDomainBlocklist(t *testing.T) {
+	var asked []string
+	lists := blocklist.New(testdns.Records{
+		"bad.example.dbl.example": {"127.0.1.2"}, "example.com.dbl.example": {"127.0.1.2"},
+	}, blocklist.Lists{Domains: []string{"dbl.example"}}, slog.New(slog.DiscardHandler))
+	var log strings.Builder
+	f := newFixture(t, func(o *Options) {
+		o.DomainsListed = func(ctx context.Context, names []string) []blocklist.Listing {
+			asked = names
+			return lists.LookDomains(ctx, names)
+		}
+		o.Log = slog.New(slog.NewTextHandler(&log, nil))
+	})
+	c := f.connect()
+	for _, test := range []struct {
+		content string
+		junk    bool
+		asked   string
+	}{
+		{hello, false, "example.org example.org"},
+		// This domain is here.
+		{"From: ada@example.org\r\n\r\nhttps://www.example.com/\r\n", false, "example.org example.org www.example.com"},
+		{"From: ada@example.org\r\n\r\nhttps://www.bad.example/\r\n", true, "example.org example.org www.bad.example"},
+		{"From: Ada <ada@mail.bad.example>\r\n\r\nHello\r\n", true, "example.org mail.bad.example"},
+		{"From: Ada <ada@example.org>\r\nReply-To: ada@BAD.example\r\n\r\nHello\r\n", true, "example.org example.org BAD.example"},
+	} {
+		in, junk := len(f.messages(f.ada, store.RoleInbox)), len(f.messages(f.ada, store.RoleJunk))
+		c.send(test.content, "250", "ada@example.com")
+		if test.junk {
+			junk++
+		} else {
+			in++
+		}
+		if i, j := len(f.messages(f.ada, store.RoleInbox)), len(f.messages(f.ada, store.RoleJunk)); i != in || j != junk {
+			t.Errorf("%q: %d in the inbox and %d in junk, want %d and %d", test.content, i, j, in, junk)
+		}
+		if got := strings.Join(asked, " "); got != test.asked {
+			t.Errorf("%q: asked %s", test.content, got)
+		}
+	}
+	f.stop()
+	<-f.stopped
+	if want := `junk="[blocklist dbl.example has bad.example]"`; !strings.Contains(log.String(), want) {
+		t.Errorf("the log does not say %s", want)
+	}
+}
+
 func TestOtherFilter(t *testing.T) {
 	var reply string
 	var asked *http.Request

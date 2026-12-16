@@ -1,7 +1,8 @@
 // Copyright 2026 GSID
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Package blocklist asks blocklists in DNS about the address of a server (RFC 5782).
+// Package blocklist asks blocklists in DNS about the address of a server, and about the domains in a
+// message (RFC 5782).
 package blocklist
 
 import (
@@ -10,10 +11,15 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/group"
 )
 
@@ -26,26 +32,35 @@ type Resolver interface {
 	LookupTXT(ctx context.Context, name string) ([]string, error)
 }
 
-// Listing is a list with the address on it.
+// Listing is a list with the address or the domain on it.
 type Listing struct {
 	List string
+	// Domain is the domain that is on it, or empty for an address.
+	Domain string
 	// Reason is what the list says about it, often a page to visit. It can be empty.
 	Reason string
 	// Refuse: mail from it is refused. Otherwise it is spam.
 	Refuse bool
 }
 
-// Checker asks the lists.
-type Checker struct {
-	dns          Resolver
-	refuse, junk []string
-	log          *slog.Logger
+// Lists are the names of the lists to ask.
+type Lists struct {
+	// Mail from a server on one of Refuse is refused, and from one on one of Junk it is spam.
+	Refuse, Junk []string
+	// Mail with a domain in it that is on one of Domains is spam.
+	Domains []string
 }
 
-// New makes a checker for two kinds of lists: mail from a server on one of the first is
-// refused, and from one on the others is spam.
-func New(dns Resolver, refuse, junk []string, log *slog.Logger) *Checker {
-	return &Checker{dns: dns, refuse: refuse, junk: junk, log: log}
+// Checker asks the lists.
+type Checker struct {
+	dns   Resolver
+	lists Lists
+	log   *slog.Logger
+}
+
+// New makes a checker.
+func New(dns Resolver, lists Lists, log *slog.Logger) *Checker {
+	return &Checker{dns: dns, lists: lists, log: log}
 }
 
 // Look gives the lists that an address is on. One that does not answer does not count.
@@ -54,35 +69,90 @@ func (c *Checker) Look(ctx context.Context, ip netip.Addr) []Listing {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
 		return nil
 	}
+	var questions []question
+	for i, list := range slices.Concat(c.lists.Refuse, c.lists.Junk) {
+		questions = append(questions, question{reversed(ip), Listing{List: list, Refuse: i < len(c.lists.Refuse)}})
+	}
+	return c.askAll(ctx, questions)
+}
+
+// maxDomains is how many domains of one message are looked up.
+const maxDomains = 30
+
+// LookDomains gives the lists that the domains of some names are on: the names of the servers in
+// links, and those in addresses. The lists know the name that somebody can register, and not
+// those below it, so only that is asked: for www.example.co.uk it is example.co.uk.
+func (c *Checker) LookDomains(ctx context.Context, names []string) []Listing {
+	var questions []question
+	var asked []string
+	for _, name := range names {
+		domain := registered(name)
+		if domain == "" || slices.Contains(asked, domain) {
+			continue
+		}
+		if asked = append(asked, domain); len(asked) > maxDomains {
+			break
+		}
+		for _, list := range c.lists.Domains {
+			questions = append(questions, question{domain + ".", Listing{List: list, Domain: domain}})
+		}
+	}
+	return c.askAll(ctx, questions)
+}
+
+// lenient also takes names that no server can have, such as a_b.example.com: DNS does, so they are
+// in links.
+var lenient = idna.New(idna.MapForLookup(), idna.StrictDomainName(false))
+
+// registered gives the part of a name that somebody registered, or nothing when there is none.
+func registered(name string) string {
+	name, err := lenient.ToASCII(strings.Trim(name, "."))
+	if err != nil {
+		return ""
+	}
+	// An IP address has no such part, and that is right: these lists are not for addresses.
+	domain, err := publicsuffix.EffectiveTLDPlusOne(name)
+	if err != nil {
+		return ""
+	}
+	// What it was made of can still be wrong.
+	if domain, err = address.Domain(domain); err != nil {
+		return ""
+	}
+	return domain
+}
+
+// question is what to ask a list: what goes before the name of the list, and the listing it
+// becomes.
+type question struct {
+	name string
+	Listing
+}
+
+// askAll asks at the same time, and gives those with an answer.
+func (c *Checker) askAll(ctx context.Context, questions []question) []Listing {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	found := make([]*Listing, len(c.refuse)+len(c.junk))
+	listed := make([]bool, len(questions))
 	var wait group.Group
-	for i := range found {
+	for i := range questions {
 		wait.Go(func() {
-			list, refuse := "", i < len(c.refuse)
-			if refuse {
-				list = c.refuse[i]
-			} else {
-				list = c.junk[i-len(c.refuse)]
-			}
-			if reason, listed := c.ask(ctx, ip, list); listed {
-				found[i] = &Listing{List: list, Reason: reason, Refuse: refuse}
-			}
+			q := &questions[i]
+			q.Reason, listed[i] = c.ask(ctx, *q)
 		})
 	}
 	wait.Wait()
 	var listings []Listing
-	for _, l := range found {
-		if l != nil {
-			listings = append(listings, *l)
+	for i, q := range questions {
+		if listed[i] {
+			listings = append(listings, q.Listing)
 		}
 	}
 	return listings
 }
 
-func (c *Checker) ask(ctx context.Context, ip netip.Addr, list string) (reason string, listed bool) {
-	name := reversed(ip) + list
+func (c *Checker) ask(ctx context.Context, q question) (reason string, listed bool) {
+	name, list := q.name+q.List, q.List
 	answers, err := c.dns.LookupNetIP(ctx, "ip4", name)
 	if err != nil {
 		if failed := (*net.DNSError)(nil); !errors.As(err, &failed) || !failed.IsNotFound {
@@ -99,6 +169,9 @@ func (c *Checker) ask(ctx context.Context, ip netip.Addr, list string) (reason s
 			// Spamhaus says so that it was asked in a way that it does not allow.
 			c.log.Warn("a blocklist refuses to answer: it wants its users to have a DNS resolver of their own, or an account", "list", list, "answer", a.String())
 			return "", false
+		case q.Domain != "" && b[2] == 1 && b[3] >= 100:
+			// So Spamhaus marks a domain of somebody honest, of which others abuse the site or the links.
+			// That is not enough to put every message with the domain in it with the spam.
 		default:
 			listed = true
 		}

@@ -31,6 +31,7 @@ MISIV_ROLES = smtp-in, imap,imap
 MISIV_LOG_LEVEL=warn
 MISIV_TRUSTED_ARC_SEALERS=Google.com, example.org
 MISIV_BLOCKLISTS=zen.spamhaus.org
+MISIV_DOMAIN_BLOCKLISTS=dbl.spamhaus.org,multi.surbl.org
 MISIV_HOSTNAME=mail.example.com
 MISIV_ACME=letsencrypt
 `)
@@ -48,8 +49,8 @@ MISIV_ACME=letsencrypt
 	if !slices.Equal(c.TrustedARCSealers, []string{"google.com", "example.org"}) {
 		t.Errorf("trusted sealers: %q", c.TrustedARCSealers)
 	}
-	if !slices.Equal(c.Blocklists, []string{"zen.spamhaus.org"}) || c.JunkBlocklists != nil {
-		t.Errorf("blocklists: %q and %q", c.Blocklists, c.JunkBlocklists)
+	if !slices.Equal(c.Blocklists, []string{"zen.spamhaus.org"}) || c.JunkBlocklists != nil || !slices.Equal(c.DomainBlocklists, []string{"dbl.spamhaus.org", "multi.surbl.org"}) {
+		t.Errorf("blocklists: %q, %q and %q", c.Blocklists, c.JunkBlocklists, c.DomainBlocklists)
 	}
 	if c.ACME != certs.LetsEncrypt {
 		t.Errorf("authority: %q", c.ACME)

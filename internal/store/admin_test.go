@@ -50,6 +50,15 @@ func TestDomains(t *testing.T) {
 		t.Errorf("a domain that is not there: %v", err)
 	}
 
+	if err := f.AddDomain(f.ctx, "mail.example.edu"); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"example.com": true, "example.edu": true, "www.example.com": false, "ample.com": false, "example.info": false} {
+		if has, err := f.HasDomain(f.ctx, name); err != nil || has != want {
+			t.Errorf("%s is here: %v, %v", name, has, err)
+		}
+	}
+
 	if err := f.RemoveDomain(f.ctx, "example.net"); !errors.Is(err, ErrInUse) {
 		t.Errorf("removing one with addresses: %v", err)
 	}

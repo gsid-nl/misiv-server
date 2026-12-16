@@ -18,6 +18,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -90,6 +91,12 @@ func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, re
 	for _, l := range s.sender.listings {
 		s.junk = append(s.junk, "blocklist "+l.List)
 	}
+	// What is spam already does not become more so.
+	if s.DomainsListed != nil && len(s.junk) == 0 {
+		if err := s.judgeDomains(ctx, incoming); err != nil {
+			return err
+		}
+	}
 	if s.Filter == nil {
 		return nil
 	}
@@ -125,6 +132,35 @@ func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, re
 		return say(errSpamLater)
 	case filter.Junk:
 		s.junk = append(s.junk, "filter")
+	}
+	return nil
+}
+
+// judgeDomains looks for the domains of the sender and of the links on blocklists.
+func (s *session) judgeDomains(ctx context.Context, incoming *blob.Spool) error {
+	parsed, err := message.Parse(incoming.Reader())
+	if err != nil {
+		return err
+	}
+	names := []string{s.from}
+	for _, a := range slices.Concat(parsed.From, parsed.ReplyTo) {
+		names = append(names, a.Email)
+	}
+	for i, name := range names {
+		names[i] = name[strings.LastIndexByte(name, '@')+1:]
+	}
+	links, err := parsed.Links(incoming.Reader())
+	if err != nil {
+		return err
+	}
+	for _, l := range s.DomainsListed(ctx, append(names, links...)) {
+		// People here write to each other about it, and every answer to a message from here can have a
+		// link to it.
+		if here, err := s.Store.HasDomain(ctx, l.Domain); err != nil {
+			return err
+		} else if !here {
+			s.junk = append(s.junk, "blocklist "+l.List+" has "+l.Domain)
+		}
 	}
 	return nil
 }

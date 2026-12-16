@@ -140,8 +140,13 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 		DNS:            net.DefaultResolver,
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
-	if lists := blocklist.New(net.DefaultResolver, s.config.Blocklists, s.config.JunkBlocklists, options.Log); len(s.config.Blocklists)+len(s.config.JunkBlocklists) > 0 {
-		options.Listed = lists.Look
+	lists := blocklist.Lists{Refuse: s.config.Blocklists, Junk: s.config.JunkBlocklists, Domains: s.config.DomainBlocklists}
+	checker := blocklist.New(net.DefaultResolver, lists, options.Log)
+	if len(lists.Refuse)+len(lists.Junk) > 0 {
+		options.Listed = checker.Look
+	}
+	if len(lists.Domains) > 0 {
+		options.DomainsListed = checker.LookDomains
 	}
 	var err error
 	if options.Filter, err = s.filter(); err != nil {
