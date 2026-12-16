@@ -134,3 +134,25 @@ func TestTeach(t *testing.T) {
 		}
 	}
 }
+
+// A job that crashes is done again, and the others go on.
+func TestCrash(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	runs := 0
+	var failures []string
+	repeat(ctx, time.Millisecond, time.Millisecond, func() error {
+		switch runs++; runs {
+		case 2:
+			panic("a bug")
+		case 3:
+			return errors.New("an error")
+		case 5:
+			stop()
+		}
+		return nil
+	}, func(err error) { failures = append(failures, err.Error()) })
+	if runs != 5 || len(failures) != 2 || !strings.HasPrefix(failures[0], "crash: a bug\n") || failures[1] != "an error" {
+		t.Errorf("%d runs with %q", runs, failures)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -152,23 +153,29 @@ func (d *deliverer) serve(to *destination) {
 			hangUp()
 		}
 		var outcomes []outcome
-		var err error
-		for try := 1; ; try++ {
-			reused := connection != nil
-			if !reused {
-				if connection, err = d.Connector.Connect(d.ctx, w.Domain); err != nil {
-					break
+		err := group.Try(func() (err error) {
+			for try := 1; ; try++ {
+				reused := connection != nil
+				if !reused {
+					if connection, err = d.Connector.Connect(d.ctx, w.Domain); err != nil {
+						return err
+					}
+				}
+				sent++
+				var answered bool
+				if outcomes, answered, err = d.send(connection, w); err != nil {
+					hangUp()
+				}
+				// The server closed the connection since the last message: no reason to wait.
+				if !reused || answered || !errors.Is(err, smtpout.ErrNotSent) || try > 1 {
+					return err
 				}
 			}
-			sent++
-			var answered bool
-			if outcomes, answered, err = d.send(connection, w); err != nil {
-				hangUp()
-			}
-			// The server closed the connection since the last message: no reason to wait.
-			if !reused || answered || !errors.Is(err, smtpout.ErrNotSent) || try > 1 {
-				break
-			}
+		})
+		if crash := (*group.Crash)(nil); errors.As(err, &crash) {
+			d.Log.Error("sending a message failed on this server, it is tried again", "id", w.Outgoing, "error", err)
+			hangUp()
+			outcomes = whole(w, ownFault, "")
 		}
 		if d.ctx.Err() != nil && err != nil {
 			d.putBack(w)

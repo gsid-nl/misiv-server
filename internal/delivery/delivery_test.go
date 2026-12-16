@@ -639,3 +639,112 @@ func TestWrap(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+// buggy is a Connector that crashes, as long as it is broken.
+type buggy struct {
+	Connector
+	broken atomic.Bool
+}
+
+func (b *buggy) Connect(ctx context.Context, domain string) (*mx.Connection, error) {
+	if b.broken.Load() && domain == "example.org" {
+		panic("a bug")
+	}
+	return b.Connector.Connect(ctx, domain)
+}
+
+// buggyBlobs is a blob store that crashes on one blob.
+type buggyBlobs struct {
+	blob.Store
+	broken atomic.Pointer[blob.ID]
+}
+
+func (b *buggyBlobs) Open(ctx context.Context, id blob.ID) (blob.File, error) {
+	if broken := b.broken.Load(); broken != nil && *broken == id {
+		panic("a bug")
+	}
+	return b.Store.Open(ctx, id)
+}
+
+// A crash in one delivery is a temporary failure of that one, and the others go on.
+func TestCrash(t *testing.T) {
+	f := newFixture(t)
+	var log safeBuffer
+	f.options.Log = slog.New(slog.NewTextHandler(&log, nil))
+	connector := &buggy{Connector: f.remote}
+	connector.broken.Store(true)
+	f.options.Connector = connector
+	disk, err := blob.NewDisk(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs := &buggyBlobs{Store: disk}
+	f.Store = store.New(f.db, blobs, changes.NewHub())
+	f.options.Store = f.Store
+	content := f.content("Subject: a message that is too much for it\r\n\r\n")
+	_, due, err := f.AddOutgoing(t.Context(), store.NewOutgoing{
+		Account: f.ada, Content: content, Sender: "ada@example.com", Recipients: []store.NewRecipient{{Address: address.Address{Local: "ada", Domain: "example.com"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.MovePendingBlobs(t.Context(), 1<<62); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := content.Ref()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs.broken.Store(&ref.ID)
+	f.queue.Add(t.Context(), due)
+	f.start()
+	f.send("bob@example.org", "bob@example.net", "grace@example.com")
+	f.eventually("every attempt", func() bool {
+		var tried int
+		f.db.QueryRow("SELECT COUNT(*) FROM deliveries WHERE attempts = 1").Scan(&tried)
+		_, out := f.queue.size()
+		return tried == 4 && out == 0
+	})
+	want := []string{"ada@example.com 0 451 4.3.0 ", "bob@example.org 0 451 4.3.0 ", "bob@example.net 1 250 ", "grace@example.com 1 250 "}
+	got := f.states()
+	for i, w := range want {
+		if i >= len(got) || !strings.HasPrefix(got[i], w) {
+			t.Errorf("got %q, expected %q", got, want)
+			break
+		}
+	}
+	if text := log.String(); strings.Count(text, "crash: ") != 2 || !strings.Contains(text, "a bug") {
+		t.Errorf("the log: %s", text)
+	}
+
+	// The next version of the server has no bug any more.
+	f.stop()
+	connector.broken.Store(false)
+	blobs.broken.Store(nil)
+	f.start()
+	f.hurry()
+	f.eventually("everything is done", f.finished)
+	for _, state := range f.states() {
+		if !strings.Contains(state, " 1 250 ") {
+			t.Errorf("after that: %q", state)
+		}
+	}
+}
+
+// safeBuffer is for a log that several goroutines write.
+type safeBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}

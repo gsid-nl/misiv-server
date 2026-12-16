@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/uidset"
 )
@@ -520,4 +521,29 @@ func TestReadOldMessages(t *testing.T) {
 	if found() != 1 {
 		t.Error("not found after it was read")
 	}
+
+	// One that crashes the server says which it is, so that the others can be read.
+	if _, err := f.db.Exec("UPDATE blobs SET content_version = 0, content = NULL"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec("DELETE FROM finished_work"); err != nil {
+		t.Fatal(err)
+	}
+	must(f.MovePendingBlobs(f.ctx, 1<<62))
+	disk := f.blobs
+	f.blobs = crashes{disk}
+	seen := map[blob.ID]bool{}
+	after = blob.ID{}
+	for range 2 {
+		var err error
+		var crash *group.Crash
+		if after, _, err = f.ReadOldMessages(f.ctx, after); !errors.As(err, &crash) {
+			t.Fatalf("a crash: %v", err)
+		}
+		seen[after] = true
+	}
+	if _, done, err := f.ReadOldMessages(f.ctx, after); !done || err != nil || len(seen) != 2 {
+		t.Errorf("after %d messages: %v, %v", len(seen), done, err)
+	}
+	f.blobs = disk
 }

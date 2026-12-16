@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
@@ -193,7 +195,14 @@ func (s *Store) ReadOldMessages(ctx context.Context, after blob.ID) (last blob.I
 		return after, false, err
 	}
 	for _, id := range ids {
-		if _, err := s.content(ctx, id, 0, nil); err != nil && !errors.Is(err, blob.ErrNotFound) {
+		err := group.Try(func() error {
+			_, err := s.content(ctx, id, 0, nil)
+			return err
+		})
+		if crash := (*group.Crash)(nil); errors.As(err, &crash) {
+			return id, false, fmt.Errorf("message %s: %w", id, err)
+		}
+		if err != nil && !errors.Is(err, blob.ErrNotFound) {
 			return after, false, err
 		}
 		after = id

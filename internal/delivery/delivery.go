@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
@@ -111,13 +112,13 @@ func Run(ctx context.Context, o Options) error {
 		slots: make(chan struct{}, o.AtOnce), local: make(chan struct{}, localAtOnce), results: make(chan result, o.AtOnce),
 		inHand: map[*item]struct{}{}, destinations: map[string]*destination{},
 	}
-	var group errgroup.Group
+	var tasks errgroup.Group
 	for range recorders {
-		group.Go(func() error { d.record(); return nil })
+		tasks.Go(func() error { d.record(); return nil })
 	}
 	others, stopOthers := context.WithCancel(work)
-	group.Go(func() error { repeat(others, lookForLost, d.addLost); return nil })
-	group.Go(func() error { repeat(others, queue.Lease/3, d.keep); return nil })
+	tasks.Go(func() error { d.repeat(others, lookForLost, d.addLost); return nil })
+	tasks.Go(func() error { d.repeat(others, queue.Lease/3, d.keep); return nil })
 
 	d.take(ctx)
 	timer := time.AfterFunc(stopTimeout, cancel)
@@ -125,14 +126,16 @@ func Run(ctx context.Context, o Options) error {
 	timer.Stop()
 	stopOthers()
 	close(d.results)
-	return group.Wait()
+	return tasks.Wait()
 }
 
-func repeat(ctx context.Context, pause time.Duration, job func()) {
+func (d *deliverer) repeat(ctx context.Context, pause time.Duration, job func()) {
 	ticker := time.NewTicker(pause)
 	defer ticker.Stop()
 	for {
-		job()
+		if err := group.Try(func() error { job(); return nil }); err != nil {
+			d.Log.Error("looking after the deliveries failed, it is tried again", "error", err)
+		}
 		select {
 		case <-ctx.Done():
 			return

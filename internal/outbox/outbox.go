@@ -22,6 +22,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -246,7 +247,7 @@ func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	// on at the same time.
 	hashed := func() error { return nil }
 	if spool := outgoing.Content; spool != nil && spool.Size() > 64<<10 {
-		var hashing sync.WaitGroup
+		var hashing group.Group
 		defer hashing.Wait()
 		var failed error
 		hashing.Go(func() { _, failed = spool.Ref() })

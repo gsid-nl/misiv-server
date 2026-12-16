@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/gsid-nl/misiv-server/internal/group"
 )
 
 // spoolMemory is how much of a message stays in memory; a larger one goes to a file.
@@ -80,7 +82,7 @@ func (s *Spool) Fill(size int64, fill func(io.Writer) error) error {
 	}
 	h := sha256.New()
 	hashed := make(chan error, 1)
-	go func() { hashed <- fill(h) }()
+	go func() { hashed <- group.Try(func() error { return fill(h) }) }()
 	if err := errors.Join(fill(s), <-hashed); err != nil {
 		return err
 	}

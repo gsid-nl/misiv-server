@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/group"
 )
 
 // Conn is what a protocol does with one connection.
@@ -87,7 +89,11 @@ func (s *Server) accept(ctx context.Context, listener net.Listener) error {
 		}
 		s.running.Go(func() {
 			defer s.remove(c, ip)
-			c.Serve(ctx)
+			// The protocols catch most themselves, to say goodbye.
+			if err := group.Try(func() error { c.Serve(ctx); return nil }); err != nil {
+				s.Log.Error("handling a connection failed", "ip", ip.String(), "error", err)
+				raw.Close()
+			}
 		})
 	}
 }

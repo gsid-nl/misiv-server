@@ -13,6 +13,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/db"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
@@ -114,7 +115,7 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 	data, small := m.content.Bytes()
 	if !small {
 		result := make(chan error, 1)
-		go func() { result <- s.blobs.Put(ctx, m.content) }()
+		go func() { result <- group.Try(func() error { return s.blobs.Put(ctx, m.content) }) }()
 		return func() error { return <-result }, nil
 	}
 	// Also when the blob was there already: a server that stopped in PutBlob leaves the row

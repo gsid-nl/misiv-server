@@ -15,6 +15,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/filter"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -34,12 +35,12 @@ const (
 	tellFor = 24 * time.Hour
 )
 
-// Run works until the context is done. A job that fails is logged and tried again later:
+// Run works until the context is done. A job that fails or crashes is logged and tried again later:
 // the server goes on receiving mail without it. other is a spam filter besides this server,
 // which hears what people say is spam, or nil.
 func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Logger) error {
-	var group errgroup.Group
-	group.Go(func() error {
+	var jobs errgroup.Group
+	jobs.Go(func() error {
 		// A message that is only here to be sent is gone within seconds. It is not worth a file,
 		// so only what was there the last time is moved.
 		last := uint64(0)
@@ -55,7 +56,7 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 		})
 		return nil
 	})
-	group.Go(func() error {
+	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			removed, err := s.RemoveUnusedBlobs(ctx)
 			if removed > 0 {
@@ -67,7 +68,7 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 		})
 		return nil
 	})
-	group.Go(func() error {
+	jobs.Go(func() error {
 		repeat(ctx, emptyPause, time.Minute, func() error {
 			for {
 				if worked, err := s.EmptyRemovedAccount(ctx); err != nil || !worked {
@@ -79,7 +80,7 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 		})
 		return nil
 	})
-	group.Go(func() error {
+	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			_, err := s.RemoveOldOutgoing(ctx, time.Now().Add(-keepOutgoing))
 			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx))
@@ -88,7 +89,7 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 		})
 		return nil
 	})
-	group.Go(func() error {
+	jobs.Go(func() error {
 		// All of them in a bit more than a day. A server that restarts often gets to every part
 		// as well, because it starts with another one.
 		part := byte(rand.N(256))
@@ -106,7 +107,7 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 		})
 		return nil
 	})
-	group.Go(func() error {
+	jobs.Go(func() error {
 		repeat(ctx, learnPause, time.Minute, func() error {
 			for {
 				if learned, err := s.Learn(ctx, other != nil); err != nil || !learned {
@@ -119,7 +120,7 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 		return nil
 	})
 	if other != nil {
-		group.Go(func() error {
+		jobs.Go(func() error {
 			repeat(ctx, learnPause, time.Minute, func() error {
 				for {
 					if told, err := s.TellLesson(ctx, func(l store.Lesson) error { return teach(ctx, other, l, log) }); err != nil || !told {
@@ -132,19 +133,19 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 			return nil
 		})
 	}
-	group.Go(func() error {
-		if err := readOldMessages(ctx, s, log); err != nil && ctx.Err() == nil {
+	jobs.Go(func() error {
+		if err := group.Try(func() error { return readOldMessages(ctx, s, log) }); err != nil && ctx.Err() == nil {
 			log.Error("reading older messages again for the search failed, until the next start they are not found by everything", "error", err)
 		}
 		return nil
 	})
-	return group.Wait()
+	return jobs.Wait()
 }
 
 // teach tells another filter that a message is spam, or that it is not. After a day it is too
 // late: what people said next would wait for it forever.
 func teach(ctx context.Context, other *filter.Client, l store.Lesson, log *slog.Logger) error {
-	err := other.Learn(ctx, l.Account, l.Spam, l.Content, l.Size)
+	err := group.Try(func() error { return other.Learn(ctx, l.Account, l.Spam, l.Content, l.Size) })
 	if err == nil || !errors.Is(err, filter.ErrNotLearned) && time.Since(l.At) < tellFor {
 		return err
 	}
@@ -162,7 +163,7 @@ func repeat(ctx context.Context, pause, pauseAfterError time.Duration, job func(
 			return
 		case <-timer.C:
 		}
-		if err := job(); err != nil && ctx.Err() == nil {
+		if err := group.Try(job); err != nil && ctx.Err() == nil {
 			failed(err)
 			timer.Reset(pauseAfterError)
 		} else {
@@ -184,6 +185,10 @@ func readOldMessages(ctx context.Context, s *store.Store, log *slog.Logger) erro
 	var after blob.ID
 	for start := time.Now(); ; {
 		last, done, err := s.ReadOldMessages(ctx, after)
+		if crash := (*group.Crash)(nil); errors.As(err, &crash) && last != after {
+			log.Error("an older message cannot be read, the search does not find all of it", "error", err)
+			err = nil
+		}
 		if err != nil {
 			return err
 		}

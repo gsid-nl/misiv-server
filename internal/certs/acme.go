@@ -20,6 +20,8 @@ import (
 
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/gsid-nl/misiv-server/internal/group"
 )
 
 // LetsEncrypt is the directory of Let's Encrypt.
@@ -167,8 +169,12 @@ func (i *Issuer) get(ctx context.Context, name string) (*tls.Certificate, error)
 	done := make(chan answer, 1)
 	go func() {
 		// The suite says that the client knows ECDSA, as everybody does.
-		c, err := i.manager.GetCertificate(&tls.ClientHelloInfo{ServerName: name, CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}})
-		done <- answer{c, err}
+		var a answer
+		a.err = group.Try(func() (err error) {
+			a.cert, err = i.manager.GetCertificate(&tls.ClientHelloInfo{ServerName: name, CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}})
+			return err
+		})
+		done <- a
 	}()
 	var a answer
 	select {

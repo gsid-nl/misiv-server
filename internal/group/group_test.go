@@ -4,6 +4,7 @@
 package group
 
 import (
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,4 +27,28 @@ func TestGroup(t *testing.T) {
 		}
 	}()
 	g.Wait()
+}
+
+func TestTry(t *testing.T) {
+	failed := errors.New("failed")
+	for _, want := range []error{nil, failed} {
+		if err := Try(func() error { return want }); err != want {
+			t.Errorf("got %v, want %v", err, want)
+		}
+	}
+	err := Try(func() error {
+		var g Group
+		g.Go(func() { deep() })
+		g.Wait()
+		return nil
+	})
+	var crash *Crash
+	if !errors.As(err, &crash) || !strings.Contains(err.Error(), "nil map") || !strings.Contains(string(crash.Stack), "group.deep") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func deep() {
+	var m map[string]int
+	m["a bug"] = 1
 }

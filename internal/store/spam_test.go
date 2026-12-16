@@ -14,6 +14,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/bayes"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/uidset"
 )
 
@@ -65,6 +66,20 @@ func (f *fixture) learnAll(tell bool) bayes.Counts {
 type unreadable struct{ blob.Store }
 
 func (unreadable) Open(context.Context, blob.ID) (blob.File, error) { return nil, errors.New("broken") }
+
+// crashes is a blob store with messages that nothing can read without a crash.
+type crashes struct{ blob.Store }
+
+type crashingFile struct{ blob.File }
+
+func (c crashes) Open(ctx context.Context, id blob.ID) (blob.File, error) {
+	f, err := c.Store.Open(ctx, id)
+	return crashingFile{f}, err
+}
+
+func (crashingFile) Read([]byte) (int, error) { panic("a bug") }
+
+func (crashingFile) ReadAt([]byte, int64) (int, error) { panic("a bug") }
 
 func TestLearnFromMoves(t *testing.T) {
 	f := newFixture(t)
@@ -143,7 +158,19 @@ func TestLearnFromMoves(t *testing.T) {
 	}
 	f.clock = f.clock.Add(25 * time.Hour)
 	expect("a day later", bayes.Counts{Ham: 2})
+
+	// One that crashes the filter would do that again, so the others do not wait for it.
 	f.blobs = disk
+	fifth, sixth := f.add(f.account, f.put(spamText(5)), f.inbox), f.add(f.account, f.put(spamText(6)), f.inbox)
+	move(fifth, junk)
+	move(sixth, junk)
+	f.blobs = crashes{disk}
+	var crash *group.Crash
+	if learned, err := f.Learn(f.ctx, false); !learned || !errors.As(err, &crash) {
+		t.Errorf("learned from one that crashes the filter: %t, %v", learned, err)
+	}
+	f.blobs = disk
+	expect("the next one", bayes.Counts{Spam: 1, Ham: 2})
 	f.check()
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
@@ -24,6 +25,19 @@ func (d *deliverer) deliverLocally(w *item) {
 		d.putBack(w)
 		return
 	}
+	var outcomes []outcome
+	if err := group.Try(func() error { outcomes = d.toMailboxes(w); return nil }); err != nil {
+		outcomes = whole(w, d.localReply(w, err), d.Hostname)
+	}
+	if d.ctx.Err() != nil {
+		d.putBack(w)
+		return
+	}
+	d.finish(w, outcomes, false)
+}
+
+// toMailboxes does that, and gives how it went for each recipient.
+func (d *deliverer) toMailboxes(w *item) []outcome {
 	outcomes := whole(w, smtpout.Reply{Code: 250, Enhanced: "2.0.0", Text: "Delivered"}, d.Hostname)
 	var route store.Route
 	var notify store.Notify
@@ -58,11 +72,7 @@ func (d *deliverer) deliverLocally(w *item) {
 			}
 		}
 	}
-	if d.ctx.Err() != nil {
-		d.putBack(w)
-		return
-	}
-	d.finish(w, outcomes, false)
+	return outcomes
 }
 
 func (d *deliverer) localReply(w *item, err error) smtpout.Reply {
@@ -77,8 +87,11 @@ func (d *deliverer) localReply(w *item, err error) smtpout.Reply {
 	if d.ctx.Err() == nil {
 		d.Log.Error("delivering to a mailbox failed, it is tried again", "id", w.Outgoing, "error", err)
 	}
-	return smtpout.Reply{Code: 451, Enhanced: "4.3.0", Text: "Temporary problem on this server"}
+	return ownFault
 }
+
+// ownFault is the reply when the reason is here.
+var ownFault = smtpout.Reply{Code: 451, Enhanced: "4.3.0", Text: "Temporary problem on this server"}
 
 func (d *deliverer) deliverTo(route store.Route, w *item, notify store.Notify) error {
 	content, err := d.open(w)

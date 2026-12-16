@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -105,8 +106,10 @@ func (d *deliverer) finish(w *item, outcomes []outcome, dsn bool) {
 		}
 	}
 	if len(report) > 0 && w.Sender != "" {
-		var err error
-		if attempt.Report, err = d.report(w, report, now); err != nil {
+		if err := group.Try(func() (err error) {
+			attempt.Report, err = d.report(w, report, now)
+			return err
+		}); err != nil {
 			d.Log.Error("writing a report to the sender failed", "id", w.Outgoing, "error", err)
 		}
 	}
@@ -155,18 +158,21 @@ func (d *deliverer) write(list []result) error {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), time.Minute)
 	defer cancel()
-	reports, err := d.Store.FinishAttempts(ctx, attempts)
-	if err != nil {
+	var reports []store.Due
+	if err := group.Try(func() (err error) {
+		reports, err = d.Store.FinishAttempts(ctx, attempts)
+		return err
+	}); err != nil {
 		return err
 	}
 	var finished []queue.Job
-	var group errgroup.Group
-	group.SetLimit(16)
+	var putBack errgroup.Group
+	putBack.SetLimit(16)
 	for _, r := range list {
 		if r.Next.IsZero() {
 			finished = append(finished, r.job)
 		} else {
-			group.Go(func() error { d.again(r.job, time.Until(r.Next)); return nil })
+			putBack.Go(func() error { d.again(r.job, time.Until(r.Next)); return nil })
 		}
 	}
 	if len(finished) > 0 {
@@ -177,7 +183,7 @@ func (d *deliverer) write(list []result) error {
 			d.Log.Warn("putting a report to a sender in LessorMQ failed, it goes later", "error", err)
 		}
 	}
-	group.Wait()
+	putBack.Wait()
 	for _, r := range list {
 		d.letGo(r)
 	}

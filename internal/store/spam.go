@@ -15,6 +15,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/bayes"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
@@ -90,6 +91,8 @@ type lesson struct {
 	hash          blob.ID
 	spam, example bool
 	created       time.Time
+	// crash is why nothing could be learned from it, or nil.
+	crash *group.Crash
 }
 
 // nextLesson gives the first one and locks it, so the next worker waits: they go in the order in
@@ -123,7 +126,7 @@ func (s *Store) Learn(ctx context.Context, tell bool) (learned bool, err error) 
 			return err
 		}
 		learned = true
-		if total, err = s.learn(ctx, tx, l); err != nil {
+		if total, err = s.learn(ctx, tx, &l); err != nil {
 			return fmt.Errorf("message %s: %w", l.hash, err)
 		}
 		if tell && !l.example {
@@ -134,6 +137,9 @@ func (s *Store) Learn(ctx context.Context, tell bool) (learned bool, err error) 
 	})
 	if err != nil || !learned {
 		return false, err
+	}
+	if l.crash != nil {
+		return true, fmt.Errorf("the filter skips message %s: %w", l.hash, l.crash)
 	}
 	// Not in the transaction, because this waits for whoever changes the account.
 	if total.Enough() {
@@ -148,7 +154,7 @@ func (s *Store) Learn(ctx context.Context, tell bool) (learned bool, err error) 
 }
 
 // learn counts the words of a message, and gives the totals after that.
-func (s *Store) learn(ctx context.Context, tx *sql.Tx, l lesson) (total bayes.Counts, err error) {
+func (s *Store) learn(ctx context.Context, tx *sql.Tx, l *lesson) (total bayes.Counts, err error) {
 	totals := func() (bayes.Counts, error) {
 		var c bayes.Counts
 		err := tx.QueryRowContext(ctx, "SELECT spam, ham FROM spam_words WHERE account_id = ? AND word = 0", l.account).Scan(&c.Spam, &c.Ham)
@@ -167,6 +173,11 @@ func (s *Store) learn(ctx context.Context, tx *sql.Tx, l lesson) (total bayes.Co
 		return totals()
 	}
 	words, err := s.words(ctx, l.hash)
+	if crash := (*group.Crash)(nil); errors.As(err, &crash) {
+		// It would do so again.
+		l.crash = crash
+		return totals()
+	}
 	// It was removed in the meantime, or it cannot be read. The others wait for this one, but not
 	// for ever.
 	if errors.Is(err, blob.ErrNotFound) || err != nil && s.now().Sub(l.created) > giveUpAfter {
@@ -215,11 +226,15 @@ func (s *Store) words(ctx context.Context, hash blob.ID) ([]uint64, error) {
 		return nil, err
 	}
 	defer file.Close()
-	m, err := message.Parse(io.NewSectionReader(file, 0, 1<<62))
-	if err != nil {
-		return nil, err
-	}
-	return bayes.Words(m, file)
+	var words []uint64
+	err = group.Try(func() error {
+		m, err := message.Parse(io.NewSectionReader(file, 0, 1<<62))
+		if err == nil {
+			words, err = bayes.Words(m, file)
+		}
+		return err
+	})
+	return words, err
 }
 
 // addExamples adds mail that is no spam to the lessons of an account that learned spam. People
