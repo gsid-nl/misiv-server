@@ -237,6 +237,17 @@ func oneLine(s string, limit int) string {
 	return b.String()
 }
 
+// Text gives a text part as it was written, so one of text/html with its tags. r has the bytes
+// of the whole message, and limit is how many of the part are read.
+func (p *Part) Text(r io.ReaderAt, limit int64) (string, error) {
+	raw, err := io.ReadAll(Decode(io.NewSectionReader(r, p.Start, min(p.End-p.Start, limit)), p.Encoding))
+	if err != nil {
+		return "", err
+	}
+	text, _ := DecodeText(raw, p.Charset())
+	return text, nil
+}
+
 // HTMLText gives the text of an HTML page, without what a browser does not show.
 func HTMLText(r io.Reader) string {
 	var b strings.Builder

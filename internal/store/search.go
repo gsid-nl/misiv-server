@@ -612,11 +612,10 @@ func (c *candidate) readText(b *strings.Builder, p *message.Part) error {
 	if err := c.open(); err != nil {
 		return err
 	}
-	raw, err := io.ReadAll(message.Decode(io.NewSectionReader(c.file, p.Start, min(p.End-p.Start, maxSearchedText)), p.Encoding))
+	text, err := p.Text(c.file, maxSearchedText)
 	if err != nil {
 		return err
 	}
-	text, _ := message.DecodeText(raw, p.Charset())
 	if p.Type == "text/html" {
 		text = message.HTMLText(strings.NewReader(text))
 	}
