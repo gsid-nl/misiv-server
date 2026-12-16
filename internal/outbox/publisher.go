@@ -28,14 +28,15 @@ const (
 // not get there is not lost: the role delivery looks for those in the database.
 type publisher struct {
 	queue   Queue
+	direct  Direct
 	log     *slog.Logger
 	due     chan store.Due
 	closed  chan struct{}
 	running sync.WaitGroup
 }
 
-func (p *publisher) start(queue Queue, log *slog.Logger) {
-	p.queue, p.log = queue, log
+func (p *publisher) start(queue Queue, direct Direct, log *slog.Logger) {
+	p.queue, p.direct, p.log = queue, direct, log
 	p.due, p.closed = make(chan store.Due, waiting), make(chan struct{})
 	for range publishers {
 		p.running.Go(p.run)
@@ -51,6 +52,9 @@ func (p *publisher) Close() {
 func (p *publisher) publish(due []store.Due) {
 	var timeout <-chan time.Time
 	for _, d := range due {
+		if p.direct != nil && time.Until(d.At) <= 0 && p.direct.Offer(d) {
+			continue
+		}
 		select {
 		case p.due <- d:
 			continue

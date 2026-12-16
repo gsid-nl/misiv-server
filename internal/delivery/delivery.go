@@ -47,6 +47,8 @@ const (
 	recordTogether = 100
 	// lookForLost is how often the database is asked for what the queue lost.
 	lookForLost = time.Minute
+	// readTogether is how large a new message is at most to read it together with others.
+	readTogether = 64 << 10
 )
 
 // Queue says which delivery to try when. See package queue.
@@ -71,6 +73,8 @@ type Options struct {
 	Connector Connector
 	// OneDestination: all mail goes to the same server, a relay.
 	OneDestination bool
+	// Direct has the deliveries of the other roles in this process. It can be nil.
+	Direct *Direct
 	// Outbox takes what addresses here forward to other servers.
 	Outbox  *outbox.Outbox
 	Spooler *blob.Spooler
@@ -83,7 +87,17 @@ type Options struct {
 // item is a delivery in hand.
 type item struct {
 	store.Delivery
-	job queue.Job
+	job job
+	// since is when it came in hand.
+	since time.Time
+	// content is the blob when it is there already; nil if it has to be read.
+	content []byte
+}
+
+// job is a delivery to try now. A direct one is not in the queue.
+type job struct {
+	queue.Job
+	direct bool
 }
 
 type deliverer struct {
@@ -120,7 +134,12 @@ func Run(ctx context.Context, o Options) error {
 	tasks.Go(func() error { d.repeat(others, lookForLost, d.addLost); return nil })
 	tasks.Go(func() error { d.repeat(others, queue.Lease/3, d.keep); return nil })
 
+	var taking sync.WaitGroup
+	if d.Direct != nil {
+		taking.Go(func() { d.takeDirect(ctx) })
+	}
 	d.take(ctx)
+	taking.Wait()
 	timer := time.AfterFunc(stopTimeout, cancel)
 	d.running.Wait()
 	timer.Stop()
@@ -146,6 +165,11 @@ func (d *deliverer) repeat(ctx context.Context, pause time.Duration, job func())
 
 // take gets deliveries from the queue as long as there is room for them.
 func (d *deliverer) take(ctx context.Context) {
+	most := 100
+	if d.Direct != nil {
+		// These slots are taken while this waits for the queue, also when there is nothing in it.
+		most = max(1, min(most, d.AtOnce/4))
+	}
 	failing := false
 	for ctx.Err() == nil {
 		// One free slot, and as many others as there are.
@@ -154,15 +178,7 @@ func (d *deliverer) take(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
-		free := 1
-		for more := true; more && free < 100; {
-			select {
-			case d.slots <- struct{}{}:
-				free++
-			default:
-				more = false
-			}
-		}
+		free := 1 + d.moreSlots(most-1)
 		used, err := d.takeSome(ctx, free)
 		for range free - used {
 			<-d.slots
@@ -182,6 +198,18 @@ func (d *deliverer) take(ctx context.Context) {
 	}
 }
 
+// moreSlots takes the slots that are free now, at most a number of them.
+func (d *deliverer) moreSlots(most int) int {
+	for n := range most {
+		select {
+		case d.slots <- struct{}{}:
+		default:
+			return n
+		}
+	}
+	return most
+}
+
 // takeSome takes at most limit deliveries and starts with them. It gives how many slots
 // they use.
 func (d *deliverer) takeSome(ctx context.Context, limit int) (int, error) {
@@ -190,29 +218,44 @@ func (d *deliverer) takeSome(ctx context.Context, limit int) (int, error) {
 		return 0, err
 	}
 	if ctx.Err() != nil {
-		for _, job := range jobs {
-			d.again(job, 0)
+		for _, taken := range jobs {
+			d.again(job{Job: taken}, 0)
 		}
 		return 0, nil
 	}
+	return d.begin(jobs, false)
+}
+
+// begin starts with deliveries that have a slot each. It gives how many slots they use.
+func (d *deliverer) begin(jobs []queue.Job, direct bool) (int, error) {
 	ids := make([]uint64, len(jobs))
 	for i, job := range jobs {
 		ids[i] = job.Delivery
 	}
 	deliveries, err := d.Store.Deliveries(d.ctx, ids)
 	if err != nil {
-		for _, job := range jobs {
-			d.again(job, 10*time.Second)
+		for _, taken := range jobs {
+			d.again(job{taken, direct}, 10*time.Second)
 		}
 		return 0, fmt.Errorf("reading deliveries: %w", err)
 	}
 	found := map[uint64]store.Delivery{}
+	var small []blob.ID
 	for _, delivery := range deliveries {
 		found[delivery.ID] = delivery
+		if delivery.Attempts == 0 && delivery.Size <= readTogether {
+			small = append(small, delivery.Blob)
+		}
 	}
-	var finished []queue.Job
+	content, err := d.Store.PendingContent(d.ctx, small)
+	if err != nil {
+		// Each of them is read later, by itself.
+		d.Log.Warn("reading messages together failed", "count", len(small), "error", err)
+	}
+	var finished []job
 	used := 0
-	for _, job := range jobs {
+	for _, taken := range jobs {
+		job := job{taken, direct}
 		delivery, ok := found[job.Delivery]
 		if !ok {
 			finished = append(finished, job)
@@ -222,7 +265,7 @@ func (d *deliverer) takeSome(ctx context.Context, limit int) (int, error) {
 			d.again(job, early)
 			continue
 		}
-		if d.start(&item{delivery, job}) {
+		if d.start(&item{delivery, job, time.Now(), content[delivery.Blob]}) {
 			used++
 		}
 	}
@@ -267,33 +310,62 @@ func (d *deliverer) release(w *item) {
 	d.running.Done()
 }
 
-func (d *deliverer) again(job queue.Job, after time.Duration) {
+// again leaves a delivery for later.
+func (d *deliverer) again(job job, after time.Duration) {
 	// Also when this server stops: then another one can go on at once.
-	if err := d.Queue.Again(context.WithoutCancel(d.ctx), job, after); err != nil {
+	ctx := context.WithoutCancel(d.ctx)
+	var err error
+	if job.direct {
+		err = d.Queue.Add(ctx, []store.Due{{Delivery: job.Delivery, At: time.Now().Add(after)}})
+	} else {
+		err = d.Queue.Again(ctx, job.Job, after)
+	}
+	if err != nil {
 		// Its time runs out, and then it comes back.
 		d.Log.Warn("putting a delivery back in LessorMQ failed", "delivery", job.Delivery, "error", err)
 	}
 }
 
-func (d *deliverer) done(jobs []queue.Job) {
-	if err := d.Queue.Done(context.WithoutCancel(d.ctx), jobs); err != nil {
+// done tells the queue which deliveries it can forget.
+func (d *deliverer) done(jobs []job) {
+	var queued []queue.Job
+	for _, job := range jobs {
+		if !job.direct {
+			queued = append(queued, job.Job)
+		}
+	}
+	if len(queued) == 0 {
+		return
+	}
+	if err := d.Queue.Done(context.WithoutCancel(d.ctx), queued); err != nil {
 		// It comes back, and the database says that there is nothing left to do.
-		d.Log.Warn("taking finished deliveries out of LessorMQ failed", "count", len(jobs), "error", err)
+		d.Log.Warn("taking finished deliveries out of LessorMQ failed", "count", len(queued), "error", err)
 	}
 }
 
+// keep says which deliveries this server is still busy with: to the queue, and to the database for
+// those that are not in the queue.
 func (d *deliverer) keep() {
 	d.mu.Lock()
 	jobs := make([]queue.Job, 0, len(d.inHand))
+	var direct []uint64
 	for w := range d.inHand {
-		jobs = append(jobs, w.job)
+		if !w.job.direct {
+			jobs = append(jobs, w.job.Job)
+		} else if time.Since(w.since) > directFor {
+			direct = append(direct, w.ID)
+		}
 	}
 	d.mu.Unlock()
-	if len(jobs) == 0 {
-		return
+	if len(jobs) > 0 {
+		if err := d.Queue.Keep(d.ctx, jobs); err != nil && d.ctx.Err() == nil {
+			d.Log.Warn("telling LessorMQ that this server is still busy failed", "error", err)
+		}
 	}
-	if err := d.Queue.Keep(d.ctx, jobs); err != nil && d.ctx.Err() == nil {
-		d.Log.Warn("telling LessorMQ that this server is still busy failed", "error", err)
+	if len(direct) > 0 {
+		if err := d.Store.KeepDeliveries(d.ctx, direct); err != nil && d.ctx.Err() == nil {
+			d.Log.Warn("writing down that this server is still busy with deliveries failed", "error", err)
+		}
 	}
 }
 
@@ -322,9 +394,14 @@ func (d *deliverer) message(w *item) smtpout.Message {
 
 // open gives the whole message.
 func (d *deliverer) open(w *item) (io.ReadCloser, error) {
-	file, err := d.Store.OpenKnownBlob(d.ctx, w.Blob)
-	if err != nil {
-		return nil, fmt.Errorf("blob %s: %w", w.Blob, err)
+	var file blob.File
+	if w.content != nil {
+		file = blob.Blob{ID: w.Blob, Data: w.content}.File()
+	} else {
+		var err error
+		if file, err = d.Store.OpenKnownBlob(d.ctx, w.Blob); err != nil {
+			return nil, fmt.Errorf("blob %s: %w", w.Blob, err)
+		}
 	}
 	if w.Offset > 0 {
 		if _, err := file.Seek(w.Offset, io.SeekStart); err != nil {

@@ -220,6 +220,30 @@ func (s *Store) OpenKnownBlob(ctx context.Context, id blob.ID) (blob.File, error
 	return s.blobs.Open(ctx, id)
 }
 
+// PendingContent gives the bytes of those of the blobs that are not in the blob store yet.
+func (s *Store) PendingContent(ctx context.Context, ids []blob.ID) (map[blob.ID][]byte, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(ids))
+	for i := range ids {
+		args[i] = ids[i][:]
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT hash, data FROM pending_blobs WHERE hash IN ("+marks(len(ids), "?")+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	content := make(map[blob.ID][]byte, len(ids))
+	return content, scanAll(rows, func() error {
+		var hash, data []byte
+		err := rows.Scan(&hash, &data)
+		if err == nil {
+			content[blob.ID(hash)] = data
+		}
+		return err
+	})
+}
+
 // OpenBlob opens a blob for an account: one of its messages, or something it uploaded. The
 // ID of a blob is no secret, so for any other it is ErrNotFound.
 func (s *Store) OpenBlob(ctx context.Context, account uint64, id blob.ID) (blob.File, error) {

@@ -6,6 +6,7 @@ package delivery
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -83,10 +84,18 @@ func (m *memory) Take(_ context.Context, limit int) ([]queue.Job, error) {
 	return nil, nil
 }
 
+// taken is for what can only be done with a job that came out of the queue.
+func (m *memory) taken(job queue.Job) {
+	if !m.out[job.Delivery] {
+		panic(fmt.Sprintf("delivery %d did not come from the queue", job.Delivery))
+	}
+}
+
 func (m *memory) Done(_ context.Context, jobs []queue.Job) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, job := range jobs {
+		m.taken(job)
 		delete(m.out, job.Delivery)
 	}
 	return nil
@@ -95,6 +104,7 @@ func (m *memory) Done(_ context.Context, jobs []queue.Job) error {
 func (m *memory) Again(_ context.Context, job queue.Job, after time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.taken(job)
 	delete(m.out, job.Delivery)
 	m.due[job.Delivery] = time.Now().Add(after)
 	return nil

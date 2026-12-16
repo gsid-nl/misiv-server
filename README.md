@@ -24,7 +24,8 @@ administrator or a control panel needs to do.
 - **Messages** on local disk, in S3 (MinIO, Garage, Ceph, AWS), or in WarrenFS, GSID's
   replicated file store (to be published).
 - **Queues** (outgoing delivery with retries and bounces, incoming processing) in
-  [LessorMQ](https://github.com/gsid-nl/lessormq).
+  [LessorMQ](https://github.com/gsid-nl/lessormq). The first attempt at a delivery does not wait
+  for it when the server that takes a message also delivers.
 - **Forwarding** to other servers that survives their checks: SRS for the envelope sender and
   ARC for the results of SPF, DKIM and DMARC.
 - **Spam and security:** SPF, DKIM, DMARC, ARC, blocklists and a per-user Bayes filter built in, plus

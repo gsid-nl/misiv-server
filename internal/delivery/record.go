@@ -12,7 +12,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/gsid-nl/misiv-server/internal/group"
-	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -165,7 +164,7 @@ func (d *deliverer) write(list []result) error {
 	}); err != nil {
 		return err
 	}
-	var finished []queue.Job
+	var finished []job
 	var putBack errgroup.Group
 	putBack.SetLimit(16)
 	for _, r := range list {

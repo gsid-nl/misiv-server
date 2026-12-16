@@ -294,7 +294,7 @@ func (s *Store) CancelSubmission(ctx context.Context, account, id uint64) error 
 		if _, err := tx.ExecContext(ctx, "UPDATE submissions SET canceled = 1, modseq = ? WHERE outgoing_id = ?", modseq, id); err != nil {
 			return err
 		}
-		return s.finishOutgoing(ctx, tx, id, hash)
+		return s.finishOutgoing(ctx, tx, []uint64{id}, map[uint64][]byte{id: hash})
 	})
 }
 

@@ -4,11 +4,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/x509"
 	"database/sql"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -307,18 +307,12 @@ type RecipientResult struct {
 // deliveries of the reports, for the queue. An attempt at a delivery that somebody else
 // finished meanwhile is left out.
 func (s *Store) FinishAttempts(ctx context.Context, attempts []Attempt) (due []Due, err error) {
-	// Always in the same order, so two of these never wait for each other.
-	attempts = slices.Clone(attempts)
-	slices.SortFunc(attempts, func(a, b Attempt) int {
-		if a.Outgoing != b.Outgoing {
-			return int(int64(a.Outgoing) - int64(b.Outgoing))
-		}
-		return int(int64(a.Delivery) - int64(b.Delivery))
-	})
-	reports := make([]*incoming, len(attempts))
+	list := make([]finishing, len(attempts))
+	ids := make([]uint64, len(attempts))
 	for i, a := range attempts {
+		list[i].Attempt, ids[i] = a, a.Outgoing
 		if a.Report != nil {
-			if reports[i], err = s.outgoingBlob(ctx, *a.Report); err != nil {
+			if list[i].report, err = s.outgoingBlob(ctx, *a.Report); err != nil {
 				return nil, err
 			}
 		}
@@ -326,13 +320,23 @@ func (s *Store) FinishAttempts(ctx context.Context, attempts []Attempt) (due []D
 	var changed map[uint64]uint64
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
 		due = nil
-		ids := make([]uint64, len(attempts))
-		for i, a := range attempts {
-			more, err := s.finishAttempt(ctx, tx, a, reports[i])
-			if err != nil {
-				return fmt.Errorf("delivery %d: %w", a.Delivery, err)
+		for rest := list; len(rest) > 0; {
+			// Two attempts at one delivery come one after the other: when the first finished it,
+			// the second is left out.
+			var now, after []finishing
+			seen := map[uint64]bool{}
+			for _, f := range rest {
+				if seen[f.Delivery] {
+					after = append(after, f)
+				} else {
+					seen[f.Delivery], now = true, append(now, f)
+				}
 			}
-			due, ids[i] = append(due, more...), a.Outgoing
+			more, err := s.finishTogether(ctx, tx, now)
+			if err != nil {
+				return err
+			}
+			due, rest = append(due, more...), after
 		}
 		changed, err = submissionsChanged(ctx, tx, ids)
 		return err
@@ -346,74 +350,168 @@ func (s *Store) FinishAttempts(ctx context.Context, attempts []Attempt) (due []D
 	return due, nil
 }
 
-func (s *Store) finishAttempt(ctx context.Context, tx *sql.Tx, a Attempt, report *incoming) ([]Due, error) {
-	// The lock makes the last of the deliveries of a message see that it is the last.
-	var hash []byte
-	if err := tx.QueryRowContext(ctx, "SELECT blob_hash FROM outgoing WHERE id = ? FOR UPDATE", a.Outgoing).Scan(&hash); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
+// finishing is an attempt to write down, with the blob of its report.
+type finishing struct {
+	Attempt
+	report *incoming
+}
+
+// finishTogether writes down attempts at different deliveries, with a few statements for all of
+// them.
+func (s *Store) finishTogether(ctx context.Context, tx *sql.Tx, list []finishing) ([]Due, error) {
+	outgoing, deliveries := make([]uint64, len(list)), make([]uint64, len(list))
+	for i, f := range list {
+		outgoing[i], deliveries[i] = f.Outgoing, f.Delivery
 	}
-	var next, check sql.NullTime
-	if !a.Next.IsZero() {
-		next = sql.NullTime{Time: a.Next.UTC().Truncate(time.Millisecond), Valid: true}
-		check = sql.NullTime{Time: next.Time.Add(checkAfter), Valid: true}
-	}
-	result, err := tx.ExecContext(ctx, "UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = ?, check_at = ? WHERE id = ? AND next_attempt_at IS NOT NULL",
-		next, check, a.Delivery)
+	// The locks make the last of the deliveries of a message see that it is the last. The order
+	// is always the same, so two of these never wait for each other.
+	rows, err := tx.QueryContext(ctx, "SELECT id, blob_hash FROM outgoing WHERE id IN ("+marks(len(list), "?")+") ORDER BY id FOR UPDATE", values(outgoing)...)
 	if err != nil {
 		return nil, err
 	}
-	if n, err := result.RowsAffected(); err != nil || n == 0 {
+	hashes := map[uint64][]byte{}
+	if err := scanAll(rows, func() error {
+		var id uint64
+		var hash []byte
+		err := rows.Scan(&id, &hash)
+		hashes[id] = hash
+		return err
+	}); err != nil {
 		return nil, err
 	}
-	for _, r := range a.Results {
-		if _, err := tx.ExecContext(ctx, "UPDATE recipients SET state = ?, reply = ?, server = ? WHERE id = ? AND delivery_id = ? AND state = 0",
-			r.State, cut(r.Reply, 1000), r.Server, r.Recipient, a.Delivery); err != nil {
+	rows, err = tx.QueryContext(ctx, "SELECT id FROM deliveries WHERE id IN ("+marks(len(list), "?")+") AND next_attempt_at IS NOT NULL ORDER BY id FOR UPDATE", values(deliveries)...)
+	if err != nil {
+		return nil, err
+	}
+	open := map[uint64]bool{}
+	if err := scanAll(rows, func() error {
+		var id uint64
+		err := rows.Scan(&id)
+		open[id] = true
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	list = slices.DeleteFunc(list, func(f finishing) bool { return !open[f.Delivery] })
+
+	var done, ended []uint64
+	var results []any
+	for _, f := range list {
+		for _, r := range f.Results {
+			results = append(results, r.Recipient, f.Delivery, r.State, cut(r.Reply, 1000), r.Server)
+		}
+		if f.Next.IsZero() {
+			done, ended = append(done, f.Delivery), append(ended, f.Outgoing)
+			continue
+		}
+		next := f.Next.UTC().Truncate(time.Millisecond)
+		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = ?, check_at = ? WHERE id = ?", next, next.Add(checkAfter), f.Delivery); err != nil {
+			return nil, fmt.Errorf("delivery %d: %w", f.Delivery, err)
+		}
+	}
+	if len(done) > 0 {
+		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = NULL, check_at = NULL WHERE id IN ("+marks(len(done), "?")+")",
+			values(done)...); err != nil {
+			return nil, err
+		}
+	}
+	const each = 5
+	for part := range slices.Chunk(results, 200*each) {
+		if _, err := tx.ExecContext(ctx, `UPDATE (SELECT ? AS id, ? AS delivery_id, ? AS state, ? AS reply, ? AS server`+strings.Repeat(" UNION ALL SELECT ?, ?, ?, ?, ?", len(part)/each-1)+`) n
+			STRAIGHT_JOIN recipients r ON r.id = n.id AND r.delivery_id = n.delivery_id
+			SET r.state = n.state, r.reply = n.reply, r.server = n.server WHERE r.state = 0`, part...); err != nil {
 			return nil, err
 		}
 	}
 	var due []Due
-	if a.Report != nil {
-		if _, due, err = s.addOutgoing(ctx, tx, *a.Report, report); err != nil {
-			return nil, fmt.Errorf("the report to the sender: %w", err)
+	for _, f := range list {
+		if f.Report == nil {
+			continue
 		}
+		_, more, err := s.addOutgoing(ctx, tx, *f.Report, f.report)
+		if err != nil {
+			return nil, fmt.Errorf("the report to the sender of delivery %d: %w", f.Delivery, err)
+		}
+		due = append(due, more...)
 	}
-	if next.Valid || hash == nil {
-		return due, nil
-	}
-	return due, s.finishOutgoing(ctx, tx, a.Outgoing, hash)
+	return due, s.finishOutgoing(ctx, tx, ended, hashes)
 }
 
-// finishOutgoing gives up the bytes of a message when nothing of it is left to do.
-func (s *Store) finishOutgoing(ctx context.Context, tx *sql.Tx, id uint64, hash []byte) error {
-	result, err := tx.ExecContext(ctx, `UPDATE outgoing SET finished_at = ?, blob_hash = NULL WHERE id = ?
-		AND NOT EXISTS (SELECT 1 FROM deliveries WHERE outgoing_id = ? AND next_attempt_at IS NOT NULL)`, s.now(), id, id)
+// finishOutgoing gives up the bytes of those of the messages of which nothing is left to do.
+// hashes has them by message. The transaction has locked the messages.
+func (s *Store) finishOutgoing(ctx context.Context, tx *sql.Tx, ids []uint64, hashes map[uint64][]byte) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT outgoing_id FROM deliveries WHERE outgoing_id IN ("+marks(len(ids), "?")+") AND next_attempt_at IS NOT NULL", values(ids)...)
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n == 0 {
+	busy := map[uint64]bool{}
+	if err := scanAll(rows, func() error {
+		var id uint64
+		err := rows.Scan(&id)
+		busy[id] = true
+		return err
+	}); err != nil {
 		return err
 	}
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id uint64) bool { return busy[id] || hashes[id] == nil })
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE outgoing SET finished_at = ?, blob_hash = NULL WHERE id IN ("+marks(len(ids), "?")+")",
+		append([]any{s.now()}, values(ids)...)...); err != nil {
+		return err
+	}
+	unused := make([][]byte, len(ids))
+	for i, id := range ids {
+		unused[i] = hashes[id]
+	}
+	slices.SortFunc(unused, bytes.Compare)
+	return s.letGo(ctx, tx, slices.CompactFunc(unused, bytes.Equal))
+}
+
+// letGo gives up blobs that were sent. They are in order, and different.
+func (s *Store) letGo(ctx context.Context, tx *sql.Tx, hashes [][]byte) error {
 	// Most messages are gone before their bytes were moved to the disk: then that is not
 	// needed any more. When check_after is not NULL, somebody stored the same bytes and is
 	// about to use them.
-	result, err = tx.ExecContext(ctx, `DELETE FROM blobs WHERE hash = ? AND check_after IS NULL
+	result, err := tx.ExecContext(ctx, "DELETE FROM blobs WHERE hash IN ("+marks(len(hashes), "?")+`) AND check_after IS NULL
 		AND EXISTS (SELECT 1 FROM pending_blobs WHERE pending_blobs.hash = blobs.hash)
-		AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.hash = blobs.hash)`+andUnused, hash)
+		AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.hash = blobs.hash)`+andUnused, values(hashes)...)
 	if db.IsReferenced(err) {
-		// Somebody else began to use them while this waited.
+		// Somebody else began to use one of them while this waited.
+		if len(hashes) == 1 {
+			return nil
+		}
+		for _, hash := range hashes {
+			if err := s.letGo(ctx, tx, [][]byte{hash}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n == 1 {
+	if n, err := result.RowsAffected(); err != nil || n == int64(len(hashes)) {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE blobs SET check_after = ? WHERE hash = ? AND check_after IS NULL", s.now().Add(blobGrace), hash)
+	_, err = tx.ExecContext(ctx, "UPDATE blobs SET check_after = ? WHERE hash IN ("+marks(len(hashes), "?")+") AND check_after IS NULL",
+		append([]any{s.now().Add(blobGrace)}, values(hashes)...)...)
 	return err
+}
+
+// KeepDeliveries tells that a server is still busy with deliveries, so they are not lost.
+func (s *Store) KeepDeliveries(ctx context.Context, ids []uint64) error {
+	for part := range slices.Chunk(ids, 500) {
+		if _, err := s.exec(ctx, "UPDATE deliveries SET check_at = ? WHERE id IN ("+marks(len(part), "?")+") AND next_attempt_at IS NOT NULL",
+			append([]any{s.now().Add(checkAfter)}, values(part)...)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // LostDeliveries gives deliveries that were due a while ago and are not finished, at most

@@ -162,8 +162,8 @@ N=${BENCH_N:-3000}
 # is slower the first time than it ever is again.
 WARM=${BENCH_WARM:-20000}
 "$TMP/load" -addr "$ADDR" -c 50 -n "$WARM" "${LOAD[@]}" >/dev/null
-"$TMP/load" -addr "$ADDR" -c 10 -n 600 -size 240000 "${LOAD[@]}" >/dev/null
-total=$((WARM + 600))
+"$TMP/load" -addr "$ADDR" -c 10 -n 1200 -size 240000 "${LOAD[@]}" >/dev/null
+total=$((WARM + 1200))
 while [ "$(delivered)" -lt "$total" ]; do sleep 0.1; done
 sleep 8 # until the worker moved them
 if [ -z "${BENCH_ONLY_MANY:-}" ]; then

@@ -57,13 +57,19 @@ type Queue interface {
 	Add(ctx context.Context, due []store.Due) error
 }
 
+// Direct takes deliveries that are due now, when this process can begin with them at once. When
+// it says false the queue gets them. See package delivery.
+type Direct interface{ Offer(store.Due) bool }
+
 // Options are what an Outbox needs.
 type Options struct {
 	Hostname string
 	Store    *store.Store
 	Queue    Queue
-	Spooler  *blob.Spooler
-	Log      *slog.Logger
+	// Direct can be nil.
+	Direct  Direct
+	Spooler *blob.Spooler
+	Log     *slog.Logger
 	// RecipientsPerHour is how many an account may send to: who stole a password sends as
 	// much as it can. 0 is no limit.
 	RecipientsPerHour int
@@ -104,7 +110,7 @@ type sent struct {
 // New makes an Outbox. Close it when nobody sends any more.
 func New(o Options) *Outbox {
 	b := &Outbox{Options: o, now: time.Now, keys: map[string]keys{}, sent: map[uint64]*sent{}, allowed: map[sender]time.Time{}, elsewhere: map[string]time.Time{}}
-	b.publisher.start(o.Queue, o.Log)
+	b.publisher.start(o.Queue, o.Direct, o.Log)
 	return b
 }
 

@@ -65,6 +65,8 @@ type Server struct {
 	// queue and outbox are nil on a server that does not send mail.
 	queue  *queue.Queue
 	outbox *outbox.Outbox
+	// direct is nil when the role delivery runs in another process.
+	direct *delivery.Direct
 	close  func() error
 }
 
@@ -289,7 +291,7 @@ func startDelivery(s *Server) (func(context.Context) error, error) {
 	}
 	return func(ctx context.Context) error {
 		return delivery.Run(ctx, delivery.Options{
-			Hostname: s.config.Hostname, Store: s.Store, Queue: s.queue, Connector: connector, OneDestination: connector.Relay != nil,
+			Hostname: s.config.Hostname, Store: s.Store, Queue: s.queue, Connector: connector, OneDestination: connector.Relay != nil, Direct: s.direct,
 			Outbox: s.outbox, Spooler: s.spooler, Log: log, AtOnce: s.config.DeliveriesAtOnce, PerDestination: s.config.ConnectionsPerDestination,
 		})
 	}, nil
@@ -424,9 +426,14 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 			return errHostname
 		}
 		s.queue = queue.New(c.LessorMQURL, c.LessorMQKey, log)
-		s.outbox = outbox.New(outbox.Options{
+		options := outbox.Options{
 			Hostname: c.Hostname, Store: s.Store, Queue: s.queue, Spooler: s.spooler, Log: log, RecipientsPerHour: c.RecipientsPerHour,
-		})
+		}
+		if slices.ContainsFunc(selected, func(r role) bool { return r.name == "delivery" }) {
+			s.direct = delivery.NewDirect()
+			options.Direct = s.direct
+		}
+		s.outbox = outbox.New(options)
 		defer s.outbox.Close()
 	} else if i := slices.IndexFunc(selected, func(r role) bool { return r.sends }); i >= 0 {
 		if len(c.Roles) > 0 {

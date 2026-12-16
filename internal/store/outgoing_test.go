@@ -4,6 +4,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -143,6 +144,89 @@ func TestOutgoing(t *testing.T) {
 	}
 }
 
+// Everything that can end at the same time, written down together.
+func TestFinishMany(t *testing.T) {
+	f := newFixture(t)
+	send := func(text string, recipients ...string) (blob.ID, []Delivery) {
+		ref, _ := f.spool(text).Ref()
+		_, ids := f.send(NewOutgoing{Content: f.spool(text), Sender: "ada@example.com", Recipients: to(recipients...)})
+		return ref.ID, f.deliveries(ids...)
+	}
+	refOne, one := send("one", "a@one.example", "b@one.example", "c@one.example")
+	refSame, same := send("same", "a@same.example")
+	_, again := send("same", "a@again.example")
+	refHalf, half := send("half", "a@half.example", "b@later.example")
+	refKept, kept := send("in a mailbox too", "a@kept.example")
+	f.add(f.account, f.put("in a mailbox too"), f.inbox)
+	refTwice, twice := send("twice", "a@twice.example", "b@twice.example")
+	_, before := send("finished before", "a@before.example")
+	f.finish(all(before[0], Delivered, "250 the first time"))
+
+	next := f.clock.Add(time.Minute)
+	mixed := all(one[0], Delivered, "250 for a")
+	mixed.Results[1].State, mixed.Results[1].Reply = Failed, "550 for b"
+	mixed.Results[2].Reply, mixed.Results[2].Server = "250 for c", "mx2.one.example"
+	mixed.Report = &NewOutgoing{Content: f.spool("not delivered"), Recipients: to("ada@example.com")}
+	waits := all(half[1], Waiting, "451 later")
+	waits.Next = next
+	// The same delivery three times: one recipient has it after the first, the other after the
+	// second, and then there is nothing left for the third.
+	first, second, third := all(twice[0], Waiting, "451 first"), all(twice[0], Delivered, "250 second"), all(twice[0], Failed, "550 third")
+	first.Results[0].State, first.Next = Delivered, next
+	late := all(before[0], Failed, "550 the second time")
+	late.Report = &NewOutgoing{Content: f.spool("a report that must not go"), Recipients: to("ada@example.com")}
+	unknown := Attempt{Delivery: 1 << 40, Outgoing: 1 << 40, Results: []RecipientResult{{Recipient: 1 << 40, State: Delivered}}}
+	due := f.finish(first, mixed, late, waits, second, all(same[0], Delivered, "250 same"), unknown, all(kept[0], Delivered, "250 kept"), third,
+		all(half[0], Delivered, "250 half"), all(again[0], Delivered, "250 again"))
+	if len(due) != 1 {
+		t.Errorf("%d deliveries of reports, expected one", len(due))
+	}
+
+	rows, err := f.db.Query("SELECT CONCAT_WS(' ', r.address, r.state, r.reply, r.server, d.attempts, d.next_attempt_at IS NULL, o.finished_at IS NULL) FROM recipients r " +
+		"JOIN deliveries d ON d.id = r.delivery_id JOIN outgoing o ON o.id = d.outgoing_id ORDER BY r.id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := scanAll(rows, func() error {
+		var line string
+		err := rows.Scan(&line)
+		got = append(got, line)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"a@one.example 1 250 for a mx.one.example 1 1 0",
+		"b@one.example 2 550 for b mx.one.example 1 1 0",
+		"c@one.example 1 250 for c mx2.one.example 1 1 0",
+		"a@same.example 1 250 same mx.same.example 1 1 0",
+		"a@again.example 1 250 again mx.again.example 1 1 0",
+		"a@half.example 1 250 half mx.half.example 1 1 1",
+		"b@later.example 0 451 later mx.later.example 1 0 1",
+		"a@kept.example 1 250 kept mx.kept.example 1 1 0",
+		"a@twice.example 1 451 first mx.twice.example 2 1 0",
+		"b@twice.example 1 250 second mx.twice.example 2 1 0",
+		"a@before.example 1 250 the first time mx.before.example 1 1 0",
+		"ada@example.com 0   0 0 1",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got\n%s\nexpected\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	for name, c := range map[string]struct {
+		id             blob.ID
+		there, checked bool
+	}{"one": {refOne, false, false}, "same": {refSame, false, false}, "half": {refHalf, true, false}, "kept": {refKept, true, true}, "twice": {refTwice, false, false}} {
+		if there, checked := f.blobRow(c.id); there != c.there || checked != c.checked {
+			t.Errorf("the bytes of %s: there %v, checked later %v", name, there, checked)
+		}
+	}
+	f.finish(second)
+	if list := f.deliveries(half[1].ID); len(list) != 1 || !list[0].NextAttemptAt.Equal(next) {
+		t.Errorf("got %+v", list)
+	}
+}
+
 // The bytes of a message that somebody still has must stay.
 func TestOutgoingKeepsBytes(t *testing.T) {
 	f := newFixture(t)
@@ -185,6 +269,27 @@ func TestOutgoingKeepsBytes(t *testing.T) {
 	}
 }
 
+func TestPendingContent(t *testing.T) {
+	f := newFixture(t)
+	send := func(text string) blob.Ref {
+		ref, _ := f.spool(text).Ref()
+		f.send(NewOutgoing{Content: f.spool(text), Recipients: to("a@example.org")})
+		return ref
+	}
+	moved := send("moved")
+	if _, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil {
+		t.Fatal(err)
+	}
+	one, two, other := send("one"), send("two"), send("not asked for")
+	got, err := f.PendingContent(f.ctx, []blob.ID{one.ID, moved.ID, two.ID, one.ID})
+	if err != nil || len(got) != 2 || string(got[one.ID]) != "one" || string(got[two.ID]) != "two" {
+		t.Errorf("got %q and %v, not expected %s", got, err, other.ID)
+	}
+	if got, err := f.PendingContent(f.ctx, nil); err != nil || len(got) != 0 {
+		t.Errorf("of nothing: %v and %v", got, err)
+	}
+}
+
 func TestLostDeliveries(t *testing.T) {
 	f := newFixture(t)
 	_, ids := f.send(NewOutgoing{Content: f.spool("a"), Recipients: to("a@example.org")})
@@ -215,6 +320,26 @@ func TestLostDeliveries(t *testing.T) {
 	f.clock = f.clock.Add(time.Hour)
 	if got := lost(); !slices.Equal(got, later) {
 		t.Errorf("got %v, expected %v", got, later)
+	}
+}
+
+// What a server is busy with is not lost, and what is finished stays so.
+func TestKeepDeliveries(t *testing.T) {
+	f := newFixture(t)
+	_, ids := f.send(NewOutgoing{Content: f.spool("a"), Recipients: to("a@one.example", "a@two.example", "a@three.example")})
+	f.finish(all(f.deliveries(ids[2])[0], Delivered, ""))
+	f.clock = f.clock.Add(checkAfter - time.Second)
+	if err := f.KeepDeliveries(f.ctx, []uint64{ids[0], ids[2]}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		after time.Duration
+		want  uint64
+	}{{time.Second, ids[1]}, {checkAfter - time.Second, ids[0]}} {
+		f.clock = f.clock.Add(step.after)
+		if due, err := f.LostDeliveries(f.ctx, 10); err != nil || len(due) != 1 || due[0].Delivery != step.want {
+			t.Errorf("got %v and %v, expected %d", due, err, step.want)
+		}
 	}
 }
 
@@ -273,6 +398,37 @@ func TestDKIMKeys(t *testing.T) {
 	key.Domain = "example.org"
 	if err := f.AddDKIMKey(f.ctx, key, true); !errors.Is(err, ErrNotFound) {
 		t.Error("for another domain:", err)
+	}
+}
+
+// Somebody begins to use the bytes of a message at the moment that they are given up: those
+// stay, and the others of the group go.
+func TestFinishWhileUsed(t *testing.T) {
+	f := newFixture(t)
+	var refs []blob.Ref
+	var attempts []Attempt
+	for _, text := range []string{"a", "b", "c"} {
+		ref, _ := f.spool(text).Ref()
+		_, ids := f.send(NewOutgoing{Content: f.spool(text), Recipients: to("a@example.org")})
+		refs, attempts = append(refs, ref), append(attempts, all(f.deliveries(ids...)[0], Delivered, "250 ok"))
+	}
+	// The database looks at them in this order, and knows the others are free when it comes to
+	// the last.
+	slices.SortFunc(refs, func(a, b blob.Ref) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+	tx, err := f.db.BeginTx(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("INSERT INTO outgoing (blob_hash, size, header, sender, created_at, send_at) VALUES (?, 1, '', '', ?, ?)", refs[2].ID[:], f.clock, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(300*time.Millisecond, func() { tx.Commit() })
+	f.finish(attempts...)
+	for i, want := range []bool{false, false, true} {
+		if there, _ := f.blobRow(refs[i].ID); there != want {
+			t.Errorf("the bytes of blob %d: there %v", i, there)
+		}
 	}
 }
 
