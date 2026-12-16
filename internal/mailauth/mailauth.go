@@ -17,6 +17,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"github.com/gsid-nl/misiv-server/internal/arc"
+	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/spf"
 )
@@ -125,7 +126,7 @@ func (c *Checker) Check(ctx context.Context, m Message) (Result, error) {
 
 	// Most of the time goes to waiting for DNS, so what can be asked at the same time is.
 	var r Result
-	var wait group
+	var wait group.Group
 	wait.Go(func() { r.SPF = c.spf(ctx, m) })
 	author, authorErr := asciiDomain(m.Author[strings.LastIndexByte(m.Author, '@')+1:])
 	records := finder{ctx: ctx, dns: c.dns, known: map[string]found{}}

@@ -14,7 +14,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
-	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -114,7 +113,6 @@ func serve(t *testing.T, login bool, change func(*server)) *fake {
 			}
 			return &session{f: f, c: c}
 		},
-		open: map[*Conn]struct{}{}, perIP: map[netip.Prefix]int{},
 		commandTimeout: 10 * time.Second, messageTimeout: 10 * time.Second, stopTimeout: 5 * time.Second,
 	}
 	if change != nil {
@@ -269,13 +267,12 @@ func TestContentAgainstSimple(t *testing.T) {
 			theirs.Close()
 		}()
 		c := &Conn{server: &server{Options: Options{MaxMessageBytes: 1000}, commandTimeout: time.Minute}, raw: ours, conn: ours, until: time.Now().Add(time.Minute)}
-		c.in.buffer = c.in.small[:]
 		var got bytes.Buffer
 		if err := (&Content{c: c, before: [2]byte{'\r', '\n'}}).read(&got); err != nil {
 			t.Fatalf("%q: %v", in, err)
 		}
 		left, _ := io.ReadAll(ours)
-		if left := string(c.in.unread()) + string(left); got.String() != text || left != rest {
+		if left := string(c.in.Unread()) + string(left); got.String() != text || left != rest {
 			t.Fatalf("%q: got %q and then %q, want %q and %q", in, got.String(), left, text, rest)
 		}
 	}
@@ -464,14 +461,6 @@ func TestStop(t *testing.T) {
 	}
 }
 
-func TestNetwork(t *testing.T) {
-	for in, want := range map[string]string{"192.0.2.1": "192.0.2.1/32", "2001:db8:1:2:3:4:5:6": "2001:db8:1:2::/64"} {
-		if got := network(netip.MustParseAddr(in)).String(); got != want {
-			t.Errorf("%s: got %s, want %s", in, got, want)
-		}
-	}
-}
-
 // A message of 1 MB with lines as in a file in base64.
 func BenchmarkContent(b *testing.B) {
 	message := append(bytes.Repeat([]byte(strings.Repeat("x", 76)+"\r\n"), 13_443), ".\r\n"...)
@@ -479,12 +468,11 @@ func BenchmarkContent(b *testing.B) {
 	for b.Loop() {
 		r := &fromMemory{data: message}
 		c := &Conn{server: &server{Options: Options{MaxMessageBytes: 1 << 30}, commandTimeout: time.Minute}, raw: r, conn: r, until: time.Now().Add(time.Minute)}
-		c.in.buffer = c.in.small[:]
-		c.in.grow()
+		c.in.Grow()
 		if err := (&Content{c: c, before: [2]byte{'\r', '\n'}}).CopyTo(io.Discard); err != nil {
 			b.Fatal(err)
 		}
-		c.in.shrink()
+		c.in.Shrink()
 	}
 }
 

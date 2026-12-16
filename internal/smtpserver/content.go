@@ -52,7 +52,7 @@ func (m *Content) CopyTo(w io.Writer) error {
 // read passes the content on as it came in.
 func (m *Content) read(w io.Writer) error {
 	for !m.done {
-		unread := m.c.in.unread()
+		unread := m.c.in.Unread()
 		var text []byte
 		var used int
 		if m.chunked {
@@ -71,7 +71,7 @@ func (m *Content) read(w io.Writer) error {
 		} else {
 			text, used = m.text(unread)
 		}
-		m.c.in.skip(used)
+		m.c.in.Skip(used)
 		if err := m.check(text); err != nil {
 			return err
 		}
@@ -192,7 +192,7 @@ func (m *Content) nextChunk() error {
 func (m *Content) discard() error {
 	m.last = true
 	for !m.done {
-		unread := m.c.in.unread()
+		unread := m.c.in.Unread()
 		used := int(min(int64(len(unread)), m.left))
 		text := unread[:used]
 		if m.chunked {
@@ -201,7 +201,7 @@ func (m *Content) discard() error {
 		} else {
 			text, used = m.text(unread)
 		}
-		m.c.in.skip(used)
+		m.c.in.Skip(used)
 		if used == len(text) && !m.done {
 			if err := m.c.more(); err != nil {
 				return err
@@ -268,7 +268,7 @@ func (c *Conn) chunk(rest string) error {
 // receive has the session take the content, and answers for the whole message.
 func (c *Conn) receive(m *Content) error {
 	c.until = time.Now().Add(c.server.messageTimeout)
-	c.in.grow()
+	c.in.Grow()
 	id, err := c.session.Data(m)
 	if c.again == nil {
 		if discarded := m.discard(); discarded != nil {
@@ -276,7 +276,7 @@ func (c *Conn) receive(m *Content) error {
 		}
 	}
 	c.until = time.Time{}
-	c.in.shrink()
+	c.in.Shrink()
 	c.reset()
 	switch {
 	case c.again != nil:

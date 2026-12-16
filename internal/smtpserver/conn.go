@@ -20,6 +20,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/gsid-nl/misiv-server/internal/netserver"
 )
 
 const (
@@ -68,7 +70,7 @@ type Conn struct {
 	// auth is the session, when people can log in.
 	auth Authenticator
 
-	in  input
+	in  netserver.Input
 	out []byte
 
 	helo     string
@@ -105,7 +107,8 @@ func (c *Conn) TLS() *tls.ConnectionState { return c.tls }
 // HangUp closes the connection after the answer to this command.
 func (c *Conn) HangUp() { c.hangUp = true }
 
-func (c *Conn) serve(ctx context.Context) {
+// Serve runs the connection until it ends.
+func (c *Conn) Serve(ctx context.Context) {
 	defer c.raw.Close()
 	defer func() {
 		if p := recover(); p != nil {
@@ -201,10 +204,10 @@ func (c *Conn) next() (string, error) {
 // readLine reads a line without its end, which can be a bare LF: no message depends on it.
 func (c *Conn) readLine() (string, error) {
 	for seen := 0; ; {
-		unread := c.in.unread()
+		unread := c.in.Unread()
 		if i := bytes.IndexByte(unread[seen:], '\n'); i >= 0 {
 			line := string(bytes.TrimSuffix(unread[:seen+i], []byte("\r")))
-			c.in.skip(seen + i + 1)
+			c.in.Skip(seen + i + 1)
 			return line, nil
 		}
 		if seen = len(unread); seen > maxCommand {
@@ -237,7 +240,7 @@ func (c *Conn) receiveMore() error {
 		c.raw.SetReadDeadline(until)
 		return c.fill()
 	}
-	c.in.shrink()
+	c.in.Shrink()
 	if !c.wait(until) {
 		return errStopping
 	}
@@ -252,7 +255,7 @@ func (c *Conn) receiveMore() error {
 }
 
 func (c *Conn) fill() error {
-	err := c.in.fill(c.conn)
+	err := c.in.Fill(c.conn)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		return errTimeout
 	}
@@ -271,8 +274,8 @@ func (c *Conn) wait(until time.Time) bool {
 	return true
 }
 
-// stop ends the connection as soon as it waits for a command.
-func (c *Conn) stop() {
+// Stop ends the connection as soon as it waits for a command.
+func (c *Conn) Stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.stopping = true
@@ -382,7 +385,7 @@ func (c *Conn) startTLS(ctx context.Context) error {
 		return errNoTLS
 	case c.mail:
 		return errInMail
-	case len(c.in.unread()) > 0:
+	case len(c.in.Unread()) > 0:
 		// Somebody between the two sides can put commands here, that would then seem to come
 		// from the encrypted connection.
 		c.hangUp = true

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/gsid-nl/misiv-server/internal/group"
 )
 
 // maxWalk is for how many names DNS is asked for the record of one domain.
@@ -117,7 +119,7 @@ type finder struct {
 // records finds the records of domains, at the same time.
 func (f *finder) records(domains ...string) []found {
 	list := make([]found, len(domains))
-	var wait group
+	var wait group.Group
 	for i, domain := range domains {
 		if known, ok := f.known[domain]; ok {
 			list[i] = known

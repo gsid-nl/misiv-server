@@ -1,7 +1,8 @@
 // Copyright 2026 GSID
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package mailauth
+// Package group runs functions at the same time.
+package group
 
 import (
 	"fmt"
@@ -9,15 +10,17 @@ import (
 	"sync"
 )
 
-// group runs functions at the same time. When one panics, Wait does: there it ends the
-// connection that the message came from. In a goroutine of its own it ends the server.
-type group struct {
+// Group runs functions at the same time. When one panics, Wait does: there the server can catch
+// it, and it ends only the connection that it was for. In a goroutine of its own it would end
+// the server.
+type Group struct {
 	wait  sync.WaitGroup
 	mu    sync.Mutex
 	panic error
 }
 
-func (g *group) Go(f func()) {
+// Go runs a function.
+func (g *Group) Go(f func()) {
 	g.wait.Go(func() {
 		defer func() {
 			if p := recover(); p != nil {
@@ -30,7 +33,8 @@ func (g *group) Go(f func()) {
 	})
 }
 
-func (g *group) Wait() {
+// Wait waits until all are done.
+func (g *Group) Wait() {
 	g.wait.Wait()
 	if g.panic != nil {
 		panic(g.panic)
