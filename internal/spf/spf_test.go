@@ -188,6 +188,7 @@ func TestSender(t *testing.T) {
 		"away.example":           rr("TIMEOUT"),
 		"ada.user.example.org":   rr("A", "127.0.0.1"),
 		"a.b.c.helo.example.org": rr("A", "127.0.0.1"),
+
 		"postmaster@mail.example.org.example.org": rr("A", "127.0.0.1"),
 	}
 	for _, test := range []struct{ helo, sender, want string }{
