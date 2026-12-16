@@ -126,6 +126,8 @@ type Message struct {
 	UTF8 bool
 	// HeaderOnly: a bounce must have the header of the message, and not the rest.
 	HeaderOnly bool
+	// AnyEncryption: it goes whatever the domain of a recipient asks of the encryption.
+	AnyEncryption bool
 	// SendAt is when it goes; zero is now.
 	SendAt time.Time
 	// Submission is what a JMAP client wants to know of it later, or nil.
@@ -302,6 +304,57 @@ func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	b.add(m.Account, len(m.Recipients))
 	b.publish(due)
 	return Sent{ID: id, MessageID: messageID, Size: size(m), SendAt: due[0].At}, nil
+}
+
+// SendOwn stores a message of the server itself, such as a report, and starts its delivery. It has
+// a whole header, and no sender, so that there is never an answer to it. It gets the signature of
+// the domain in From.
+func (b *Outbox) SendOwn(ctx context.Context, m Message) error {
+	header, bodyStart, err := message.ReadHeader(io.NewSectionReader(m.Content, 0, 1<<62))
+	if err != nil {
+		return err
+	}
+	from, err := header.Author()
+	if err != nil {
+		return err
+	}
+	author, err := address.Parse(from)
+	if err != nil {
+		return message.ErrAuthor
+	}
+	keys, err := b.domainKeys(ctx, author.Domain)
+	if err != nil {
+		return err
+	}
+	now := b.now()
+	added, _, err := b.missing(m, header, now)
+	if err != nil {
+		return err
+	}
+	look := &eightBit{r: io.NewSectionReader(m.Content, bodyStart, 1<<62)}
+	signatures, err := arc.SignDKIM(slices.Concat(added, header), look, keys, now)
+	if err != nil {
+		return fmt.Errorf("signing: %w", err)
+	}
+	if _, err := io.Copy(io.Discard, look); err != nil {
+		return err
+	}
+	outgoing := store.NewOutgoing{Content: m.Spool, Recipients: m.Recipients, Flags: headerFlags(header, m.UTF8), Header: signatures}
+	for _, f := range added {
+		outgoing.Header += string(f.Raw)
+	}
+	if look.found {
+		outgoing.Flags |= store.EightBit
+	}
+	if m.AnyEncryption {
+		outgoing.Flags |= store.AnyEncryption
+	}
+	_, due, err := b.Store.AddOutgoing(ctx, outgoing)
+	if err != nil {
+		return err
+	}
+	b.publish(due)
+	return nil
 }
 
 func size(m Message) int64 {

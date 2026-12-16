@@ -75,6 +75,6 @@ func verifyDANE(records []TLSA, host string) func(tls.ConnectionState) error {
 				}
 			}
 		}
-		return errors.New("the certificate is not the one DNS has for the server (DANE)")
+		return errDANE
 	}
 }

@@ -34,6 +34,9 @@ const (
 	EightBit
 	// HeaderOnly: a bounce must have the header of the message, and not the rest.
 	HeaderOnly
+	// AnyEncryption: the message goes whatever the domain asks of the encryption, because it is a
+	// report that this fails.
+	AnyEncryption
 )
 
 // Notify says what the sender wants to hear about a recipient (RFC 3461).

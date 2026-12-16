@@ -44,6 +44,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/submission"
 	"github.com/gsid-nl/misiv-server/internal/systemd"
+	"github.com/gsid-nl/misiv-server/internal/tlsreport"
 	"github.com/gsid-nl/misiv-server/internal/webpush"
 	"github.com/gsid-nl/misiv-server/internal/worker"
 )
@@ -186,13 +187,25 @@ func startWorker(s *Server) (func(context.Context) error, error) {
 	if s.config.Hostname != "" {
 		options.Contact = "https://" + s.config.Hostname
 	}
-	pusher := jmap.Pusher{Store: s.Store, Client: webpush.New(options), Log: s.log.With("role", "worker")}
+	log := s.log.With("role", "worker")
+	pusher := jmap.Pusher{Store: s.Store, Client: webpush.New(options), Log: log}
+	var reporter *tlsreport.Reporter
+	if s.outbox != nil {
+		resolver, err := mx.SystemResolver()
+		if err != nil {
+			return nil, err
+		}
+		reporter = tlsreport.NewReporter(tlsreport.Options{Hostname: s.config.Hostname, Store: s.Store, DNS: resolver, Outbox: s.outbox, Spooler: s.spooler, Log: log})
+	}
 	return func(ctx context.Context) error {
 		group, ctx := errgroup.WithContext(ctx)
 		group.Go(func() error {
 			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Log: s.log})
 		})
 		group.Go(func() error { return pusher.Run(ctx) })
+		if reporter != nil {
+			group.Go(func() error { reporter.Run(ctx); return nil })
+		}
 		return group.Wait()
 	}, nil
 }
@@ -299,7 +312,15 @@ func startDelivery(s *Server) (func(context.Context) error, error) {
 			return nil, fmt.Errorf("MISIV_OUTGOING_ADDRESS: %w", err)
 		}
 	}
+	collector := tlsreport.NewCollector(s.config.Hostname, resolver, s.Store, log)
+	connector.Report = collector.Add
 	return func(ctx context.Context) error {
+		// It ends after the last connection.
+		collect, stop := context.WithCancel(context.WithoutCancel(ctx))
+		var collecting sync.WaitGroup
+		collecting.Go(func() { collector.Run(collect) })
+		defer collecting.Wait()
+		defer stop()
 		return delivery.Run(ctx, delivery.Options{
 			Hostname: s.config.Hostname, Store: s.Store, Queue: s.queue, Connector: connector, OneDestination: connector.Relay != nil, Direct: s.direct,
 			Outbox: s.outbox, Spooler: s.spooler, Log: log, AtOnce: s.config.DeliveriesAtOnce, PerDestination: s.config.ConnectionsPerDestination,

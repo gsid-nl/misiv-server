@@ -68,6 +68,8 @@ type Queue interface {
 // Connector connects to the mail server of a domain. Its errors are an *mx.Error.
 type Connector interface {
 	Connect(ctx context.Context, domain string) (*mx.Connection, error)
+	// ConnectAnyway is the same, whatever the domain asks of the encryption.
+	ConnectAnyway(ctx context.Context, domain string) (*mx.Connection, error)
 }
 
 // Options are what the role needs.

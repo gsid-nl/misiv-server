@@ -24,8 +24,9 @@ var purposes = map[string]string{
 	admin.ForDKIM: "Other servers check its signatures with these (DKIM).",
 	admin.ForDMARC: "Mail that says it is from the domain and is not, is spam (DMARC). As long as others send\n" +
 		"; for it without a signature of the domain, use p=none.",
-	admin.ForClients: "Mail programs find this server with these.",
-	admin.ForOpenPGP: "Others find the OpenPGP keys of the domain here.",
+	admin.ForTLSReports: "Others tell here when the encryption of their mail to the domain fails (TLSRPT).",
+	admin.ForClients:    "Mail programs find this server with these.",
+	admin.ForOpenPGP:    "Others find the OpenPGP keys of the domain here.",
 }
 
 // showDNS writes the records a domain needs, as lines for a zone file.

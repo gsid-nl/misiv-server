@@ -38,6 +38,8 @@ type Connector struct {
 	Log      *slog.Logger
 	// Relay, when it is set, gets all mail.
 	Relay *Relay
+	// Report hears how the encryption of every connection went. It can be nil.
+	Report func(Result)
 
 	sts sts
 	// from are the addresses of this server to connect from. Without any the system decides.
@@ -113,6 +115,12 @@ type Error struct {
 	Host string
 }
 
+// Encryption tells whether there is a server, but not the encryption that the domain asks for.
+func (e *Error) Encryption() bool { return e.Enhanced == encryption }
+
+// encryption is the code of those errors (RFC 3463: cryptographic failure).
+const encryption = "4.7.5"
+
 func permanent(enhanced, format string, args ...any) *Error {
 	return &Error{Reply: smtpout.Reply{Code: 550, Enhanced: enhanced, Text: fmt.Sprintf(format, args...)}}
 }
@@ -129,6 +137,16 @@ func allowed(ip netip.Addr) bool {
 
 // Connect connects to the first server of a domain that answers. Every error is an *Error.
 func (c *Connector) Connect(ctx context.Context, domain string) (*Connection, error) {
+	return c.connect(ctx, domain, false)
+}
+
+// ConnectAnyway is Connect, whatever the domain asks of the encryption. It is for a report that the
+// encryption fails.
+func (c *Connector) ConnectAnyway(ctx context.Context, domain string) (*Connection, error) {
+	return c.connect(ctx, domain, true)
+}
+
+func (c *Connector) connect(ctx context.Context, domain string, anyway bool) (*Connection, error) {
 	if c.Relay != nil {
 		return c.relay(ctx)
 	}
@@ -136,21 +154,44 @@ func (c *Connector) Connect(ctx context.Context, domain string) (*Connection, er
 	if err != nil {
 		return nil, err
 	}
-	policy, err := c.sts.policy(ctx, domain)
-	if err != nil {
-		c.Log.Error("looking up an MTA-STS policy failed", "domain", domain, "error", err)
-		return nil, temporary("4.3.0", "Temporary problem on this server")
+	report := func(r Result) {
+		// What is stopped halfway says nothing about the server.
+		if c.Report != nil && !anyway && ctx.Err() == nil {
+			c.Report(r)
+		}
+	}
+	var policy policy
+	if anyway {
+		secure = false
+	} else {
+		var problem string
+		if policy, problem, err = c.sts.policy(ctx, domain); err != nil {
+			c.Log.Error("looking up an MTA-STS policy failed", "domain", domain, "error", err)
+			return nil, temporary("4.3.0", "Temporary problem on this server")
+		}
+		if problem != "" {
+			report(Result{Domain: domain, Policy: PolicySTS, Failure: problem})
+		}
+	}
+	result := Result{Domain: domain, Policy: NoPolicy}
+	if policy.enforce || policy.testing {
+		result.Policy, result.Rules, result.Hosts = PolicySTS, policy.lines, policy.hosts
 	}
 	last := temporary("4.4.1", "No mail server of %s answers", domain)
 	tries := 0
 	for _, host := range hosts {
-		if policy.enforce && !policy.allows(host) {
-			last = temporary("4.7.5", "The server %s is not in the MTA-STS policy of %s", host, domain)
-			last.Host = host
-			continue
+		t := attempt{host: host, secure: secure, policy: policy, result: result, report: report}
+		if result.Policy == PolicySTS && !policy.allows(host) {
+			report(result.failed(host, failedOtherwise, reasonNotInPolicy))
+			if policy.enforce {
+				last = temporary(encryption, "The server %s is not in the MTA-STS policy of %s", host, domain)
+				last.Host = host
+				continue
+			}
+			t.reported = true
 		}
 		var connection *Connection
-		if connection, last = c.host(ctx, host, secure, policy.enforce, &tries, last); connection != nil {
+		if connection, last = c.host(ctx, &t, &tries, last); connection != nil {
 			return connection, nil
 		}
 		if ctx.Err() != nil || tries >= maxTries {
@@ -199,11 +240,39 @@ type security struct {
 	// required: not without encryption.
 	required bool
 	config   *tls.Config
+	// ended hears how the encryption went. It can be nil. After an error the connection is about to
+	// be closed.
+	ended func(*smtpout.Client, error)
 }
 
-// host connects to one of the addresses of a server. secure: DNSSEC proves that it is a
-// server of the domain.
-func (c *Connector) host(ctx context.Context, host string, secure, verified bool, tries *int, last *Error) (*Connection, *Error) {
+// attempt is to connect to one server of a domain.
+type attempt struct {
+	host string
+	// secure: DNSSEC proves that it is a server of the domain.
+	secure bool
+	policy policy
+	// result is what to report of every connection, but not when reported is true: then it is known
+	// already that the server is wrong.
+	result   Result
+	report   func(Result)
+	reported bool
+}
+
+// ended reports how the encryption of a connection went.
+func (c *Connector) ended(t *attempt, client *smtpout.Client, err error) {
+	if t.reported {
+		return
+	}
+	if state, ok := client.State(); err == nil && ok && t.result.Policy == PolicySTS && !t.policy.enforce {
+		// Nothing checked it yet.
+		err = c.verify(state, t.host)
+	}
+	t.report(t.result.connected(t.host, client, err))
+}
+
+// host connects to one of the addresses of a server.
+func (c *Connector) host(ctx context.Context, t *attempt, tries *int, last *Error) (*Connection, *Error) {
+	host := t.host
 	fail := func(e *Error) *Error {
 		e.Host = host
 		return e
@@ -217,22 +286,28 @@ func (c *Connector) host(ctx context.Context, host string, secure, verified bool
 		return nil, fail(temporary("4.4.3", "DNS does not answer for %s: %s", host, err))
 	}
 	s := security{config: &tls.Config{ServerName: host, InsecureSkipVerify: true, MinVersion: tls.VersionTLS10}}
-	if verified {
-		s = security{true, &tls.Config{ServerName: host, RootCAs: c.roots, MinVersion: tls.VersionTLS12}}
+	if t.policy.enforce {
+		s = security{required: true, config: &tls.Config{ServerName: host, RootCAs: c.roots, MinVersion: tls.VersionTLS12}}
 	}
-	if secure && secureAddress {
+	if t.secure && secureAddress {
 		records, secure, err := c.DNS.TLSA(ctx, "_25._tcp."+host)
 		if err != nil && !errors.Is(err, ErrNoName) {
 			// Somebody may be hiding it (RFC 7672, 2.2.1).
-			return nil, fail(temporary("4.7.5", "DNS does not say whether %s has a certificate: %s", host, err))
+			t.report(Result{Domain: t.result.Domain, Policy: PolicyDANE, Hosts: []string{host}}.failed(host, failedDNSSEC, ""))
+			return nil, fail(temporary(encryption, "DNS does not say whether %s has a certificate: %s", host, err))
 		}
 		if secure && len(records) > 0 {
-			s = security{true, &tls.Config{ServerName: host, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}
+			s = security{required: true, config: &tls.Config{ServerName: host, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}
+			t.result, t.reported = Result{Domain: t.result.Domain, Policy: PolicyDANE, Rules: rules(records), Hosts: []string{host}}, false
 			if records = usable(records); len(records) > 0 {
 				s.config.VerifyConnection = verifyDANE(records, host)
+			} else {
+				t.report(t.result.failed(host, failedTLSA, ""))
+				t.reported = true
 			}
 		}
 	}
+	s.ended = func(client *smtpout.Client, err error) { c.ended(t, client, err) }
 	for _, ip := range addresses {
 		if !allowed(ip) {
 			last = fail(temporary("4.4.4", "The address %s of the mail server %s is not on the internet", ip, host))
@@ -266,7 +341,7 @@ func asError(err error, format string, args ...any) *Error {
 	enhanced := "4.4.1"
 	var untrusted *tls.CertificateVerificationError
 	if errors.As(err, &untrusted) || errors.Is(err, errEncryption) {
-		enhanced = "4.7.5"
+		enhanced = encryption
 	}
 	return temporary(enhanced, "%s: %s", fmt.Sprintf(format, args...), err)
 }
@@ -279,14 +354,21 @@ func (c *Connector) open(ctx context.Context, address string, s security) (*smtp
 	if err != nil {
 		return nil, err
 	}
+	ended := func(err error) {
+		if s.ended != nil {
+			s.ended(client, err)
+		}
+	}
 	if _, ok := client.Extension("STARTTLS"); !ok {
+		ended(errNoSTARTTLS)
 		if s.required {
 			client.Close()
-			return nil, fmt.Errorf("%w: the server has no STARTTLS", errEncryption)
+			return nil, fmt.Errorf("%w: %w", errEncryption, errNoSTARTTLS)
 		}
 		return client, nil
 	}
-	if err = client.StartTLS(ctx, s.config); err == nil {
+	err = client.StartTLS(ctx, s.config)
+	if ended(err); err == nil {
 		return client, nil
 	}
 	client.Close()

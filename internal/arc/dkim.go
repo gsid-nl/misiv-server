@@ -155,6 +155,7 @@ var (
 	signedWhenThere = []string{
 		"sender", "date", "message-id", "in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding",
 		"list-id", "list-help", "list-unsubscribe", "list-unsubscribe-post", "list-subscribe", "list-post", "list-owner", "list-archive",
+		"tls-report-domain", "tls-report-submitter",
 	}
 )
 

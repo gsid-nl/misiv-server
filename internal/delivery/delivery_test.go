@@ -249,6 +249,10 @@ func (r *remote) Connect(ctx context.Context, domain string) (*mx.Connection, er
 		r.connections.Add(1)
 		return nil, r.refuse
 	}
+	return r.ConnectAnyway(ctx, domain)
+}
+
+func (r *remote) ConnectAnyway(ctx context.Context, domain string) (*mx.Connection, error) {
 	conn, err := net.Dial("tcp", r.address)
 	if err != nil {
 		return nil, err
@@ -608,6 +612,47 @@ func TestDown(t *testing.T) {
 }
 
 // A destination with very much mail leaves room for the others.
+// A report that the encryption fails arrives without it, and other mail does not go along.
+func TestAnyEncryption(t *testing.T) {
+	f := newFixture(t)
+	f.options.PerDestination = 1
+	report := func() {
+		t.Helper()
+		_, due, err := f.AddOutgoing(t.Context(), store.NewOutgoing{
+			Content: f.content(body), Recipients: []store.NewRecipient{{Address: address.Address{Local: "reports", Domain: "example.org"}}}, Flags: store.AnyEncryption,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.queue.Add(t.Context(), due)
+	}
+	arrived := func(count int, connections int32) {
+		t.Helper()
+		f.eventually(fmt.Sprintf("%d messages", count), func() bool { return len(f.remote.received()) == count })
+		if got := f.remote.connections.Load(); got != connections {
+			t.Errorf("after %d messages there were %d connections, expected %d", count, got, connections)
+		}
+	}
+	f.start()
+	report()
+	arrived(1, 1)
+	f.send("bob@example.org")
+	arrived(2, 2)
+	report()
+	arrived(3, 2)
+
+	f.stop()
+	f.remote.refuse = &mx.Error{Reply: smtpout.Reply{Code: 450, Enhanced: "4.7.5", Text: "The certificate is wrong"}}
+	f.start()
+	f.send("bob@example.org")
+	f.eventually("the message waits", func() bool { return strings.Contains(f.states()[3], "The certificate is wrong") })
+	report()
+	arrived(4, 4) // the one that was refused counts too
+	if got := f.states()[3]; !strings.HasPrefix(got, "bob@example.org 0 450 4.7.5") {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestManyForOne(t *testing.T) {
 	f := newFixture(t)
 	f.remote.hold = make(chan struct{})

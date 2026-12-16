@@ -185,6 +185,21 @@ func (c *Client) greet() error {
 	return nil
 }
 
+// ErrEarly is for a server, or somebody in between, that sends answers before they can be encrypted.
+var ErrEarly = errors.New("the server sent something before the encryption")
+
+// Addresses gives those of the two ends of the connection.
+func (c *Client) Addresses() (local, remote net.Addr) { return c.conn.LocalAddr(), c.conn.RemoteAddr() }
+
+// State gives what is known of the encryption.
+func (c *Client) State() (state tls.ConnectionState, encrypted bool) {
+	conn, ok := c.conn.(*tls.Conn)
+	if !ok {
+		return state, false
+	}
+	return conn.ConnectionState(), true
+}
+
 // StartTLS goes on with encryption. The connection is of no use after an error.
 func (c *Client) StartTLS(ctx context.Context, config *tls.Config) error {
 	reply, _, err := c.command("STARTTLS")
@@ -196,7 +211,7 @@ func (c *Client) StartTLS(ctx context.Context, config *tls.Config) error {
 	}
 	if c.r.Buffered() > 0 {
 		c.broken = true
-		return errors.New("the server sent something before the encryption")
+		return ErrEarly
 	}
 	return c.encrypt(ctx, config)
 }

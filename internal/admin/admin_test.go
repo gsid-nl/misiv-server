@@ -247,6 +247,20 @@ func TestDNS(t *testing.T) {
 		step{"DELETE /v1/domains/example.com/dkim/" + edSelector, ``, `204`},
 		step{"DELETE /v1/domains/example.com/dkim/" + edSelector, ``, `404`},
 	)
+
+	// The reports about encryption go to the postmaster of the server, once there is one.
+	has := func(want bool) {
+		t.Helper()
+		_, answer := f.do("GET", "/v1/domains/example.com/dns", "")
+		if got := strings.Contains(answer, `"name":"_smtp._tls.example.com","type":"TXT","ttl":3600,"value":"v=TLSRPTv1; rua=mailto:postmaster@example.net"`); got != want || !want && strings.Contains(answer, "tlsrpt") {
+			t.Errorf("got %s", answer)
+		}
+	}
+	f.steps(step{"POST /v1/domains", `{"name": "example.net"}`, `201`})
+	has(false)
+	f.steps(step{"POST /v1/accounts", `{"address": "postmaster@example.net", "password": "a long password"}`, `201`})
+	has(true)
+
 	signing, err := f.store.DKIMKeys(t.Context(), "example.com")
 	if err != nil || len(signing) != 3 || !private.Equal(signing[1].Signer) {
 		t.Errorf("signing: %v, %v", signing, err)

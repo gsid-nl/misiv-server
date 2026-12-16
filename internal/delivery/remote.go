@@ -121,7 +121,8 @@ func (d *deliverer) end(to *destination) {
 // serve sends what waits for a destination over one connection at a time.
 func (d *deliverer) serve(to *destination) {
 	var connection *mx.Connection
-	sent := 0
+	// anyway: the encryption of the connection may not be what the domain asks for.
+	sent, anyway := 0, false
 	hangUp := func() {
 		if connection != nil {
 			connection.Close()
@@ -148,11 +149,12 @@ func (d *deliverer) serve(to *destination) {
 		if d.removed(w) {
 			continue
 		}
-		if down != nil {
+		wantsAnyway := w.Flags&store.AnyEncryption != 0
+		if down != nil && !(wantsAnyway && down.Encryption()) {
 			d.finish(w, whole(w, down.Reply, down.Host), false)
 			continue
 		}
-		if connection != nil && (!connection.Usable() || sent >= perConnection) {
+		if connection != nil && (!connection.Usable() || sent >= perConnection || anyway && !wantsAnyway) {
 			hangUp()
 		}
 		var outcomes []outcome
@@ -160,7 +162,11 @@ func (d *deliverer) serve(to *destination) {
 			for try := 1; ; try++ {
 				reused := connection != nil
 				if !reused {
-					if connection, err = d.Connector.Connect(d.ctx, w.Domain); err != nil {
+					connect := d.Connector.Connect
+					if anyway = wantsAnyway; anyway {
+						connect = d.Connector.ConnectAnyway
+					}
+					if connection, err = connect(d.ctx, w.Domain); err != nil {
 						return err
 					}
 				}

@@ -164,6 +164,12 @@ wherever the other server can, and insists on it, with a certificate that is rig
 server's domain asks for that with DANE or MTA-STS. DANE needs a resolver that checks DNSSEC. With
 JMAP a message can also wait up to 30 days, and be taken back until it goes.
 
+Domains that ask for it in DNS (TLSRPT, RFC 8460) get a report once a day about how the encryption of
+the mail to them went, so they hear it when their certificate is wrong or somebody is between. It
+goes to a website, or by mail from postmaster at the domain in `MISIV_HOSTNAME`, or the one above it,
+when that domain is here: such a report must have a signature. When that address exists, the DNS
+records for a domain ask others for the same reports about this server.
+
 Somebody who is away can have an answer sent to who writes to them, from one date to another
 (`VacationResponse` in JMAP). The same person gets it once in 7 days. A message gets no answer when
 it has none of the addresses of the account in To or Cc, is spam, or comes from a list, a program or

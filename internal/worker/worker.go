@@ -100,7 +100,7 @@ func Run(ctx context.Context, o Options) error {
 	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			_, err := s.RemoveOldOutgoing(ctx, time.Now().Add(-keepOutgoing))
-			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldAnswers(ctx))
+			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldTLSResults(ctx), s.RemoveOldAnswers(ctx))
 		}, func(err error) {
 			log.Error("removing what is known of old outgoing mail failed", "error", err)
 		})

@@ -17,8 +17,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/public"
 )
 
 // MaxURL is the length of the longest URL that a device can have.
@@ -76,11 +77,11 @@ type Client struct {
 func New(o Options) *Client {
 	dial := o.Dial
 	if dial == nil {
-		dial = (&net.Dialer{Timeout: timeout, Control: onlyPublic}).DialContext
+		dial = (&net.Dialer{Timeout: timeout, Control: public.Only}).DialContext
 	}
 	return &Client{key: o.Key, contact: o.Contact, http: &http.Client{
 		Timeout: timeout,
-		// There is no proxy here, because onlyPublic would only see the address of that.
+		// There is no proxy here, because public.Only would only see the address of that.
 		Transport: &http.Transport{
 			DialContext: dial, TLSClientConfig: &tls.Config{RootCAs: o.Roots}, ForceAttemptHTTP2: true,
 			TLSHandshakeTimeout: timeout, MaxResponseHeaderBytes: 64 << 10, MaxIdleConns: 100, MaxIdleConnsPerHost: 10, IdleConnTimeout: 2 * time.Minute,
@@ -197,46 +198,4 @@ func retryAfter(header string, now time.Time) time.Duration {
 		return max(0, at.Sub(now))
 	}
 	return 0
-}
-
-// onlyPublic keeps the server from calling a machine in its own network for somebody. It looks at
-// the address that is really called, after the name was looked up.
-func onlyPublic(_, address string, _ syscall.RawConn) error {
-	to, err := netip.ParseAddrPort(address)
-	if err != nil {
-		return err
-	}
-	if !public(to.Addr()) {
-		return fmt.Errorf("%s is not a public address", to.Addr())
-	}
-	return nil
-}
-
-// notPublic are the ranges that are not of one machine on the internet (the registries of IANA for
-// special purposes). Those of IPv6 are the ones in 2000::/3, because nothing outside that is public.
-var notPublic = func() (list []netip.Prefix) {
-	for _, text := range []string{
-		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
-		"192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
-		// 2002::/16 and a part of 2001::/23 lead to an address of IPv4.
-		"2001::/23", "2001:db8::/32", "3fff::/20", "2002::/16",
-	} {
-		list = append(list, netip.MustParsePrefix(text))
-	}
-	return list
-}()
-
-var publicIPv6 = netip.MustParsePrefix("2000::/3")
-
-func public(ip netip.Addr) bool {
-	ip = ip.Unmap().WithZone("")
-	if !ip.Is4() && !publicIPv6.Contains(ip) {
-		return false
-	}
-	for _, p := range notPublic {
-		if p.Contains(ip) {
-			return false
-		}
-	}
-	return true
 }

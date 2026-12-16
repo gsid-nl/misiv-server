@@ -92,9 +92,11 @@ or the whole text of a TXT record, which can be longer than the 255 bytes that f
 ]}
 ```
 
-`purpose` is `mx`, `spf`, `dkim`, `dmarc`, `clients`, or `openpgp` when the server has
-[keys](#openpgp-keys) of the domain. The domain can have an SPF or DMARC record already, for others
-that send its mail: add to that one, because two of them count as none.
+`purpose` is `mx`, `spf`, `dkim`, `dmarc`, `clients`, `openpgp` when the server has
+[keys](#openpgp-keys) of the domain, or `tlsrpt` when postmaster at the domain of the server is an
+address here: that gets the reports of others about the encryption of their mail. The domain can have
+an SPF or DMARC record already, for others that send its mail: add to that one, because two of them
+count as none.
 
 ## Accounts
 

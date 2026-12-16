@@ -13,14 +13,18 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"net"
 	"net/netip"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -83,7 +87,7 @@ func certificate(t *testing.T, name string, by *authority, age time.Duration) (*
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
 		NotBefore: time.Now().Add(-48 * time.Hour), NotAfter: time.Now().Add(24*time.Hour - age),
-		IsCA: by == nil, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		IsCA: by == nil || strings.HasPrefix(name, "ca"), BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 	}
 	parent, signer := template, key
 	if by != nil {
@@ -185,38 +189,45 @@ func TestConnect(t *testing.T) {
 		policy string
 		// want is the host, with + when there is encryption, or the code of the error.
 		want string
+		// reports are the kind of policy and the failure of every connection.
+		reports string
 	}{
-		"a server":                    {one("192.0.2.1"), "", "mx1.example.org+"},
-		"an old certificate":          {one("192.0.2.2"), "", "mx1.example.org+"},
-		"no encryption":               {one("192.0.2.3"), "", "mx1.example.org"},
-		"the domain itself":           {fakeDNS{"example.org": {ips: []string{"192.0.2.3"}}}, "", "example.org"},
-		"the first does not answer":   {fakeDNS{"example.org": {mx: []Record{{"b", 20}, {"a", 10}}}, "a": {ips: []string{"192.0.2.9", "2001:db8::1"}}, "b": {ips: []string{"192.0.2.3"}}}, "", "b"},
-		"the first has no address":    {fakeDNS{"example.org": {mx: []Record{{"b", 20}, {"a", 10}}}, "b": {ips: []string{"192.0.2.3"}}}, "", "b"},
-		"nobody answers":              {one("192.0.2.9"), "", "450 4.4.1"},
-		"no such domain":              {fakeDNS{}, "", "550 5.1.2"},
-		"no mail":                     {fakeDNS{"example.org": {mx: []Record{{"", 0}}}}, "", "550 5.1.10"},
-		"DNS is broken":               {fakeDNS{"example.org": {err: broken}}, "", "450 4.4.3"},
-		"this server":                 {fakeDNS{"example.org": {mx: []Record{{"mx.example.com", 10}, {"b", 20}}}, "b": {ips: []string{"192.0.2.3"}}}, "", "550 5.4.6"},
-		"this server is a spare one":  {fakeDNS{"example.org": {mx: []Record{{"mx.example.com", 20}, {"b", 10}}}, "b": {ips: []string{"192.0.2.3"}}}, "", "b"},
-		"an address of this machine":  {one("127.0.0.1"), "", "450 4.4.4"},
-		"MTA-STS":                     {with(one("192.0.2.1"), "_mta-sts.example.org", sts), enforced, "mx1.example.org+"},
-		"MTA-STS, not trusted":        {with(one("192.0.2.2"), "_mta-sts.example.org", sts), enforced, "450 4.7.5"},
-		"MTA-STS, another name":       {with(one("192.0.2.4"), "_mta-sts.example.org", sts), enforced, "450 4.7.5"},
-		"MTA-STS, no encryption":      {with(one("192.0.2.3"), "_mta-sts.example.org", sts), enforced, "450 4.7.5"},
-		"MTA-STS, another server":     {with(one("192.0.2.1"), "_mta-sts.example.org", sts), strings.Replace(enforced, "*.example.org", "*.org", 1), "450 4.7.5"},
-		"MTA-STS, only a test":        {with(one("192.0.2.3"), "_mta-sts.example.org", sts), strings.Replace(enforced, "enforce", "testing", 1), "mx1.example.org"},
-		"MTA-STS, no policy":          {with(one("192.0.2.3"), "_mta-sts.example.org", sts), "", "mx1.example.org"},
-		"DANE, this one":              {with(one("192.0.2.2"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "", "mx1.example.org+"},
-		"DANE, another one":           {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "", "450 4.7.5"},
-		"DANE, the authority":         {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ta}), "", "mx1.example.org+"},
-		"DANE, its other name":        {with(one("192.0.2.4"), "_25._tcp.mx1.example.org", answer{tlsa: ta}), "", "450 4.7.5"},
-		"DANE, no encryption":         {with(one("192.0.2.3"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "", "450 4.7.5"},
-		"DANE, unknown kinds":         {with(one("192.0.2.2"), "_25._tcp.mx1.example.org", answer{tlsa: []TLSA{{0, 0, 0, nil}}}), "", "mx1.example.org+"},
-		"DANE, those, no encryption":  {with(one("192.0.2.3"), "_25._tcp.mx1.example.org", answer{tlsa: []TLSA{{0, 0, 0, nil}}}), "", "450 4.7.5"},
-		"DANE without DNSSEC":         {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ee, insecure: true}), "", "mx1.example.org+"},
-		"DANE, DNS is broken":         {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{err: broken}), "", "450 4.7.5"},
-		"DANE goes before MTA-STS":    {with(with(one("192.0.2.2"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "_mta-sts.example.org", sts), enforced, "mx1.example.org+"},
-		"the domain is without proof": {with(with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "example.org", answer{mx: []Record{{"mx1.example.org", 1}}, insecure: true}), "", "mx1.example.org+"},
+		"a server":                        {one("192.0.2.1"), "", "mx1.example.org+", "no-policy-found"},
+		"an old certificate":              {one("192.0.2.2"), "", "mx1.example.org+", "no-policy-found"},
+		"no encryption":                   {one("192.0.2.3"), "", "mx1.example.org", "no-policy-found starttls-not-supported"},
+		"the domain itself":               {fakeDNS{"example.org": {ips: []string{"192.0.2.3"}}}, "", "example.org", "no-policy-found starttls-not-supported"},
+		"the first does not answer":       {fakeDNS{"example.org": {mx: []Record{{"b", 20}, {"a", 10}}}, "a": {ips: []string{"192.0.2.9", "2001:db8::1"}}, "b": {ips: []string{"192.0.2.3"}}}, "", "b", "no-policy-found starttls-not-supported"},
+		"the first has no address":        {fakeDNS{"example.org": {mx: []Record{{"b", 20}, {"a", 10}}}, "b": {ips: []string{"192.0.2.3"}}}, "", "b", "no-policy-found starttls-not-supported"},
+		"nobody answers":                  {one("192.0.2.9"), "", "450 4.4.1", ""},
+		"no such domain":                  {fakeDNS{}, "", "550 5.1.2", ""},
+		"no mail":                         {fakeDNS{"example.org": {mx: []Record{{"", 0}}}}, "", "550 5.1.10", ""},
+		"DNS is broken":                   {fakeDNS{"example.org": {err: broken}}, "", "450 4.4.3", ""},
+		"this server":                     {fakeDNS{"example.org": {mx: []Record{{"mx.example.com", 10}, {"b", 20}}}, "b": {ips: []string{"192.0.2.3"}}}, "", "550 5.4.6", ""},
+		"this server is a spare one":      {fakeDNS{"example.org": {mx: []Record{{"mx.example.com", 20}, {"b", 10}}}, "b": {ips: []string{"192.0.2.3"}}}, "", "b", "no-policy-found starttls-not-supported"},
+		"an address of this machine":      {one("127.0.0.1"), "", "450 4.4.4", ""},
+		"MTA-STS":                         {with(one("192.0.2.1"), "_mta-sts.example.org", sts), enforced, "mx1.example.org+", "sts"},
+		"MTA-STS, not trusted":            {with(one("192.0.2.2"), "_mta-sts.example.org", sts), enforced, "450 4.7.5", "sts certificate-expired"},
+		"MTA-STS, another name":           {with(one("192.0.2.4"), "_mta-sts.example.org", sts), enforced, "450 4.7.5", "sts certificate-host-mismatch"},
+		"MTA-STS, no encryption":          {with(one("192.0.2.3"), "_mta-sts.example.org", sts), enforced, "450 4.7.5", "sts starttls-not-supported"},
+		"MTA-STS, another server":         {with(one("192.0.2.1"), "_mta-sts.example.org", sts), strings.Replace(enforced, "*.example.org", "*.org", 1), "450 4.7.5", "sts validation-failure"},
+		"MTA-STS, only a test":            {with(one("192.0.2.3"), "_mta-sts.example.org", sts), strings.Replace(enforced, "enforce", "testing", 1), "mx1.example.org", "sts starttls-not-supported"},
+		"MTA-STS, no policy":              {with(one("192.0.2.3"), "_mta-sts.example.org", sts), "", "mx1.example.org", "sts sts-policy-fetch-error, no-policy-found starttls-not-supported"},
+		"MTA-STS, a test, not trusted":    {with(one("192.0.2.2"), "_mta-sts.example.org", sts), strings.Replace(enforced, "enforce", "testing", 1), "mx1.example.org+", "sts certificate-expired"},
+		"MTA-STS, a test, all right":      {with(one("192.0.2.1"), "_mta-sts.example.org", sts), strings.Replace(enforced, "enforce", "testing", 1), "mx1.example.org+", "sts"},
+		"MTA-STS, a test, another server": {with(one("192.0.2.3"), "_mta-sts.example.org", sts), "version: STSv1\nmode: testing\nmx: *.org\nmax_age: 600\n", "mx1.example.org", "sts validation-failure"},
+		"MTA-STS, mode none":              {with(one("192.0.2.3"), "_mta-sts.example.org", sts), strings.Replace(enforced, "enforce", "none", 1), "mx1.example.org", "no-policy-found starttls-not-supported"},
+		"MTA-STS, a wrong policy":         {with(one("192.0.2.1"), "_mta-sts.example.org", sts), "nonsense", "mx1.example.org+", "sts sts-policy-invalid, no-policy-found"},
+		"DANE, this one":                  {with(one("192.0.2.2"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "", "mx1.example.org+", "tlsa"},
+		"DANE, another one":               {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "", "450 4.7.5", "tlsa validation-failure"},
+		"DANE, the authority":             {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ta}), "", "mx1.example.org+", "tlsa"},
+		"DANE, its other name":            {with(one("192.0.2.4"), "_25._tcp.mx1.example.org", answer{tlsa: ta}), "", "450 4.7.5", "tlsa validation-failure"},
+		"DANE, no encryption":             {with(one("192.0.2.3"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "", "450 4.7.5", "tlsa starttls-not-supported"},
+		"DANE, unknown kinds":             {with(one("192.0.2.2"), "_25._tcp.mx1.example.org", answer{tlsa: []TLSA{{0, 0, 0, nil}}}), "", "mx1.example.org+", "tlsa tlsa-invalid"},
+		"DANE, those, no encryption":      {with(one("192.0.2.3"), "_25._tcp.mx1.example.org", answer{tlsa: []TLSA{{0, 0, 0, nil}}}), "", "450 4.7.5", "tlsa tlsa-invalid"},
+		"DANE without DNSSEC":             {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ee, insecure: true}), "", "mx1.example.org+", "no-policy-found"},
+		"DANE, DNS is broken":             {with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{err: broken}), "", "450 4.7.5", "tlsa dnssec-invalid"},
+		"DANE goes before MTA-STS":        {with(with(one("192.0.2.2"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "_mta-sts.example.org", sts), enforced, "mx1.example.org+", "tlsa"},
+		"the domain is without proof":     {with(with(one("192.0.2.1"), "_25._tcp.mx1.example.org", answer{tlsa: ee}), "example.org", answer{mx: []Record{{"mx1.example.org", 1}}, insecure: true}), "", "mx1.example.org+", "no-policy-found"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := New("mx.example.com", test.dns, memory{}, slog.New(slog.DiscardHandler))
@@ -227,6 +238,13 @@ func TestConnect(t *testing.T) {
 					return "", broken
 				}
 				return test.policy, nil
+			}
+			var reports []string
+			c.Report = func(r Result) {
+				reports = append(reports, strings.TrimSpace(r.Policy+" "+r.Failure))
+				if r.Domain != "example.org" || (r.Failure == "") != (r.Server == "" && r.To == "") && !strings.HasPrefix(r.Failure, "sts-") {
+					t.Errorf("the report is %+v", r)
+				}
 			}
 			got := ""
 			connection, err := c.Connect(t.Context(), "example.org")
@@ -246,7 +264,146 @@ func TestConnect(t *testing.T) {
 			if got != test.want {
 				t.Errorf("got %s, expected %s (%v)", got, test.want, err)
 			}
+			if got := strings.Join(reports, ", "); got != test.reports {
+				t.Errorf("reported %q, expected %q", got, test.reports)
+			}
+			// A report about the encryption comes through without it, and is not in the next one.
+			if reports = nil; strings.Contains(test.want, "4.7.5") {
+				connection, err := c.ConnectAnyway(t.Context(), "example.org")
+				if err != nil {
+					t.Fatal("anyway: ", err)
+				}
+				connection.Close()
+			}
+			if len(reports) > 0 {
+				t.Errorf("anyway it reported %q", reports)
+			}
 		})
+	}
+}
+
+// stopping is a connection that stops the work when the encryption begins.
+type stopping struct {
+	net.Conn
+	stop func()
+}
+
+func (s stopping) Write(b []byte) (int, error) {
+	if strings.HasPrefix(string(b), "STARTTLS") {
+		s.stop()
+	}
+	return s.Conn.Write(b)
+}
+
+func TestFailure(t *testing.T) {
+	late := &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}
+	for _, test := range []struct {
+		err          error
+		kind, reason string
+	}{
+		{fmt.Errorf("%w: %w", errEncryption, late), failedOtherwise, "the server does not answer in time"},
+		{&net.OpError{Op: "read", Err: errors.New("reset")}, failedOtherwise, "read: reset"},
+		{smtpout.Reply{Code: 454, Text: "no"}, failedOtherwise, "the answer to STARTTLS is 454"},
+		{smtpout.ErrEarly, failedOtherwise, reasonPlainAnswers},
+		{x509.UnknownAuthorityError{}, failedNotTrusted, ""},
+		{errors.New("a\r\n\u00e9" + strings.Repeat("b", 300)), failedOtherwise, "a" + strings.Repeat("b", 199)},
+	} {
+		if kind, reason := failure(test.err); kind != test.kind || reason != test.reason {
+			t.Errorf("%v: got %s, %q", test.err, kind, reason)
+		}
+	}
+}
+
+// A server sends the certificates between its own and the authority.
+func TestVerify(t *testing.T) {
+	ca, _ := certificate(t, "ca", nil, 0)
+	between, _ := certificate(t, "ca-between", ca, 0)
+	own, _ := certificate(t, "mx1.example.org", between, 0)
+	c := &Connector{roots: x509.NewCertPool()}
+	c.roots.AddCert(ca.certificate)
+	if err := c.verify(tls.ConnectionState{PeerCertificates: []*x509.Certificate{own.certificate, between.certificate}}, "mx1.example.org"); err != nil {
+		t.Error(err)
+	}
+	for _, wrong := range [][]*x509.Certificate{nil, {own.certificate}} {
+		if err := c.verify(tls.ConnectionState{PeerCertificates: wrong}, "mx1.example.org"); err == nil {
+			t.Errorf("%d certificates are enough", len(wrong))
+		}
+	}
+}
+
+// What a report says of a policy and a failure.
+func TestReport(t *testing.T) {
+	ca, _ := certificate(t, "ca", nil, 0)
+	_, good := certificate(t, "mx1.example.org", ca, 0)
+	servers := map[string]string{"192.0.2.1:25": mailServer(t, &good)}
+	tlsa := TLSA{3, 1, 1, []byte{0xab, 1}}
+	dns := fakeDNS{
+		"example.org": {mx: []Record{{"mx1.example.org", 10}}}, "mx1.example.org": {ips: []string{"192.0.2.1"}},
+		"_25._tcp.mx1.example.org": {tlsa: []TLSA{tlsa}}, "_mta-sts.example.org": {txt: []string{"v=STSv1; id=1"}},
+	}
+	c := New("mx.example.com", dns, memory{}, slog.New(slog.DiscardHandler))
+	c.dial, c.roots = dial(servers), x509.NewCertPool()
+	c.sts.fetch = func(context.Context, string) (string, error) {
+		return "version: STSv1\r\nmode: enforce\r\nmx: *.example.org\r\nmax_age: 600\r\n", nil
+	}
+	var reports []Result
+	c.Report = func(r Result) { reports = append(reports, r) }
+	check := func(want Result) {
+		t.Helper()
+		reports = nil
+		if _, err := c.Connect(t.Context(), "example.org"); err == nil {
+			t.Fatal("it connected")
+		}
+		want.Domain, want.Server, want.To, want.From = "example.org", "mx1.example.org", "127.0.0.1", "127.0.0.1"
+		if len(reports) != 1 || !reflect.DeepEqual(reports[0], want) {
+			t.Errorf("got %+v, expected %+v", reports, want)
+		}
+	}
+	check(Result{Policy: PolicyDANE, Rules: []string{"3 1 1 ab01"}, Hosts: []string{"mx1.example.org"}, Failure: failedOtherwise, Reason: reasonNotInDNS})
+	delete(dns, "_25._tcp.mx1.example.org")
+	check(Result{Policy: PolicySTS, Rules: []string{"version: STSv1", "mode: enforce", "mx: *.example.org", "max_age: 600"}, Hosts: []string{"*.example.org"}, Failure: failedNotTrusted})
+
+	// What this server stops itself is no failure of the other.
+	ctx, stop := context.WithCancel(t.Context())
+	open := c.dial
+	c.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := open(ctx, network, address)
+		return stopping{conn, stop}, err
+	}
+	reports = nil
+	if _, err := c.Connect(ctx, "example.org"); err == nil || len(reports) > 0 {
+		t.Errorf("stopped: %v, reported %+v", err, reports)
+	}
+}
+
+func TestSendFrom(t *testing.T) {
+	c := New("mx.example.com", fakeDNS{"example.org": {ips: []string{"2001:db8::1"}}}, memory{}, slog.New(slog.DiscardHandler))
+	if err := c.SendFrom([]netip.Addr{netip.MustParseAddr("192.0.2.5")}); err == nil || !strings.Contains(err.Error(), "192.0.2.5 is not an address of this server") {
+		t.Errorf("an address of somebody else: %v", err)
+	}
+	// All of 127.0.0.0/8 is this machine.
+	if err := c.SendFrom([]netip.Addr{netip.MustParseAddr("127.0.0.5")}); err != nil {
+		t.Skip(err)
+	}
+	if _, err := c.Connect(t.Context(), "example.org"); err == nil || !strings.Contains(err.Error(), "cannot send from an address of the same kind") {
+		t.Errorf("over IPv6: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	// The relay has a name, and its address can be of any kind.
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		conn, err := c.dial(t.Context(), "tcp", net.JoinHostPort(host, port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if got := conn.LocalAddr().(*net.TCPAddr).IP.String(); got != "127.0.0.5" {
+			t.Errorf("to %s it comes from %s", host, got)
+		}
 	}
 }
 
@@ -256,23 +413,23 @@ func TestPolicyStays(t *testing.T) {
 	text := "version: STSv1\r\nmode: enforce\r\nmx: mx.example.org\r\nmax_age: 600\r\n"
 	var failure error
 	s := sts{dns: dns, known: known, fetch: func(context.Context, string) (string, error) { fetched++; return text, failure }}
-	check := func(what string, enforce bool, times int) {
+	check := func(what string, enforce bool, times int, problem string) {
 		t.Helper()
-		p, err := s.policy(t.Context(), "example.org")
-		if err != nil || p.enforce != enforce || fetched != times {
-			t.Errorf("%s: enforce %v, fetched %d times, %v", what, p.enforce, fetched, err)
+		p, got, err := s.policy(t.Context(), "example.org")
+		if err != nil || p.enforce != enforce || fetched != times || got != problem {
+			t.Errorf("%s: enforce %v, fetched %d times, problem %q, %v", what, p.enforce, fetched, got, err)
 		}
 	}
-	check("the first time", true, 1)
-	check("again", true, 1)
+	check("the first time", true, 1, "")
+	check("again", true, 1, "")
 	delete(dns, "_mta-sts.example.org")
-	check("the record is gone", true, 1)
+	check("the record is gone", true, 1, "")
 	dns["_mta-sts.example.org"] = answer{txt: []string{"v=STSv1; id=2"}}
 	failure = errors.New("no answer")
-	check("the website is gone", true, 2)
-	check("not at once again", true, 2)
+	check("the website is gone", true, 2, failedPolicyFetch)
+	check("not at once again", true, 2, failedPolicyFetch)
 	s.failed, failure, text = nil, nil, strings.Replace(text, "enforce", "none", 1)
-	check("another policy", false, 3)
+	check("another policy", false, 3, "")
 }
 
 func TestParsePolicy(t *testing.T) {
@@ -319,37 +476,6 @@ func TestRelay(t *testing.T) {
 	for _, bad := range []string{"", "http://x", "smtp://", "smtp://x/y", "a b"} {
 		if _, err := ParseRelay(bad); err == nil {
 			t.Errorf("%q is accepted", bad)
-		}
-	}
-}
-
-func TestSendFrom(t *testing.T) {
-	c := New("mx.example.com", fakeDNS{"example.org": {ips: []string{"2001:db8::1"}}}, memory{}, slog.New(slog.DiscardHandler))
-	if err := c.SendFrom([]netip.Addr{netip.MustParseAddr("192.0.2.5")}); err == nil || !strings.Contains(err.Error(), "192.0.2.5 is not an address of this server") {
-		t.Errorf("an address of somebody else: %v", err)
-	}
-	// All of 127.0.0.0/8 is this machine.
-	if err := c.SendFrom([]netip.Addr{netip.MustParseAddr("127.0.0.5")}); err != nil {
-		t.Skip(err)
-	}
-	if _, err := c.Connect(t.Context(), "example.org"); err == nil || !strings.Contains(err.Error(), "cannot send from an address of the same kind") {
-		t.Errorf("over IPv6: %v", err)
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	_, port, _ := net.SplitHostPort(listener.Addr().String())
-	// The relay has a name, and its address can be of any kind.
-	for _, host := range []string{"127.0.0.1", "localhost"} {
-		conn, err := c.dial(t.Context(), "tcp", net.JoinHostPort(host, port))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		if got := conn.LocalAddr().(*net.TCPAddr).IP.String(); got != "127.0.0.5" {
-			t.Errorf("to %s it comes from %s", host, got)
 		}
 	}
 }

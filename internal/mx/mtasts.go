@@ -10,13 +10,12 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/public"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -36,9 +35,13 @@ const (
 
 // policy is an MTA-STS policy (RFC 8461, 3.2).
 type policy struct {
-	enforce bool
-	hosts   []string
-	maxAge  time.Duration
+	// enforce: no mail goes when it is not followed. With testing it does, and the domain only wants
+	// to hear of it.
+	enforce, testing bool
+	hosts            []string
+	maxAge           time.Duration
+	// lines are the text.
+	lines []string
 }
 
 func parsePolicy(text string) (policy, error) {
@@ -49,6 +52,7 @@ func parsePolicy(text string) (policy, error) {
 		if !ok {
 			continue
 		}
+		p.lines = append(p.lines, strings.TrimSpace(line))
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
 		if name == "mx" {
 			p.hosts = append(p.hosts, strings.ToLower(strings.TrimSuffix(value, ".")))
@@ -61,7 +65,7 @@ func parsePolicy(text string) (policy, error) {
 	if seen["version"] != "STSv1" || err != nil || mode != "enforce" && mode != "testing" && mode != "none" || mode != "none" && len(p.hosts) == 0 {
 		return policy{}, errors.New("the MTA-STS policy is not valid")
 	}
-	p.enforce, p.maxAge = mode == "enforce", min(time.Duration(age)*time.Second, maxPolicyAge)
+	p.enforce, p.testing, p.maxAge = mode == "enforce", mode == "testing", min(time.Duration(age)*time.Second, maxPolicyAge)
 	return p, nil
 }
 
@@ -87,52 +91,66 @@ type sts struct {
 	fetch func(ctx context.Context, domain string) (string, error)
 
 	mu     sync.Mutex
-	failed map[string]time.Time
+	failed map[string]policyFailure
 }
 
-// policy gives the policy to follow for a domain; without one it is the zero policy. Only a
-// database that does not answer is an error.
-func (s *sts) policy(ctx context.Context, domain string) (policy, error) {
+type policyFailure struct {
+	kind string
+	at   time.Time
+}
+
+// policy gives the policy to follow for a domain; without one it is the zero policy. problem is the
+// kind of failure when DNS says that there is a new one, and that cannot be used. Only a database
+// that does not answer is an error.
+func (s *sts) policy(ctx context.Context, domain string) (_ policy, problem string, _ error) {
 	id, text, err := s.known.MTASTSPolicy(ctx, domain)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return policy{}, err
+		return policy{}, "", err
 	}
 	// The one that is known counts until it expires, whatever DNS says or does not say: who
 	// wants to read the mail would hide the policy.
 	known, _ := parsePolicy(text)
 	records, err := s.dns.TXT(ctx, "_mta-sts."+domain)
 	if err != nil {
-		return known, nil
+		return known, "", nil
 	}
 	now := policyID(records)
-	if now == "" || now == id || s.failedJustNow(domain) {
-		return known, nil
+	if now == "" || now == id {
+		return known, "", nil
+	}
+	if problem := s.failedJustNow(domain); problem != "" {
+		return known, problem, nil
 	}
 	text, err = s.fetch(ctx, domain)
-	p := policy{}
+	p, problem := policy{}, failedPolicyFetch
 	if err == nil {
 		p, err = parsePolicy(text)
+		problem = failedPolicyWrong
 	}
 	if err != nil {
-		s.fail(domain)
-		return known, nil
+		s.fail(domain, problem)
+		return known, problem, nil
 	}
-	return p, s.known.SaveMTASTSPolicy(ctx, domain, now, text, time.Now().Add(p.maxAge))
+	return p, "", s.known.SaveMTASTSPolicy(ctx, domain, now, text, time.Now().Add(p.maxAge))
 }
 
-func (s *sts) failedJustNow(domain string) bool {
+// failedJustNow gives the kind of the failure when it is too soon to fetch a policy again.
+func (s *sts) failedJustNow(domain string) (kind string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return time.Since(s.failed[domain]) < fetchAgain
+	if f := s.failed[domain]; time.Since(f.at) < fetchAgain {
+		return f.kind
+	}
+	return ""
 }
 
-func (s *sts) fail(domain string) {
+func (s *sts) fail(domain, kind string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failed == nil || len(s.failed) > 10_000 {
-		s.failed = map[string]time.Time{}
+		s.failed = map[string]policyFailure{}
 	}
-	s.failed[domain] = time.Now()
+	s.failed[domain] = policyFailure{kind, time.Now()}
 }
 
 // policyID gives the id in the record at _mta-sts.<domain>, or nothing.
@@ -164,14 +182,7 @@ func policyID(records []string) string {
 var policyClient = &http.Client{
 	Timeout: 30 * time.Second,
 	Transport: &http.Transport{
-		DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
-			// The domain of a recipient decides where this goes.
-			to, err := netip.ParseAddrPort(address)
-			if err != nil || !allowed(to.Addr()) || to.Addr().IsPrivate() {
-				return fmt.Errorf("%s is not an address on the internet", address)
-			}
-			return nil
-		}}).DialContext,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, Control: public.Only}).DialContext, // the domain of a recipient decides where this goes
 		TLSHandshakeTimeout: 10 * time.Second,
 		DisableKeepAlives:   true,
 	},

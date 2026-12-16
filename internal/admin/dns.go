@@ -5,7 +5,10 @@ package admin
 
 import (
 	"context"
+	"errors"
+	"strings"
 
+	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -21,6 +24,9 @@ const (
 	// ForOpenPGP is only there when the server has OpenPGP keys of the domain: programs that find
 	// this name do not look for keys elsewhere.
 	ForOpenPGP = "openpgp"
+	// ForTLSReports is only there when postmaster at the domain of this server is an address here,
+	// because that gets the reports.
+	ForTLSReports = "tlsrpt"
 )
 
 // Record is a DNS record a domain needs.
@@ -63,6 +69,13 @@ func Records(ctx context.Context, s *store.Store, hostname, domain string) ([]Re
 		list = append(list, record)
 	}
 	list = append(list, txt(ForDMARC, "_dmarc."+domain, "v=DMARC1; p=quarantine"))
+	to, err := reportsTo(ctx, s, hostname)
+	if err != nil {
+		return nil, err
+	}
+	if to != "" {
+		list = append(list, txt(ForTLSReports, "_smtp._tls."+domain, "v=TLSRPTv1; rua=mailto:"+to))
+	}
 	for _, service := range []struct {
 		name string
 		port int
@@ -77,6 +90,25 @@ func Records(ctx context.Context, s *store.Store, hostname, domain string) ([]Re
 		list = append(list, Record{Purpose: ForOpenPGP, Name: openpgp.Host(domain), Type: "CNAME", TTL: recordTTL, Value: hostname})
 	}
 	return list, err
+}
+
+// reportsTo gives the address for what other servers report about this one: postmaster at its name or
+// at a domain above it. It is empty when nobody here has that.
+func reportsTo(ctx context.Context, s *store.Store, hostname string) (string, error) {
+	for domain := hostname; strings.Contains(domain, "."); _, domain, _ = strings.Cut(domain, ".") {
+		a := address.Address{Local: "postmaster", Domain: domain}
+		_, err := s.Route(ctx, a, 0, false)
+		if err == nil {
+			return a.String(), nil
+		}
+		if !errors.Is(err, store.ErrNoDomain) {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrLoop) || errors.Is(err, store.ErrOverQuota) {
+				err = nil
+			}
+			return "", err
+		}
+	}
+	return "", nil
 }
 
 // keyRecord gives the record other servers find the public half of a key in.
