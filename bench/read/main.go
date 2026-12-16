@@ -84,6 +84,12 @@ func main() {
 		step("get the headers of 5000, the first time", 1, func(client, int) { c.headers("1:5000") })
 		step("get the headers of 5000 again", 10, func(client, int) { c.headers("1:5000") })
 		step("search what is not read", 10, func(client, int) { c.do("SEARCH UNSEEN") })
+		// As webmail does. The first time another server can have to read the messages for it.
+		for _, sorting := range [][2]string{{"sort by date", "SORT (REVERSE DATE)"}, {"sort by subject", "SORT (SUBJECT)"}, {"put in threads", "THREAD REFERENCES"}} {
+			command := "UID " + sorting[1] + " UTF-8 ALL"
+			step(sorting[0]+", the first time", 1, func(client, int) { c.do(command) })
+			step(sorting[0]+" again", 10, func(client, int) { c.do(command) })
+		}
 		step("search the text of 5000", 10, func(client, int) { c.do("SEARCH " + some() + " BODY nowhere") })
 	}
 	step("ask for news", 200, func(c client, _ int) { c.news() })

@@ -86,7 +86,8 @@ func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, 
 
 // changed tells everybody who wants to know that changes were committed.
 func (s *Store) changed(ctx context.Context, account uint64, modseqs ...uint64) {
-	if own, ok := ctx.Value(ownKey{}).(*Own); ok {
+	own, _ := ctx.Value(ownKey{}).(*Own)
+	for ; own != nil; own = own.outer {
 		own.modseqs = append(own.modseqs, modseqs...)
 	}
 	s.hub.Changed(account)
@@ -95,14 +96,22 @@ func (s *Store) changed(ctx context.Context, account uint64, modseqs ...uint64) 
 // Own keeps which changes were made with its context, all of one account. Others change that
 // account at the same time, and this tells the difference. It is not for use by more than
 // one goroutine.
-type Own struct{ modseqs []uint64 }
+type Own struct {
+	modseqs []uint64
+	// outer is the one that its context was made with: that has the changes of this one too.
+	outer *Own
+}
 
 type ownKey struct{}
 
 // Context gives a context to make changes with.
 func (o *Own) Context(ctx context.Context) context.Context {
+	o.outer, _ = ctx.Value(ownKey{}).(*Own)
 	return context.WithValue(ctx, ownKey{}, o)
 }
+
+// Any tells whether there are changes.
+func (o *Own) Any() bool { return len(o.modseqs) > 0 }
 
 // After gives the last state after an older one with nothing but these changes in between:
 // who knows the older one and made these changes knows everything up to there.

@@ -26,6 +26,8 @@ type selected struct {
 	pending uidset.Set
 	// keywords are those that the client heard of, besides knownFlags.
 	keywords []string
+	// own are messages that the client put here itself in this command.
+	own uidset.Set
 }
 
 // messageFlags are flags as a client writes them.
@@ -160,7 +162,20 @@ func (c *conn) tellFlags(seq uint32, m *store.MailboxMessage) error {
 // update tells the client what changed in the mailbox since the last time. It only looks when
 // something changed in the account, or always with force. Without expunges it keeps for later
 // what is gone, because the numbers of the messages must stay the same now.
+//
+// After NOTIFY it only tells what the client wants to hear.
 func (c *conn) update(ctx context.Context, expunges, force bool) error {
+	if c.notifying.silent() {
+		c.mu.Lock()
+		c.changed = false
+		c.mu.Unlock()
+		return nil
+	}
+	return c.look(ctx, expunges, force)
+}
+
+// look is update, whatever the client said with NOTIFY.
+func (c *conn) look(ctx context.Context, expunges, force bool) error {
 	c.mu.Lock()
 	changed := c.changed
 	c.changed = false
@@ -195,25 +210,32 @@ func (c *conn) update(ctx context.Context, expunges, force bool) error {
 	if err := c.tellExpunged(gone); err != nil {
 		return err
 	}
-	count, last := box.view.count(), box.view.uids.Last()
+	last := box.view.uids.Last()
+	var added uidset.Set
 	for _, m := range changes.Changed {
 		if m.UID > last {
 			box.view.add(m.UID)
+			added.Add(m.UID)
 		}
 	}
-	if box.view.count() > count {
+	if len(added) > 0 {
 		c.out = fmt.Appendf(c.out, "* %d EXISTS\r\n", box.view.count())
 	}
 	c.tellKeywords(keywordsOf(changes.Changed))
 	for i := range changes.Changed {
 		// The flags of a new message are for the client to ask.
-		if m := &changes.Changed[i]; m.UID <= last {
+		if m := &changes.Changed[i]; m.UID <= last && (c.notifying == nil || c.notifying.selected.flags) {
 			if seq := box.view.seq(m.UID); seq > 0 {
 				if err := c.tellFlags(seq, m); err != nil {
 					return err
 				}
 			}
 		}
+	}
+	if len(added) > 0 {
+		err := c.fetchNew(ctx, added)
+		box.own = nil
+		return err
 	}
 	return nil
 }

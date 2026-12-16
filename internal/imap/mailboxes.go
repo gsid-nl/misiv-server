@@ -157,21 +157,7 @@ func (c *conn) tell(ctx context.Context, l listing) error {
 		if !fits(n) || !selected(n) && !inside[n.ID] {
 			continue
 		}
-		attributes := []string{`\HasNoChildren`}
-		if n.children > 0 {
-			attributes[0] = `\HasChildren`
-		}
-		if l.old && !n.IsSubscribed {
-			attributes = append(attributes, `\Noselect`)
-		}
-		if l.tellSubscribed && n.IsSubscribed {
-			attributes = append(attributes, `\Subscribed`)
-		}
-		if use := specialUse(n.Role); use != "" {
-			attributes = append(attributes, use)
-		}
-		c.out = fmt.Appendf(c.out, "* %s (%s) \"/\" ", word, strings.Join(attributes, " "))
-		c.out = c.quoteName(c.out, n.path)
+		c.startList(word, n, l.tellSubscribed)
 		if inside[n.ID] && !l.old {
 			c.out = append(c.out, ` ("CHILDINFO" ("SUBSCRIBED"))`...)
 		}
@@ -186,6 +172,25 @@ func (c *conn) tell(ctx context.Context, l listing) error {
 		}
 	}
 	return nil
+}
+
+// startList writes the answer to LIST or LSUB for a mailbox, without its end.
+func (c *conn) startList(word string, n *node, tellSubscribed bool) {
+	attributes := []string{`\HasNoChildren`}
+	if n.children > 0 {
+		attributes[0] = `\HasChildren`
+	}
+	if word == "LSUB" && !n.IsSubscribed {
+		attributes = append(attributes, `\Noselect`)
+	}
+	if tellSubscribed && n.IsSubscribed {
+		attributes = append(attributes, `\Subscribed`)
+	}
+	if use := specialUse(n.Role); use != "" {
+		attributes = append(attributes, use)
+	}
+	c.out = fmt.Appendf(c.out, "* %s (%s) \"/\" ", word, strings.Join(attributes, " "))
+	c.out = c.quoteName(c.out, n.path)
 }
 
 func (c *conn) namespace(_ context.Context, p *parser, _ string) (string, error) {

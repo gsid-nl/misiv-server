@@ -89,15 +89,18 @@ type conn struct {
 	// they are instead of encoded.
 	rev2, utf8, condstore, qresync bool
 
+	// notifying is nil until the client says with NOTIFY what it wants to hear.
+	notifying *notifying
 	// box is the mailbox that is open, or nil.
 	box *selected
 	// found is the result of the last search that was kept, which $ stands for.
 	found uidset.Set
 
 	// waiting: for input, so the connection can stop. changed: something changed in the
-	// account, and with idling that ends the waiting.
-	mu                                 sync.Mutex
-	waiting, stopping, changed, idling bool
+	// account, and with idling that ends the waiting. elsewhere is the same, and is for the
+	// mailboxes that are not open.
+	mu                                            sync.Mutex
+	waiting, stopping, changed, elsewhere, idling bool
 }
 
 // Serve runs the connection until it ends.
@@ -148,6 +151,9 @@ func (c *conn) serve(ctx context.Context) (err error) {
 	}
 	c.out = fmt.Appendf(c.out, "* OK [CAPABILITY %s] %s Misiv is ready\r\n", c.capabilities(), c.Hostname)
 	for {
+		if err := c.listen(ctx); err != nil {
+			return err
+		}
 		line, err := c.readLine()
 		if err != nil {
 			return err
@@ -269,7 +275,7 @@ func (c *conn) more() error {
 }
 
 // wait waits for input until a time, or with idling also until something changes in the
-// account. input is false when nothing came in.
+// account, which tellChanges tells of. input is false when nothing came in.
 func (c *conn) wait(until time.Time, idling bool) (input bool, err error) {
 	if c.broken == nil {
 		c.broken = c.flush()
@@ -288,7 +294,7 @@ func (c *conn) wait(until time.Time, idling bool) (input bool, err error) {
 		c.mu.Unlock()
 		c.broken = errStopping
 		return false, c.broken
-	case idling && c.changed:
+	case idling && (c.changed || c.elsewhere):
 		c.mu.Unlock()
 		return false, nil
 	}
@@ -314,12 +320,12 @@ func (c *conn) wait(until time.Time, idling bool) (input bool, err error) {
 	return false, err
 }
 
-// wake has a connection that waits in IDLE look at what changed. The hub calls it, also for
+// wake has a connection that waits in IDLE or after NOTIFY look at what changed. The hub calls it, also for
 // the changes of this connection itself.
 func (c *conn) wake() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.changed = true
+	c.changed, c.elsewhere = true, true
 	if c.waiting && c.idling {
 		c.raw.SetReadDeadline(time.Unix(1, 0))
 	}
@@ -409,7 +415,12 @@ func (c *conn) command(ctx context.Context, line string) error {
 		p.space()
 		name += " " + p.keyword()
 	}
+	var own store.Own
+	if c.notifying != nil {
+		ctx = own.Context(ctx)
+	}
 	done, err := c.run(ctx, p, tag, name)
+	c.knowOwn(ctx, &own)
 	if err == nil {
 		// The client hears what changed before the answer, and can count on it after that.
 		err = c.update(ctx, !keepsNumbers[name], false)
@@ -489,6 +500,7 @@ func init() {
 		"LOGIN":        {beforeLogin, (*conn).login},
 		"AUTHENTICATE": {beforeLogin, (*conn).authenticate},
 		"ENABLE":       {afterLogin, (*conn).enable},
+		"NOTIFY":       {afterLogin, (*conn).notify},
 		"COMPRESS":     {afterLogin, (*conn).compress},
 		"SELECT":       {afterLogin, (*conn).selectMailbox},
 		"EXAMINE":      {afterLogin, (*conn).examine},

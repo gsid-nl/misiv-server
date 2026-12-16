@@ -196,6 +196,9 @@ func (c *conn) copyTo(ctx context.Context, p *parser, byUID, move bool) (string,
 		from.Add(copied.From[i])
 		there.Add(copied.To[i])
 	}
+	if c.isOpen(to) {
+		c.box.own = there
+	}
 	code := fmt.Sprintf("[COPYUID %d %s %s]", copied.UIDValidity, from, there)
 	if !move {
 		return code + " Copied", nil
@@ -239,7 +242,7 @@ func (c *conn) expungeThese(ctx context.Context, p *parser, byUID bool) (string,
 
 // expunged tells what is gone, after a command that removed messages.
 func (c *conn) expunged(ctx context.Context) (string, error) {
-	if err := c.update(ctx, true, true); err != nil {
+	if err := c.look(ctx, true, true); err != nil {
 		return "", err
 	}
 	if c.qresync {
@@ -370,6 +373,9 @@ func (c *conn) append(ctx context.Context, p *parser, _ string) (string, error) 
 		if uids.Add(a.UID); deleted[i] {
 			gone.Add(a.UID)
 		}
+	}
+	if c.isOpen(n) {
+		c.box.own = uids
 	}
 	if len(gone) > 0 {
 		if _, err := c.Store.ChangeMailboxFlags(ctx, c.user.Account, n.ID, gone, store.MailboxFlags{AddDeleted: true}); err != nil {

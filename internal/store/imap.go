@@ -107,14 +107,32 @@ func (s *Store) uidList(ctx context.Context, query string, args ...any) (uidset.
 	return list, err
 }
 
+// highestModSeq is SQL for the MODSEQ of the last change in the mailbox b.
+const highestModSeq = `GREATEST(b.created_modseq,
+	COALESCE((SELECT MAX(modseq) FROM mailbox_messages WHERE mailbox_id = b.id), 0),
+	COALESCE((SELECT MAX(modseq) FROM deleted_messages WHERE mailbox_id = b.id), 0),
+	COALESCE((SELECT MAX(modseq) FROM expunged_uids WHERE mailbox_id = b.id), 0))`
+
 // HighestModSeq gives the MODSEQ of the last change in a mailbox.
 func (s *Store) HighestModSeq(ctx context.Context, account, mailbox uint64) (modseq uint64, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT GREATEST(b.created_modseq,
-			COALESCE((SELECT MAX(modseq) FROM mailbox_messages WHERE mailbox_id = b.id), 0),
-			COALESCE((SELECT MAX(modseq) FROM deleted_messages WHERE mailbox_id = b.id), 0),
-			COALESCE((SELECT MAX(modseq) FROM expunged_uids WHERE mailbox_id = b.id), 0))
-		FROM mailboxes b WHERE b.id = ? AND b.account_id = ?`, mailbox, account).Scan(&modseq)
+	err = s.db.QueryRowContext(ctx, "SELECT "+highestModSeq+" FROM mailboxes b WHERE b.id = ? AND b.account_id = ?", mailbox, account).Scan(&modseq)
 	return modseq, notFound(err)
+}
+
+// HighestModSeqs gives that of every mailbox of an account.
+func (s *Store) HighestModSeqs(ctx context.Context, account uint64) (map[uint64]uint64, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT b.id, "+highestModSeq+" FROM mailboxes b WHERE b.account_id = ?", account)
+	if err != nil {
+		return nil, err
+	}
+	all := map[uint64]uint64{}
+	err = scanAll(rows, func() error {
+		var mailbox, modseq uint64
+		err := rows.Scan(&mailbox, &modseq)
+		all[mailbox] = modseq
+		return err
+	})
+	return all, err
 }
 
 // MailboxChanges is what changed in a mailbox.

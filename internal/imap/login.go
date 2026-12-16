@@ -26,7 +26,7 @@ func (c *conn) capabilities() string {
 		}
 		return list + " NAMESPACE UNSELECT UIDPLUS MULTIAPPEND ESEARCH SEARCHRES LIST-EXTENDED LIST-STATUS MOVE BINARY CHILDREN SPECIAL-USE CREATE-SPECIAL-USE" +
 			" SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES THREAD=REFS" +
-			" STATUS=SIZE CONDSTORE QRESYNC OBJECTID PREVIEW WITHIN UTF8=ACCEPT QUOTA QUOTA=RES-STORAGE" + fmt.Sprintf(" APPENDLIMIT=%d", c.MaxMessageBytes)
+			" NOTIFY STATUS=SIZE CONDSTORE QRESYNC OBJECTID PREVIEW WITHIN UTF8=ACCEPT QUOTA QUOTA=RES-STORAGE" + fmt.Sprintf(" APPENDLIMIT=%d", c.MaxMessageBytes)
 	case c.mayLogIn():
 		return list + " SASL-IR AUTH=PLAIN"
 	default:
@@ -217,41 +217,15 @@ func (c *conn) idle(ctx context.Context, p *parser, _ string) (string, error) {
 		return "", err
 	}
 	c.out = append(c.out, "+ Waiting for changes\r\n"...)
-	if err := c.update(ctx, true, true); err != nil {
+	if err := c.tellChanges(ctx, true, true); err != nil {
 		return "", err
 	}
-	looked := time.Now()
-	for {
-		if bytes.IndexByte(c.in.Unread(), '\n') >= 0 || len(c.in.Unread()) > 1000 {
-			line, err := c.readLine()
-			if err == nil && !strings.EqualFold(line, "DONE") {
-				err = bad("IDLE ends with DONE")
-			}
-			return "", err
-		}
-		until, wake := time.Now().Add(c.checkEvery), true
-		if c.hasChanged() {
-			// A mailbox that gets a lot of mail is not looked at for every message.
-			if until = looked.Add(c.pause); time.Now().After(until) {
-				if err := c.update(ctx, true, false); err != nil {
-					return "", err
-				}
-				looked = time.Now()
-				continue
-			}
-			wake = false
-		}
-		if _, err := c.wait(until, wake); err != nil {
-			return "", err
-		}
-		if err := c.checkUser(ctx); err != nil {
-			return "", err
-		}
+	if err := c.watch(ctx, time.Time{}, true, func() bool { return bytes.IndexByte(c.in.Unread(), '\n') >= 0 || len(c.in.Unread()) > 1000 }); err != nil {
+		return "", err
 	}
-}
-
-func (c *conn) hasChanged() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.changed
+	line, err := c.readLine()
+	if err == nil && !strings.EqualFold(line, "DONE") {
+		err = bad("IDLE ends with DONE")
+	}
+	return "", err
 }
