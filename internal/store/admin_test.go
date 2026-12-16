@@ -229,6 +229,11 @@ func TestRemoveAccount(t *testing.T) {
 	if _, err := f.Upload(f.ctx, f.account, f.spool("a file")); err != nil {
 		t.Fatal(err)
 	}
+	_, old := f.send(NewOutgoing{Account: f.account, Content: f.spool("old"), Sender: "ada@example.com", Recipients: to("old@example.org")})
+	f.finish(all(f.deliveries(old...)[0], Delivered, "250"))
+	if _, err := f.RemoveOldOutgoing(f.ctx, f.clock.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	sent, waiting := f.submit(time.Time{}, "eve@example.org")
 
 	if err := f.RemoveAccount(f.ctx, f.account); err != nil {

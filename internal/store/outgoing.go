@@ -549,16 +549,33 @@ func (s *Store) RemoveOldOutgoing(ctx context.Context, before time.Time) (int, e
 		return 0, err
 	}
 	for removed := 0; ; {
-		// One whose submission was made meanwhile is left for the next time.
-		result, err := s.exec(ctx, `DELETE FROM outgoing WHERE finished_at < ? AND NOT EXISTS (SELECT 1 FROM submissions WHERE submissions.outgoing_id = outgoing.id)
-			ORDER BY finished_at LIMIT 500`, before.UTC())
-		if err != nil {
+		var ids []any
+		err := s.transaction(ctx, func(tx *sql.Tx) error {
+			ids = nil
+			// One whose submission was made meanwhile is left for the next time.
+			rows, err := tx.QueryContext(ctx, `SELECT id FROM outgoing WHERE finished_at < ? AND NOT EXISTS (SELECT 1 FROM submissions WHERE submissions.outgoing_id = outgoing.id)
+				ORDER BY finished_at LIMIT 500 FOR UPDATE`, before.UTC())
+			if err != nil {
+				return err
+			}
+			if err := scanAll(rows, func() error {
+				var id uint64
+				err := rows.Scan(&id)
+				ids = append(ids, id)
+				return err
+			}); err != nil || len(ids) == 0 {
+				return err
+			}
+			if err := rememberWrittenTo(ctx, tx, ids); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, "DELETE FROM outgoing WHERE id IN ("+marks(len(ids), "?")+")", ids...)
+			return err
+		})
+		if err != nil || len(ids) == 0 {
 			return removed, err
 		}
-		n, err := result.RowsAffected()
-		if removed += int(n); err != nil || n == 0 {
-			return removed, err
-		}
+		removed += len(ids)
 	}
 }
 

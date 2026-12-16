@@ -180,7 +180,8 @@ Spam is recognised in three ways, while the sender is still on the line:
   and stayed where it was as examples of that. It starts to work once ten messages were moved to
   Junk, and what it takes for spam goes there too. `go run ./bench/spam` measures it on a collection
   of mail. Of the one of SpamAssassin it finds 91% of the spam once it has seen 700 spam and 1400
-  other messages, and takes 0.16% of the other mail for spam.
+  other messages, and takes 0.16% of the other mail for spam. What comes from somebody that the
+  account wrote to before it never takes for spam, when SPF or DKIM shows that they sent it.
 - Another program can look at every message, and say that it is spam or has to be refused. It has
   to speak the protocol of [rspamd](https://docs.rspamd.com/developers/protocol), so rspamd itself
   fits: give it the address of its controller, which also learns from what people move. When it does

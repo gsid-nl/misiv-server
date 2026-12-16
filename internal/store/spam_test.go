@@ -237,6 +237,15 @@ func TestFilter(t *testing.T) {
 	if n := len(f.list(grace, f.mailbox(grace, RoleInbox))); n != 1 {
 		t.Errorf("another account, which learned nothing, has %d in its inbox", n)
 	}
+	// Somebody that this account wrote to can write what they like.
+	f.send(NewOutgoing{Account: f.account, Content: f.spool("hello"), Sender: "ada@example.com", Recipients: []NewRecipient{{Address: f.address("win100@prize.example")}}})
+	for author, junk := range map[string]int{"win100@prize.example": 0, "win101@prize.example": 1} {
+		to.Author = f.address(author)
+		if a := f.arrive(to, spamText(100), out); len(a.Junk) != junk || len(a.Due) != 1-junk {
+			t.Errorf("from %s: %+v", author, a)
+		}
+	}
+	to = route()
 	for _, body := range []string{hamText(200), "Subject: x\r\n\r\nSomething else that nobody has ever seen before\r\n"} {
 		if a := f.arrive(to, body, out); len(a.Junk) != 0 || len(a.Due) != 1 {
 			t.Errorf("%q: %+v", body, a)

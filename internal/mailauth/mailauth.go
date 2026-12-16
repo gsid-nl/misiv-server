@@ -105,6 +105,16 @@ type Result struct {
 	ARC   arc.Chain
 }
 
+// FromAuthor tells whether it is certain that the message comes from the domain in From. For one that
+// says nothing with DMARC, SPF or a signature must pass for exactly that domain.
+func (r Result) FromAuthor() bool {
+	if r.DMARC.Result != None {
+		return r.DMARC.Result == Pass || r.DMARC.Forwarded
+	}
+	return r.SPF.Result == Pass && r.SPF.Domain == r.DMARC.Domain ||
+		slices.ContainsFunc(r.DKIM, func(s DKIM) bool { return s.Result == Pass && s.Domain == r.DMARC.Domain })
+}
+
 // Checker checks messages.
 type Checker struct {
 	dns     Resolver

@@ -246,6 +246,10 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if forgedSender(result) {
 		route.Away = nil
 	}
+	if result.FromAuthor() {
+		// One that cannot be read is nobody that somebody wrote to.
+		route.Author, _ = address.ParseRemote(author)
+	}
 	role := store.RoleInbox
 	if len(s.junk) > 0 {
 		role = store.RoleJunk

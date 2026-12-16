@@ -198,6 +198,28 @@ func TestHeader(t *testing.T) {
 	}
 }
 
+func TestFromAuthor(t *testing.T) {
+	spf := func(result, domain string) SPF { return SPF{Result: result, Domain: domain} }
+	for name, test := range map[string]struct {
+		r    Result
+		want bool
+	}{
+		"pass":            {Result{DMARC: DMARC{Result: Pass}}, true},
+		"fail":            {Result{SPF: spf(Pass, "example.org"), DMARC: DMARC{Result: Fail, Domain: "example.org"}}, false},
+		"forwarded":       {Result{DMARC: DMARC{Result: Fail, Forwarded: true}}, true},
+		"no DNS":          {Result{SPF: spf(Pass, "example.org"), DMARC: DMARC{Result: TempError, Domain: "example.org"}}, false},
+		"nothing":         {Result{SPF: spf(None, "example.org"), DMARC: DMARC{Result: None, Domain: "example.org"}}, false},
+		"SPF":             {Result{SPF: spf(Pass, "example.org"), DMARC: DMARC{Result: None, Domain: "example.org"}}, true},
+		"SPF of another":  {Result{SPF: spf(Pass, "example.net"), DMARC: DMARC{Result: None, Domain: "example.org"}}, false},
+		"signature":       {Result{DKIM: []DKIM{{Result: Pass, Domain: "example.net"}, {Result: Pass, Domain: "example.org"}}, DMARC: DMARC{Result: None, Domain: "example.org"}}, true},
+		"wrong signature": {Result{DKIM: []DKIM{{Result: Fail, Domain: "example.org"}, {Result: Pass, Domain: "example.net"}}, DMARC: DMARC{Result: None, Domain: "example.org"}}, false},
+	} {
+		if got := test.r.FromAuthor(); got != test.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
 // badResolver is a DNS with a bug.
 type badResolver struct{ testdns.Records }
 

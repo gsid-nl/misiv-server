@@ -388,9 +388,13 @@ func (s *Store) emptyAccount(ctx context.Context, tx *sql.Tx, account uint64) (m
 		}
 		return true, s.checkLater(ctx, tx, hashes)
 	}
+	// Before written_to, which gets what is removed from here.
+	if _, err := tx.ExecContext(ctx, "UPDATE outgoing SET account_id = NULL WHERE account_id = ?", account); err != nil {
+		return false, err
+	}
 	// These can have many rows for each message.
 	const most = 10_000
-	for _, table := range []string{"word_segments", "spam_lessons", "spam_learned", "spam_words", "thread_refs", "destroyed"} {
+	for _, table := range []string{"word_segments", "spam_lessons", "spam_learned", "spam_words", "written_to", "thread_refs", "destroyed"} {
 		result, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id = ? LIMIT ?", account, most)
 		if err != nil {
 			return false, err
@@ -401,7 +405,6 @@ func (s *Store) emptyAccount(ctx context.Context, tx *sql.Tx, account uint64) (m
 	}
 	for _, query := range []string{
 		"DELETE FROM submissions WHERE account_id = ?",
-		"UPDATE outgoing SET account_id = NULL WHERE account_id = ?",
 		"DELETE FROM mailboxes WHERE account_id = ?",
 	} {
 		if _, err := tx.ExecContext(ctx, query, account); err != nil {

@@ -15,8 +15,11 @@ import (
 	"testing"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/bayes"
+	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
 	"github.com/gsid-nl/misiv-server/internal/filter"
+	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdns"
 )
@@ -107,6 +110,61 @@ func TestDomainBlocklist(t *testing.T) {
 	if want := `junk="[blocklist dbl.example has bad.example]"`; !strings.Contains(log.String(), want) {
 		t.Errorf("the log does not say %s", want)
 	}
+}
+
+// Mail from somebody that the account wrote to is not for Junk, when it is certain that it is theirs.
+func TestKnownSender(t *testing.T) {
+	f := newFixture(t, nil)
+	f.dns["example.org"] = []string{"v=spf1 ip4:127.0.0.1 -all"}
+	c := f.connect()
+	c.send(hello, "250", "ada@example.com")
+	// The filter takes a second one like it for spam.
+	stored := f.messages(f.ada, store.RoleInbox)[0]
+	parsed, err := message.Parse(strings.NewReader(stored))
+	if err != nil {
+		t.Fatal(err)
+	}
+	words, err := bayes.Words(parsed, strings.NewReader(stored))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, word := range append(words, 0) {
+		ham := 0
+		if word == 0 {
+			ham = 100
+		}
+		if _, err := f.db.Exec("INSERT INTO spam_words (account_id, word, spam, ham, learned_on) VALUES (?, ?, 100, ?, NOW())", f.ada, word, ham); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.db.Exec("UPDATE accounts SET filters_spam = 1 WHERE id = ?", f.ada); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string, inbox, junk int) {
+		t.Helper()
+		c.send(hello, "250", "ada@example.com")
+		if i, j := len(f.messages(f.ada, store.RoleInbox)), len(f.messages(f.ada, store.RoleJunk)); i != inbox || j != junk {
+			t.Errorf("%s: %d in the inbox and %d in junk", what, i, j)
+		}
+	}
+	check("a stranger", 1, 1)
+	spooler, err := blob.NewSpooler(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool := spooler.New(100)
+	defer spool.Close()
+	io.WriteString(spool, "hello")
+	to, err := address.ParseRemote("ada@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.store.AddOutgoing(t.Context(), store.NewOutgoing{Account: f.ada, Sender: "ada@example.com", Content: spool, Recipients: []store.NewRecipient{{Address: to}}}); err != nil {
+		t.Fatal(err)
+	}
+	check("somebody known", 2, 1)
+	f.dns["example.org"] = []string{"v=spf1 ?all"}
+	check("somebody who says so", 2, 2)
 }
 
 func TestOtherFilter(t *testing.T) {

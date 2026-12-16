@@ -30,6 +30,9 @@ type Route struct {
 	Accounts []uint64
 	// Filtered are those of them whose own spam filter looks at it.
 	Filtered []uint64
+	// Author is who certainly wrote it, or nobody when that is not sure. The filter of an account that
+	// wrote to them before does not take it for spam.
+	Author address.Address
 	// Away are those of them that can have an answer for who writes to them.
 	Away     []uint64
 	Forwards []Forward

@@ -257,7 +257,8 @@ type Arrival struct {
 // Deliver puts a message that came in for several accounts in all of them, or in none: the
 // sender gets one answer for the whole message, and sends it again to everybody when that
 // is an error. It goes to the mailbox with the role, or to the inbox when an account has no
-// mailbox with that role. What goes to the inbox is first shown to the filter of the account.
+// mailbox with that role. What goes to the inbox is first shown to the filter of the account,
+// which lets through what comes from somebody the account wrote to.
 //
 // forwards are messages to send on, with the same bytes; their Content and Blob are not used.
 // They are stored together with the message, and their deliveries are for the queue, as those
@@ -290,12 +291,22 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 			return Arrival{}, err
 		}
 		for account, score := range scores {
-			if score >= bayes.Spam {
-				if out.Junk == nil {
-					out.Junk = map[uint64]float64{}
-				}
-				out.Junk[account] = score
+			if score < bayes.Spam {
+				continue
 			}
+			if to.Author.Domain != "" {
+				known, err := s.wroteTo(ctx, account, to.Author)
+				if err != nil {
+					return Arrival{}, err
+				}
+				if known {
+					continue
+				}
+			}
+			if out.Junk == nil {
+				out.Junk = map[uint64]float64{}
+			}
+			out.Junk[account] = score
 		}
 		forwards = withoutJunk(forwards, to.Forwards, out.Junk)
 	}
