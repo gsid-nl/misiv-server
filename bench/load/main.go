@@ -15,11 +15,14 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/gsid-nl/misiv-server/bench/words"
 )
 
 func main() {
@@ -32,6 +35,8 @@ func main() {
 	from := flag.String("from", "load@bench.invalid", "who sends")
 	domain := flag.String("domain", "example.com", "the domain of the recipients")
 	login := flag.String("login", "", "the password to log in with, for the address in -from")
+	asWords := flag.Bool("words", false, "every message has a text of its own, of words, to search in")
+	maildir := flag.String("maildir", "", "do not send the messages, but put them in this directory")
 	flush := flag.String("flush", "", "only measure how long the disk of this directory takes to make 4 KB safe")
 	flag.Parse()
 	if *flush != "" {
@@ -40,6 +45,16 @@ func main() {
 	}
 
 	body := text(*size)
+	content := func(n int) []byte {
+		if *asWords {
+			return append(header(*from, n), words.Text(n, *size)...)
+		}
+		return append(header(*from, n), body...)
+	}
+	if *maildir != "" {
+		fill(*maildir, *count, content)
+		return
+	}
 	var next atomic.Int64
 	times := make([][]time.Duration, *connections)
 	var wg sync.WaitGroup
@@ -64,14 +79,14 @@ func main() {
 					io.WriteString(conn, "QUIT\r\n")
 					return
 				}
-				content := append(header(*from, n), body...)
+				message := append(content(n), ".\r\n"...)
 				began := time.Now()
 				s.do("MAIL FROM:<"+*from+">\r\n", "250")
 				for r := range *recipients {
 					s.do(fmt.Sprintf("RCPT TO:<u%d@%s>\r\n", (n+r)%*users, *domain), "250")
 				}
 				s.do("DATA\r\n", "354")
-				s.do(string(content), "250")
+				s.do(string(message), "250")
 				times[c] = append(times[c], time.Since(began))
 			}
 		})
@@ -126,7 +141,27 @@ func text(size int) []byte {
 		rand.Read(line)
 		b = append(base64.StdEncoding.AppendEncode(b, line), "\r\n"...)
 	}
-	return append(b, ".\r\n"...)
+	return b
+}
+
+// fill puts messages in a directory of Dovecot, where another server would get them one by one.
+func fill(dir string, count int, content func(n int) []byte) {
+	for _, name := range []string{"new", "cur", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0o700); err != nil {
+			log.Fatal(err)
+		}
+	}
+	var files sync.WaitGroup
+	for worker := range 8 {
+		files.Go(func() {
+			for n := worker; n < count; n += 8 {
+				if err := os.WriteFile(filepath.Join(dir, "new", fmt.Sprintf("%d.M1P1.bench", 1765000000+n)), content(n), 0o600); err != nil {
+					log.Fatal(err)
+				}
+			}
+		})
+	}
+	files.Wait()
 }
 
 type session struct {

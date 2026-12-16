@@ -9,8 +9,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/auth"
@@ -389,7 +392,10 @@ func TestMethodErrors(t *testing.T) {
 		{"Email/get", `{"accountId": "a1", "properties": ["header:From:asDate"]}`, "invalidArguments"},
 		{"Email/get", `{"accountId": "a1", "properties": ["header:From:asRaw:any"]}`, "invalidArguments"},
 		{"Email/get", `{"accountId": "a1", "bodyProperties": ["color"]}`, "invalidArguments"},
-		{"Email/query", `{"accountId": "a1", "filter": {"body": "x"}}`, "unsupportedFilter"},
+		{"Email/query", `{"accountId": "a1", "filter": {"color": "x"}}`, "unsupportedFilter"},
+		{"Email/query", `{"accountId": "a1", "filter": {"header": []}}`, "invalidArguments"},
+		{"Email/query", `{"accountId": "a1", "filter": {"header": ["a", "b", "c"]}}`, "invalidArguments"},
+		{"Email/query", `{"accountId": "a1", "filter": {"header": "a"}}`, "invalidArguments"},
 		{"Email/query", `{"accountId": "a1", "filter": {"operator": "XOR", "conditions": []}}`, "invalidArguments"},
 		{"Email/query", `{"accountId": "a1", "filter": {"before": "yesterday"}}`, "invalidArguments"},
 		{"Email/query", `{"accountId": "a1", "filter": {"minSize": "a"}}`, "invalidArguments"},
@@ -604,6 +610,68 @@ func TestEmailQuery(t *testing.T) {
 	f.one("SearchSnippet/get", `{"accountId": "a1", "filter": {"text": "cafe MORE"}, "emailIds": ["`+a+`", "`+b+`", "m999"]}`,
 		`SearchSnippet/get {"list": [{"emailId": "`+a+`", "subject": "<mark>Café</mark> &amp; &lt;b&gt;<mark>more</mark>&lt;/b&gt;", "preview": null},
 		{"emailId": "`+b+`", "subject": null, "preview": null}], "notFound": ["m999"]}`)
+
+	// In the text, also that of a page, and in the header.
+	c := f.deliver("From: Bob <b@example.org>\nX-Color: Dark red\nContent-Type: text/html\n\n<p>The <i>menu</i> &lt;of\nthe day&gt; is at the Café.</p><style>zoe</style>")
+	query(`"filter": {"body": "menu cafe"}`, `{"ids": ["`+c+`"]}`)
+	query(`"filter": {"body": "\"of the day\""}`, `{"ids": ["`+c+`"]}`)
+	query(`"filter": {"body": "\"day the\""}`, `{"ids": []}`)
+	query(`"filter": {"body": "zoe"}`, `{"ids": []}`)
+	query(`"filter": {"text": "zoe"}`, `{"ids": ["`+a+`"]}`)
+	query(`"filter": {"text": "menu bob"}`, `{"ids": ["`+c+`"]}`)
+	query(`"filter": {"text": "cafe"}, "calculateTotal": true`, `{"ids": ["`+c+`", "`+a+`"], "total": 2}`)
+	query(`"filter": {"text": "x-color"}`, `{"ids": []}`)
+	query(`"filter": {"header": ["x-color"]}`, `{"ids": ["`+c+`"]}`)
+	query(`"filter": {"header": ["X-Color", "RED"]}`, `{"ids": ["`+c+`"]}`)
+	query(`"filter": {"header": ["X-Color", "blue"]}`, `{"ids": []}`)
+	query(`"filter": {"operator": "NOT", "conditions": [{"header": ["Subject"]}]}`, `{"ids": ["`+c+`"]}`)
+	f.one("SearchSnippet/get", `{"accountId": "a1", "filter": {"operator": "OR", "conditions": [{"text": "cafe"}, {"body": "\"the day\""}]}, "emailIds": ["`+a+`", "`+c+`"]}`,
+		`SearchSnippet/get {"list": [{"emailId": "`+a+`", "subject": "<mark>Café</mark> &amp; &lt;b&gt;more&lt;/b&gt;", "preview": null},
+		{"emailId": "`+c+`", "subject": null, "preview": "The menu &lt;of <mark>the day</mark>&gt; is at the <mark>Café</mark>."}], "notFound": null}`)
+}
+
+func TestExcerpt(t *testing.T) {
+	long := strings.Repeat("word and ", 100)
+	for _, test := range []struct {
+		text, want string
+		words      []string
+	}{
+		{"", "", []string{"a"}},
+		{"a b", "", []string{"c", ""}},
+		{"one\n\ntwo  three", "one <mark>two</mark> three", []string{"two"}},
+		{long + "here" + long, "", []string{"nowhere"}},
+		{long + "here <" + long, "and word and word and word and word and word and word and <mark>here</mark> &lt;word and", []string{"here"}},
+		{strings.Repeat("é", 500) + "x", strings.Repeat("é", 30) + "<mark>x</mark>", []string{"x"}},
+		{strings.Repeat("&", 300) + "x", "", []string{"&x"}},
+	} {
+		got, _ := excerpt(test.text, test.words).(string)
+		if !strings.HasPrefix(got, test.want) || test.want == "" && got != "" || len(got) > maxExcerpt {
+			t.Errorf("%.20q %q: %q", test.text, test.words, got)
+		}
+	}
+	// Whatever is in the text, it is not too long and what is marked is the word.
+	random := rand.New(rand.NewPCG(1, 2))
+	letters := []rune("ab é&<東\n\"")
+	for range 3000 {
+		var b strings.Builder
+		for range random.IntN(600) {
+			b.WriteRune(letters[random.IntN(len(letters))])
+		}
+		text := b.String()
+		word := []string{"a", "ab", "e", "é&", "東東", "aaaaa", "a e"}[random.IntN(7)]
+		got, ok := excerpt(text, []string{store.Fold(word)}).(string)
+		there := strings.Contains(store.Fold(strings.Join(strings.Fields(text), " ")), store.Fold(word))
+		if ok != there || len(got) > maxExcerpt || !utf8.ValidString(got) {
+			t.Fatalf("%q in %q: %q", word, text, got)
+		}
+		if ok {
+			_, rest, _ := strings.Cut(got, "<mark>")
+			marked, _, _ := strings.Cut(rest, "</mark>")
+			if !strings.Contains(store.Fold(html.UnescapeString(marked)), store.Fold(word)) {
+				t.Fatalf("%q in %q marks %q", word, text, marked)
+			}
+		}
+	}
 }
 
 func TestEmailChanges(t *testing.T) {

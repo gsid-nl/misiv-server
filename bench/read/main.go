@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gsid-nl/misiv-server/bench/words"
 )
 
 // client does the steps. Every step reads its whole answer.
@@ -31,6 +33,8 @@ type client interface {
 	list(skip int)
 	// search finds the messages with a word in the subject.
 	search(word string)
+	// searchText finds the messages with a text in the body, and tells how many.
+	searchText(text string) int
 	// read gets the text of a message, counted from the newest.
 	read(n int)
 	// news asks what changed since the last time.
@@ -91,6 +95,27 @@ func main() {
 			step(sorting[0]+" again", 10, func(client, int) { c.do(command) })
 		}
 		step("search the text of 5000", 10, func(client, int) { c.do("SEARCH " + some() + " BODY nowhere") })
+	}
+	// Two words that follow each other in a message: any, which are mostly common ones, and two that
+	// somebody would look for.
+	common := map[string]bool{}
+	for i := range 200 {
+		common[words.Word(i)] = true
+	}
+	var any, two string
+	for n := *count / 2; two == ""; n++ {
+		text := strings.Fields(words.Text(n, 1000))
+		any = text[4] + " " + text[5]
+		for i := range len(text) - 2 {
+			if !common[text[i]] && !common[text[i+1]] {
+				two = text[i] + " " + text[i+1]
+			}
+		}
+	}
+	for _, search := range [][2]string{{"a rare word", words.Word(30000)}, {"a common word", words.Word(20)}, {"a part of a word", words.Word(5000)[1:]}, {"two words", two}, {"two common words", any}} {
+		found := 0
+		step("search all texts for "+search[0], 5, func(c client, _ int) { found = c.searchText(search[1]) })
+		fmt.Printf("%-44s %d messages\n", "", found)
 	}
 	step("ask for news", 200, func(c client, _ int) { c.news() })
 	if *write {
@@ -213,6 +238,12 @@ func (c *jmap) search(word string) {
 	}
 }
 
+func (c *jmap) searchText(text string) int {
+	var answer struct{ Total int }
+	c.call(&answer, 0, "Email/query", fmt.Sprintf(`"filter": {"inMailbox": "%s", "body": "\"%s\""}, "limit": 50, "calculateTotal": true`, c.inbox, text))
+	return answer.Total
+}
+
 func (c *jmap) read(n int) {
 	var answer struct{ List []any }
 	c.call(&answer, 0, "Email/get", fmt.Sprintf(`"ids": ["m%d"], "fetchTextBodyValues": true, "fetchHTMLBodyValues": true`, n+1))
@@ -313,6 +344,10 @@ func (c *imap) search(word string) {
 	if lines := c.do(`SEARCH SUBJECT "` + word + `"`); len(lines) != 1 || len(strings.Fields(lines[0])) != 3 {
 		log.Fatalf("found %q", lines)
 	}
+}
+
+func (c *imap) searchText(text string) int {
+	return len(strings.Fields(c.do(fmt.Sprintf("UID SEARCH BODY %q", text))[0])) - 2
 }
 
 func (c *imap) read(n int) { c.do(fmt.Sprintf("FETCH %d (FLAGS BODY.PEEK[])", c.count-n)) }

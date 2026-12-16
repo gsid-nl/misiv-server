@@ -5,8 +5,9 @@
 #   bench/run.sh misiv            or: bench/run.sh postfix, or: bench/run.sh exim
 #
 # With BENCH_READ=100000 it measures reading a mailbox of that many messages instead, over
-# JMAP and over IMAP. See bench/read. With BENCH_READ_OVER=imap it leaves JMAP out. With
-# BENCH_IDLE=1000 it measures the memory of that many connections in IDLE.
+# JMAP and over IMAP. See bench/read. With BENCH_READ_OVER=imap it leaves JMAP out, and with
+# BENCH_FTS=1 Dovecot has an index of words as well (dovecot-flatcurve), which it has not when it
+# is just installed. With BENCH_IDLE=1000 it measures the memory of that many connections in IDLE.
 #
 # MariaDB gets 1 GB to keep tables in, as a server would have; its default of 128 MB is for a
 # small computer. The others have all free memory for that: the files that Linux keeps there.
@@ -36,7 +37,7 @@ trap cleanup EXIT
 # A server that takes mail faster than it delivers can fill all memory with processes, and then
 # the whole machine stops. With these limits only the container does.
 LIMITS=(--memory "${BENCH_MEMORY:-8g}" --memory-swap "${BENCH_MEMORY:-8g}" --pids-limit 3000)
-go build -o "$TMP/load" ./bench/load
+CGO_ENABLED=0 go build -o "$TMP/load" ./bench/load
 go build -o "$TMP/misiv-server" ./cmd/misiv-server
 
 if [ -n "${BENCH_SEND:-}" ]; then
@@ -55,7 +56,7 @@ wait_for() { # a command that works once it is ready
 
 if [ "$WHAT" != misiv ]; then
   docker build -q -t "misiv-bench-$WHAT" -f "bench/$WHAT/Dockerfile" bench >/dev/null
-  docker run -d --name misiv-bench "${LIMITS[@]}" --network host -v /srv ${BENCH_SEND:+-e RELAYHOST=[127.0.0.1]:2600} ${BENCH_DKIM:+-e DKIM=1} "misiv-bench-$WHAT" >/dev/null
+  docker run -d --name misiv-bench "${LIMITS[@]}" --network host -v /srv ${BENCH_SEND:+-e RELAYHOST=[127.0.0.1]:2600} ${BENCH_DKIM:+-e DKIM=1} ${BENCH_FTS:+-e FTS=1} "misiv-bench-$WHAT" >/dev/null
   ADDR=127.0.0.1:2526
   delivered() { docker exec misiv-bench sh -c 'find /srv/mail -path "*/new/*" -type f | wc -l'; }
 else
@@ -130,25 +131,25 @@ if [ -n "${BENCH_READ:-}" ]; then
   # Filling the mailbox is not what is measured, so here it does not wait for the disk, and
   # Postfix, which takes a quarter of an hour for it, has no part in it.
   if [ "$WHAT" != misiv ]; then
-    docker exec -i misiv-bench perl - "$BENCH_READ" <<'PERL'
-my $count = shift;
-my $dir = "/srv/mail/u0/Maildir";
-system("mkdir", "-p", "$dir/new", "$dir/cur", "$dir/tmp");
-my $body = ("x" x 75 . "\r\n") x 52;
-for my $n (0 .. $count - 1) {
-  my $at = 1765000000 + $n;
-  open(my $f, ">", sprintf("$dir/new/%d.M1P1.bench", $at)) or die;
-  print $f "From: Load <load\@bench.invalid>\r\nTo: list\@example.com\r\nSubject: message $n\r\nMessage-ID: <$n\@bench.invalid>\r\n" .
-    "Date: Tue, 15 Dec 2026 12:00:00 +0100\r\n\r\n$body";
-  close($f);
-}
-system("chown", "-R", "vmail:vmail", "/srv/mail/u0");
-PERL
+    docker cp -q "$TMP/load" misiv-bench:/load
+    docker exec misiv-bench sh -c "/load -maildir /srv/mail/u0/Maildir -words -n $BENCH_READ && chown -R vmail:vmail /srv/mail/u0"
+    if [ -n "${BENCH_FTS:-}" ]; then
+      began=$(date +%s.%N)
+      docker exec misiv-bench doveadm index -u u0@example.com INBOX
+      awk -v b="$began" -v e="$(date +%s.%N)" 'BEGIN { printf "index of words made in %.1fs\n", e - b }'
+      docker exec misiv-bench sh -c 'du -sm $(find /srv/mail/u0 -name fts-flatcurve)'
+    fi
     "$TMP/read" -imap 127.0.0.1:2143 -password test -n "$BENCH_READ" ${BENCH_READ_ARGS:-}
   else
     sql() { docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -e "$1"; }
     sql 'SET GLOBAL innodb_flush_log_at_trx_commit = 0'
-    "$TMP/load" -addr "$ADDR" -c 50 -n "$BENCH_READ" -users 1
+    "$TMP/load" -addr "$ADDR" -c 50 -n "$BENCH_READ" -users 1 -words
+    # The worker makes the index of words after the messages came in.
+    began=$(date +%s.%N)
+    while [ "$(sql 'SELECT COALESCE(SUM(messages), 0) FROM word_segments WHERE making IS NULL' | tail -n 1)" -lt $((BENCH_READ - 200)) ] ||
+      [ "$(sql 'SELECT COUNT(*) FROM word_segments WHERE making = 1' | tail -n 1)" != 0 ]; do sleep 0.5; done
+    awk -v b="$began" -v e="$(date +%s.%N)" 'BEGIN { printf "index of words ready after %.1fs\n", e - b }'
+    sql 'SELECT COUNT(DISTINCT s.id) segments, COUNT(*) pages, ROUND((SUM(LENGTH(p.words)) + SUM(LENGTH(p.lists))) / 1e6, 1) MB FROM word_segments s JOIN word_pages p ON p.segment_id = s.id'
     sql 'SET GLOBAL innodb_flush_log_at_trx_commit = 1'
     [ "${BENCH_READ_OVER:-jmap}" != jmap ] || "$TMP/read" -jmap http://127.0.0.1:8098 -n "$BENCH_READ" ${BENCH_READ_ARGS:-}
     [ "${BENCH_READ_OVER:-imap}" != imap ] || "$TMP/read" -imap 127.0.0.1:2143 -n "$BENCH_READ" ${BENCH_READ_ARGS:-}

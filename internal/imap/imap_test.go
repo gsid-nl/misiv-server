@@ -812,7 +812,7 @@ func TestOddMessages(t *testing.T) {
 func TestSearch(t *testing.T) {
 	f := newFixture(t, nil)
 	f.deliver(letter)
-	f.deliver("From: grace@example.com\nSubject: Reading 100% of_it\nX-Mark: blue\n\nSome\n words here\n")
+	f.deliver("From: grace@example.com\nSubject: Reading 100% of_it\nX-Mark: blue\nX-Code: " + strings.Repeat("0aF", 30) + " green\nReceived: by green\n\nSome\n words here\n")
 	f.deliver("Subject: third\nDate: Sun, 1 Feb 2026 00:10:00 +0200\n\n=?utf-8?q?Caf=C3=A9?=\n")
 	third := f.deliver("Subject: fourth\nContent-Type: text/html\n\n<style>hidden</style><p>Caf&eacute; <b>bl</b>eu</p>\n")
 	c := f.logIn()
@@ -864,6 +864,10 @@ func TestSearch(t *testing.T) {
 		`BODY "café bleu"`:                    " 4",
 		"TEXT subject:":                       " 1 2 3 4",
 		"TEXT blue":                           " 2",
+		"TEXT x-code":                         " 2",
+		"TEXT green":                          "", // in codes, and in what servers write for each other
+		"HEADER X-Code green":                 " 2",
+		"HEADER Received green":               " 2",
 		"TEXT grace@":                         " 1 2",
 		"OR TEXT blue SUBJECT fourth":         " 2 4",
 		"NOT BODY tomorrow UNDELETED":         " 2 4",

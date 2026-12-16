@@ -26,5 +26,21 @@ postconf -M '127.0.0.1:2526/inet=127.0.0.1:2526 inet n - y - - smtpd'
 mkdir -p /srv/spool && postconf -e queue_directory=/srv/spool
 postfix check # makes the directories of the queue
 sed -i 's#/var/spool/postfix/#/srv/spool/#' /etc/dovecot/dovecot.conf
+if [ -n "${FTS:-}" ]; then
+  cat >> /etc/dovecot/dovecot.conf <<'EOF'
+mail_plugins {
+  fts = yes
+  fts_flatcurve = yes
+}
+language_tokenizers = generic email-address
+language_filters = lowercase
+language en {
+  default = yes
+}
+fts_autoindex = yes
+fts flatcurve {
+}
+EOF
+fi
 dovecot
 exec postfix start-fg

@@ -13,6 +13,9 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/uidset"
 )
 
+// The tests do not have 1000 messages to look at, and have to go through them in parts as well.
+func init() { searchAtOnce = 70 }
+
 func TestFoldText(t *testing.T) {
 	for in, want := range map[string]string{
 		"": "", "a b": "a b", "Één\r\n  twee\tdrie ": "een twee drie ", " x": " x", "a\nb": "a b", "a  b  c": "a b c", "\xff": "�",
@@ -30,11 +33,18 @@ func TestSearchMailbox(t *testing.T) {
 	random := rand.New(rand.NewPCG(3, 4))
 	pick := func(list ...string) string { return list[random.IntN(len(list))] }
 	word := func() string {
-		return pick("lunch", "Café", "50%", "a_b", "ÉTÉ", "plan", `back\slash`, "lunch plan")
+		return pick("lunch", "Café", "50%", "a_b", "ÉTÉ", "plan", `back\slash`, "lunch plan", "unch", "a", "nch PLA", "%", "東京都", "東", "ada@", "example.com")
 	}
 	day := func() time.Time { return time.Date(2026, 3, 1+random.IntN(4), 0, 0, 0, 0, time.UTC) }
 	const messages = 120
-	for range messages {
+	indexer := f.indexer()
+	indexer.atOnce = 11
+	for i := range messages {
+		if i == messages/2 || i == messages-7 {
+			// The last ones are not in the index of words. Some of the others went meanwhile.
+			must(0, indexer.Run(f.ctx))
+			must(f.ChangeMailboxFlags(f.ctx, f.account, f.inbox, uidset.Set{{First: uint32(i / 2), Last: uint32(i/2 + 3)}}, MailboxFlags{AddDeleted: true}))
+		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "From: %s <%s@example.com>\n", pick("Ada", "Grace", "Noor"), pick("ada", "grace"))
 		if random.IntN(4) > 0 {
@@ -45,6 +55,9 @@ func TestSearchMailbox(t *testing.T) {
 		}
 		if random.IntN(2) > 0 {
 			fmt.Fprintf(&b, "%s: %s\n", pick("To", "Cc", "Bcc", "X-Word"), word())
+		}
+		if random.IntN(4) == 0 {
+			fmt.Fprintf(&b, "%s: %s %s\n", pick("X-Code", "Received", "Comments"), strings.Repeat("a1", random.IntN(60)), word())
 		}
 		fmt.Fprintf(&b, "Content-Type: text/plain; charset=utf-8\n\n%s\n%s\n", word(), strings.Repeat("x", random.IntN(50)))
 		f.deliver(b.String())
@@ -70,7 +83,7 @@ func TestSearchMailbox(t *testing.T) {
 			}
 			return t
 		}
-		t := Term{Test: InUIDs + Test(random.IntN(int(InText-InUIDs)+1)), Time: day(), Text: word(), Field: pick("subject", "From", "X-Word", "Date", "message-id")}
+		t := Term{Test: InUIDs + Test(random.IntN(int(InMessage-InUIDs)+1)), Time: day(), Text: word(), Field: pick("subject", "From", "To", "X-Word", "X-Code", "Received", "Comments", "Date", "Content-Type", "message-id")}
 		switch t.Test {
 		case InUIDs:
 			var ranges []uidset.Range
@@ -104,11 +117,15 @@ func TestSearchMailbox(t *testing.T) {
 		var all uidset.Set
 		var highest uint64
 		for _, deleted := range []bool{false, true} {
-			part, last, err := f.lookThrough(f.ctx, search.prepared(), deleted, "TRUE", []any{f.inbox, f.account})
-			if err != nil {
-				t.Fatal(err)
+			for after, more := uint32(0), true; more; more = after > 0 {
+				var part uidset.Set
+				var last uint64
+				var err error
+				if part, last, after, err = f.lookAtSome(f.ctx, search.prepared(), deleted, "t.uid > ?", []any{f.inbox, f.account, after}); err != nil {
+					t.Fatal(err)
+				}
+				all, highest = append(all, part...), max(highest, last)
 			}
-			all, highest = append(all, part...), max(highest, last)
 		}
 		if want := uidset.Of(all...); got.String() != want.String() || modseq != highest {
 			t.Fatalf("%+v gives %s up to %d, not %s up to %d", search, got, modseq, want, highest)

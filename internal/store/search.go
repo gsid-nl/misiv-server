@@ -10,8 +10,10 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"math"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/uidset"
+	"github.com/gsid-nl/misiv-server/internal/words"
 )
 
 // Searching as IMAP does is in one mailbox, also among the messages with \Deleted, and it can
@@ -56,7 +59,7 @@ const (
 	HasThread
 	// The others are for Text, as a part of what they look in. InHeader is for the field with
 	// the name Field, which only has to be there when Text is empty. InText is the header and
-	// the body.
+	// the body, and InMessage is the subject, who it is from and to, and the body.
 	InSubject
 	InFrom
 	InTo
@@ -65,6 +68,7 @@ const (
 	InHeader
 	InBody
 	InText
+	InMessage
 )
 
 // Term is a condition for a message.
@@ -79,6 +83,8 @@ type Term struct {
 
 	// needs is how much of a message has to be read for it.
 	needs depth
+	// found is what the index of words knows of it, nil when that was not asked.
+	found *foundWords
 }
 
 // depth is how much of a message has to be read for a Term.
@@ -86,6 +92,8 @@ type depth int
 
 const (
 	needsRow depth = iota
+	// needsFew is for what the index of words knows of all but the newest messages.
+	needsFew
 	needsContent
 	needsFile
 )
@@ -97,12 +105,15 @@ func (t Term) prepared() Term {
 	case InSubject, InFrom, InTo, InCc, InBcc:
 		t.needs = needsContent
 		t.Text = searchText(t.Text, 1000)
-	case InHeader, InBody, InText:
+	case InHeader, InBody, InText, InMessage:
 		t.needs = needsFile
 		if t.Test == InHeader && isContentField(t.Field) {
 			t.needs = needsContent
 		}
 		t.Text = foldText(t.Text)
+	}
+	if t.found != nil && t.found.exact {
+		t.needs = needsFew
 	}
 	terms := make([]Term, len(t.Terms))
 	for i, term := range t.Terms {
@@ -115,9 +126,10 @@ func (t Term) prepared() Term {
 }
 
 // foldText makes a text fit to look in: white space is one space, because a text can have
-// its lines broken anywhere.
-func foldText(s string) string {
-	s = Fold(strings.ToValidUTF8(s, "�"))
+// its lines broken anywhere, and what is too long for a word is cut off.
+func foldText(s string) string { return words.Clip(foldSpaces(Fold(strings.ToValidUTF8(s, "�")))) }
+
+func foldSpaces(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	space := false
@@ -144,7 +156,8 @@ func foldText(s string) string {
 }
 
 // where writes the term as SQL for messages without \Deleted. With exact false it is also
-// true for messages that do not fit, but never false for one that does.
+// true for messages that do not fit, but never false for one that does. All that is only so for
+// the messages up to known.
 func (t Term) where(q *query) (condition string, exact bool) {
 	add := func(condition string, args ...any) (string, bool) {
 		q.arg(args...)
@@ -152,7 +165,7 @@ func (t Term) where(q *query) (condition string, exact bool) {
 	}
 	contains := func(column string) (string, bool) {
 		q.messages = true
-		return add("COALESCE(m."+column+", '') LIKE ?", "%"+escapeLike(t.Text)+"%")
+		return add("("+t.found.where("t.message_id")+" AND COALESCE(m."+column+", '') LIKE ?)", "%"+escapeLike(t.Text)+"%")
 	}
 	switch t.Test {
 	case And, Or:
@@ -215,63 +228,95 @@ func (t Term) where(q *query) (condition string, exact bool) {
 		return add("(t.message_id = ?)", t.Number)
 	case HasThread:
 		return add("(t.thread_id = ?)", t.Number)
-	case InSubject:
-		return contains("subject_text")
-	case InFrom:
-		return contains("from_text")
-	case InTo:
-		return contains("to_text")
-	case InCc:
-		return contains("cc_text")
-	case InBcc:
-		return contains("bcc_text")
+	case InSubject, InFrom, InTo, InCc, InBcc:
+		return contains(textColumn[t.Test])
 	}
-	return "TRUE", false
+	return t.found.where("t.message_id"), t.found != nil && t.found.exact
+}
+
+// known is the last message for which the index of words is enough to say whether a text is in it.
+func (t *Term) known() uint64 {
+	last := uint64(math.MaxUint64)
+	if t.Test >= InHeader && t.found != nil {
+		last = t.found.last
+	}
+	for i := range t.Terms {
+		last = min(last, t.Terms[i].known())
+	}
+	return last
 }
 
 // SearchMailbox gives the messages of a mailbox that fit, and the highest MODSEQ of them.
 func (s *Store) SearchMailbox(ctx context.Context, account, mailbox uint64, t Term) (found uidset.Set, modseq uint64, err error) {
 	t = t.prepared()
-	q := &query{account: account, args: []any{mailbox, account}}
-	condition, exact := t.where(q)
-	if exact {
-		from := "mailbox_messages t"
-		if q.messages {
-			from += " JOIN messages m ON m.id = t.message_id"
-		}
-		rows, err := s.db.QueryContext(ctx, "SELECT t.uid, t.modseq FROM "+from+" WHERE t.mailbox_id = "+ownMailbox+" AND "+condition+" ORDER BY t.uid", q.args...)
-		if err != nil {
-			return nil, 0, err
-		}
-		var uid uint32
-		var changed uint64
-		into := []any{&uid, &changed}
-		if err := scanAll(rows, func() error {
-			err := rows.Scan(into...)
-			found.Add(uid)
-			modseq = max(modseq, changed)
-			return err
-		}); err != nil {
-			return nil, 0, err
-		}
-	} else if found, modseq, err = s.lookThrough(ctx, t, false, condition, q.args); err != nil {
+	if err := s.findWords(ctx, account, t.texts(nil)); err != nil {
 		return nil, 0, err
 	}
-	deleted, last, err := s.lookThrough(ctx, t, true, "TRUE", []any{mailbox, account})
+	// Some of it is less work now.
+	t = t.prepared()
+	q := &query{account: account, args: []any{mailbox, account}}
+	condition, exact := t.where(q)
+	known := t.known()
+	if known < math.MaxUint64 {
+		condition = "(t.message_id > " + strconv.FormatUint(known, 10) + " OR " + condition + ")"
+	}
+	if !exact {
+		known = 0
+	}
+	from := "mailbox_messages t"
+	if q.messages {
+		from += " JOIN messages m ON m.id = t.message_id"
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT t.uid, t.modseq, t.message_id FROM "+from+" WHERE t.mailbox_id = "+ownMailbox+" AND "+condition+" ORDER BY t.uid", q.args...)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(deleted) > 0 {
-		found = uidset.Of(append(found, deleted...)...)
+	var uid uint32
+	var changed, id uint64
+	var unsure []uint32
+	into := []any{&uid, &changed, &id}
+	if err := scanAll(rows, func() error {
+		if err := rows.Scan(into...); err != nil {
+			return err
+		}
+		if id > known {
+			unsure = append(unsure, uid)
+			return nil
+		}
+		found.Add(uid)
+		modseq = max(modseq, changed)
+		return nil
+	}); err != nil {
+		return nil, 0, err
 	}
-	return found, max(modseq, last), nil
+	var others uidset.Set
+	for part := range slices.Chunk(unsure, searchAtOnce) {
+		fit, changed, _, err := s.lookAtSome(ctx, t, false, "t.uid IN ("+marks(len(part), "?")+")", append([]any{mailbox, account}, values(part)...))
+		if err != nil {
+			return nil, 0, err
+		}
+		others, modseq = append(others, fit...), max(modseq, changed)
+	}
+	for after, more := uint32(0), true; more; {
+		var fit uidset.Set
+		var changed uint64
+		if fit, changed, after, err = s.lookAtSome(ctx, t, true, "t.uid > ?", []any{mailbox, account, after}); err != nil {
+			return nil, 0, err
+		}
+		others, modseq, more = append(others, fit...), max(modseq, changed), after > 0
+	}
+	if len(others) > 0 {
+		found = uidset.Of(append(found, others...)...)
+	}
+	return found, modseq, nil
 }
 
 // searchAtOnce is how many messages are read from the database together to look at.
-const searchAtOnce = 1000
+var searchAtOnce = 1000
 
-// lookThrough looks at the messages for which a condition is true, with \Deleted or without.
-func (s *Store) lookThrough(ctx context.Context, t Term, deleted bool, condition string, args []any) (found uidset.Set, modseq uint64, err error) {
+// lookAtSome looks at the first searchAtOnce messages for which a condition is true, with \Deleted
+// or without. next is the UID of the last one, or 0 when there are no more.
+func (s *Store) lookAtSome(ctx context.Context, t Term, deleted bool, condition string, args []any) (found uidset.Set, modseq uint64, next uint32, err error) {
 	columns, from := "m.size, m.blob_hash, m.sent_at", "mailbox_messages t JOIN messages m ON m.id = t.message_id"
 	hash, withContent := "m.blob_hash", t.needs >= needsContent
 	if deleted {
@@ -284,42 +329,39 @@ func (s *Store) lookThrough(ctx context.Context, t Term, deleted bool, condition
 	} else {
 		columns += ", 0, NULL"
 	}
-	statement := "SELECT t.uid, t.flags, t.keywords, t.modseq, t.message_id, t.thread_id, t.received_at, " + columns + " FROM " + from +
-		" WHERE t.mailbox_id = " + ownMailbox + " AND " + condition + " AND t.uid > ? ORDER BY t.uid LIMIT ?"
-	for after := uint32(0); ; {
-		rows, err := s.db.QueryContext(ctx, statement, append(slices.Clone(args), after, searchAtOnce)...)
-		if err != nil {
-			return nil, 0, err
-		}
-		var list []*candidate
-		if err := scanAll(rows, func() error {
-			c := &candidate{s: s, ctx: ctx}
-			c.Deleted = deleted
-			var keywords string
-			var hash sql.RawBytes
-			err := rows.Scan(&c.UID, &c.Flags, &keywords, &c.ModSeq, &c.ID, &c.Thread, &c.ReceivedAt, &c.Blob.Size, &hash, &c.sentAt, &c.version, &c.content)
-			copy(c.Blob.ID[:], hash)
-			c.Keywords, c.read = strings.Fields(keywords), withContent
-			list = append(list, c)
-			return err
-		}); err != nil {
-			return nil, 0, err
-		}
-		fits, err := lookAt(list, t)
-		if err != nil {
-			return nil, 0, err
-		}
-		for i, c := range list {
-			if fits[i] {
-				found.Add(c.UID)
-				modseq = max(modseq, c.ModSeq)
-			}
-		}
-		if len(list) < searchAtOnce {
-			return found, modseq, nil
-		}
-		after = list[len(list)-1].UID
+	rows, err := s.db.QueryContext(ctx, "SELECT t.uid, t.flags, t.keywords, t.modseq, t.message_id, t.thread_id, t.received_at, "+columns+" FROM "+from+
+		" WHERE t.mailbox_id = "+ownMailbox+" AND "+condition+" ORDER BY t.uid LIMIT ?", append(args, searchAtOnce)...)
+	if err != nil {
+		return nil, 0, 0, err
 	}
+	var list []*candidate
+	if err := scanAll(rows, func() error {
+		c := &candidate{s: s, ctx: ctx}
+		c.Deleted = deleted
+		var keywords string
+		var hash sql.RawBytes
+		err := rows.Scan(&c.UID, &c.Flags, &keywords, &c.ModSeq, &c.ID, &c.Thread, &c.ReceivedAt, &c.Blob.Size, &hash, &c.sentAt, &c.version, &c.content)
+		copy(c.Blob.ID[:], hash)
+		c.Keywords, c.read = strings.Fields(keywords), withContent
+		list = append(list, c)
+		return err
+	}); err != nil {
+		return nil, 0, 0, err
+	}
+	fits, err := lookAt(list, t)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	for i, c := range list {
+		if fits[i] {
+			found.Add(c.UID)
+			modseq = max(modseq, c.ModSeq)
+		}
+	}
+	if len(list) == searchAtOnce {
+		next = list[len(list)-1].UID
+	}
+	return found, modseq, next, nil
 }
 
 // lookAt tells of each message whether it fits. Reading the messages themselves goes
@@ -327,9 +369,22 @@ func (s *Store) lookThrough(ctx context.Context, t Term, deleted bool, condition
 func lookAt(list []*candidate, t Term) ([]bool, error) {
 	fits := make([]bool, len(list))
 	count := 1
-	if t.needs >= needsContent {
-		count = min(8, runtime.GOMAXPROCS(0), len(list)/8+1)
+	if t.needs > needsRow {
+		count = readAtOnce
 	}
+	return fits, readAll(list, count, func(i int, c *candidate) (err error) {
+		fits[i], err = c.fits(&t)
+		return err
+	})
+}
+
+// readAtOnce is how many messages a search reads at the same time.
+const readAtOnce = 8
+
+// readAll does something with every message, with at most count at the same time, and lets go of
+// what was read for it.
+func readAll(list []*candidate, count int, do func(i int, c *candidate) error) error {
+	count = min(count, runtime.GOMAXPROCS(0), len(list)/8+1)
 	var next atomic.Int64
 	var failed atomic.Pointer[error]
 	var workers group.Group
@@ -340,27 +395,22 @@ func lookAt(list []*candidate, t Term) ([]bool, error) {
 				if i >= len(list) {
 					return
 				}
-				c := list[i]
-				fit, err := c.fits(&t)
-				c.close()
-				if errors.Is(err, blob.ErrNotFound) {
-					// The file is gone, and then nothing can be found in it.
-					fit, err = false, nil
-				}
-				if err != nil {
+				err := do(i, list[i])
+				list[i].close()
+				if err != nil && !errors.Is(err, blob.ErrNotFound) {
+					// Without its file nothing can be found in a message, and that is all.
 					failed.Store(&err)
 					return
 				}
-				fits[i] = fit
 				list[i].forget()
 			}
 		})
 	}
 	workers.Wait()
 	if err := failed.Load(); err != nil {
-		return nil, *err
+		return *err
 	}
-	return fits, nil
+	return nil
 }
 
 func (t *Term) looksAtSent() bool {
@@ -379,9 +429,8 @@ type candidate struct {
 	parts  *message.Content
 	file   blob.File
 	header message.Header
-	// text is the whole text of the body, ready to look in.
-	text    string
-	hasText bool
+	// texts are those of textOf.
+	texts map[words.Kind]string
 }
 
 func (c *candidate) close() {
@@ -391,7 +440,7 @@ func (c *candidate) close() {
 }
 
 // forget lets go of what takes much memory.
-func (c *candidate) forget() { c.content, c.parts, c.file, c.header, c.text = nil, nil, nil, nil, "" }
+func (c *candidate) forget() { c.content, c.parts, c.file, c.header, c.texts = nil, nil, nil, nil, nil }
 
 func (c *candidate) fits(t *Term) (bool, error) {
 	switch t.Test {
@@ -433,6 +482,11 @@ func (c *candidate) fits(t *Term) (bool, error) {
 	case HasThread:
 		return c.Thread == t.Number, nil
 	}
+	if t.found != nil && c.ID <= t.found.last {
+		if _, in := slices.BinarySearch(t.found.ids, c.ID); !in || t.found.exact {
+			return in, nil
+		}
+	}
 	if err := c.readParts(); err != nil {
 		return false, err
 	}
@@ -457,25 +511,17 @@ func (c *candidate) fits(t *Term) (bool, error) {
 	case InHeader:
 		return c.inHeader(t)
 	}
-	if t.Test == InText {
-		if err := c.readHeader(); err != nil {
-			return false, err
-		}
-		for _, f := range c.header {
-			if strings.Contains(foldText(f.Name+": "+message.DecodeWords(f.Value())), t.Text) {
-				return true, nil
-			}
+	for _, kind := range kindsOf[t.Test] {
+		text, err := c.textOf(kind)
+		if err != nil || strings.Contains(text, t.Text) {
+			return err == nil, err
 		}
 	}
-	if !c.hasText {
-		var b strings.Builder
-		if err := c.readText(&b, c.parts.Body); err != nil {
-			return false, err
-		}
-		c.text, c.hasText = b.String(), true
-	}
-	return strings.Contains(c.text, t.Text), nil
+	return false, nil
 }
+
+// kindsOf are the texts to look in.
+var kindsOf = map[Test][]words.Kind{InBody: {words.Body}, InText: {words.Header, words.Body}, InMessage: {words.People, words.Body}}
 
 // sent looks at the day in the Date field.
 func (c *candidate) sent(t *Term) (bool, error) {
@@ -589,9 +635,82 @@ func (c *candidate) inHeader(t *Term) (bool, error) {
 	return false, nil
 }
 
-// maxSearchedText is how much of one part is looked in. Nobody writes a text as long; this is
-// for a file that says it is one.
-const maxSearchedText = 4 << 20
+// maxSearchedText is how much of one part is read to look in, and of one message is looked in.
+// Nobody writes a text as long; this is for a file that says it is one.
+const maxSearchedText, maxSearched = 4 << 20, 1 << 20
+
+// textOf gives a text of the message, ready to look in. The index of words is made of it as well,
+// so when it changes words.Version has to go up.
+func (c *candidate) textOf(kind words.Kind) (string, error) {
+	if text, ok := c.texts[kind]; ok {
+		return text, nil
+	}
+	if err := c.readParts(); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	switch kind {
+	case words.Body:
+		if err := c.readText(&b, c.parts.Body); err != nil {
+			return "", err
+		}
+	case words.People:
+		if c.parts.Subject != nil {
+			addText(&b, *c.parts.Subject)
+		}
+		for _, field := range []string{"from", "to", "cc", "bcc"} {
+			addText(&b, addressText(c.parts, field))
+		}
+	case words.Header:
+		if err := c.readHeader(); err != nil {
+			return "", err
+		}
+		for _, f := range c.header {
+			value := message.DecodeWords(f.Value())
+			if strings.EqualFold(f.Name, "message-id") {
+				id, _ := contentField(c.parts, "message-id")
+				value = *cmp.Or(id, &value)
+			}
+			if isForPrograms(f.Name) || isOwnField(f.Name) && len(value) > maxOwnField {
+				value = ""
+			}
+			addText(&b, f.Name+": "+value)
+		}
+	}
+	if c.texts == nil {
+		c.texts = map[words.Kind]string{}
+	}
+	c.texts[kind] = b.String()
+	return c.texts[kind], nil
+}
+
+// addText adds a text to look in. The line break keeps the end of one and the start of the next
+// apart.
+func addText(b *strings.Builder, text string) {
+	text = foldText(text)
+	if left := maxSearched - b.Len(); len(text) > left {
+		text = strings.ToValidUTF8(text[:max(left, 0)], "")
+	}
+	b.WriteString(text + "\n")
+}
+
+// isForPrograms tells whether the value of a field of the header is of no use to somebody who looks
+// for a text in all of it: those that servers write for each other, with codes that no other
+// message has. In the index these would take more than all other words.
+func isForPrograms(name string) bool {
+	name = strings.ToLower(name)
+	return strings.HasPrefix(name, "arc-") || slices.Contains([]string{
+		"received", "x-received", "received-spf", "return-path", "dkim-signature", "domainkey-signature", "authentication-results",
+		"in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding", "feedback-id", "list-unsubscribe",
+		"list-unsubscribe-post", "autocrypt",
+	}, name)
+}
+
+// maxOwnField is how long the value of a field is that a program made up. A longer one is a code
+// for that program.
+const maxOwnField = 80
+
+func isOwnField(name string) bool { return len(name) > 2 && strings.EqualFold(name[:2], "x-") }
 
 // readText adds the texts of a part and the parts in it, and the names of files.
 func (c *candidate) readText(b *strings.Builder, p *message.Part) error {
@@ -604,22 +723,56 @@ func (c *candidate) readText(b *strings.Builder, p *message.Part) error {
 		return c.readText(b, p.Message.Body)
 	}
 	if name := p.Name(); name != "" {
-		b.WriteString(foldText(name) + "\n")
+		addText(b, name)
 	}
-	if !strings.HasPrefix(p.Type, "text/") {
+	if !strings.HasPrefix(p.Type, "text/") || b.Len() >= maxSearched {
 		return nil
 	}
-	if err := c.open(); err != nil {
-		return err
-	}
-	text, err := p.Text(c.file, maxSearchedText)
+	text, err := c.partText(p)
 	if err != nil {
 		return err
 	}
-	if p.Type == "text/html" {
+	addText(b, text)
+	return nil
+}
+
+// BodyText gives the texts in the body of a message, as somebody reads them, until yield gives
+// false. There are none when the message is gone meanwhile.
+func (s *Store) BodyText(ctx context.Context, e Email, yield func(text string) bool) error {
+	c := &candidate{s: s, ctx: ctx, parts: e.Content}
+	c.Blob = e.Blob
+	defer c.close()
+	var read func(p *message.Part) (more bool, err error)
+	read = func(p *message.Part) (bool, error) {
+		for _, part := range p.Parts {
+			if more, err := read(part); !more || err != nil {
+				return false, err
+			}
+		}
+		if p.Message != nil {
+			return read(p.Message.Body)
+		}
+		if !strings.HasPrefix(p.Type, "text/") {
+			return true, nil
+		}
+		text, err := c.partText(p)
+		return err == nil && yield(text), err
+	}
+	_, err := read(e.Content.Body)
+	if errors.Is(err, blob.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// partText gives the text of a part as somebody reads it.
+func (c *candidate) partText(p *message.Part) (string, error) {
+	if err := c.open(); err != nil {
+		return "", err
+	}
+	text, err := p.Text(c.file, maxSearchedText)
+	if err == nil && p.Type == "text/html" {
 		text = message.HTMLText(strings.NewReader(text))
 	}
-	// The line break keeps the end of one part and the start of the next apart.
-	b.WriteString(foldText(text) + "\n")
-	return nil
+	return text, err
 }

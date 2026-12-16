@@ -12,6 +12,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -46,6 +47,8 @@ type emailCondition struct {
 	Cc                      string   `json:"cc"`
 	Bcc                     string   `json:"bcc"`
 	Subject                 string   `json:"subject"`
+	Body                    string   `json:"body"`
+	Header                  []string `json:"header"`
 }
 
 // parseFilter reads a filter. left is how many conditions it can still have.
@@ -90,7 +93,15 @@ func parseFilter(raw json.RawMessage, depth int, left *int) (store.Filter, error
 	c := store.Condition{
 		MinSize: e.MinSize, SmallerThan: e.MaxSize, HasAttachment: e.HasAttachment, HasKeyword: e.HasKeyword, NotKeyword: e.NotKeyword,
 		AllInThreadHave: e.AllInThreadHaveKeyword, SomeInThreadHave: e.SomeInThreadHaveKeyword, NoneInThreadHave: e.NoneInThreadHaveKeyword,
-		Text: e.Text, From: e.From, To: e.To, Cc: e.Cc, Bcc: e.Bcc, Subject: e.Subject, NotMailboxes: numbers(mailboxPrefix, e.InMailboxOtherThan),
+		Text: e.Text, From: e.From, To: e.To, Cc: e.Cc, Bcc: e.Bcc, Subject: e.Subject, Body: e.Body, NotMailboxes: numbers(mailboxPrefix, e.InMailboxOtherThan),
+	}
+	if e.Header != nil {
+		if len(e.Header) == 0 || len(e.Header) > 2 || e.Header[0] == "" {
+			return nil, invalidArguments("the filter: header is the name of a field, and the text to look for in it or nothing")
+		}
+		if c.Header = e.Header[0]; len(e.Header) == 2 {
+			c.HeaderText = e.Header[1]
+		}
 	}
 	if e.InMailbox != nil {
 		id, ok := parseID(mailboxPrefix, *e.InMailbox)
@@ -175,7 +186,7 @@ func emailQuery(ctx context.Context, c *call) (any, error) {
 	return result, nil
 }
 
-// snippetGet shows where the words of a search are in the subject of emails.
+// snippetGet shows where the words of a search are in the subject of emails, and in their text.
 func snippetGet(ctx context.Context, c *call) (any, error) {
 	var args struct {
 		accountArgs
@@ -198,7 +209,7 @@ func snippetGet(ctx context.Context, c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	words := subjectWords(filter)
+	inSubject, inBody := searchedWords(filter)
 	list, notFound := []object{}, []string{}
 	for _, id := range ids {
 		number, _ := parseID(emailPrefix, id)
@@ -209,55 +220,80 @@ func snippetGet(ctx context.Context, c *call) (any, error) {
 		}
 		var subject any
 		if s := e.Content.Subject; s != nil {
-			subject = highlight(*s, words)
+			subject = highlight(*s, inSubject)
 		}
-		list = append(list, object{"emailId": id, "subject": subject, "preview": nil})
+		var preview any
+		if len(inBody) > 0 {
+			if err := c.h.Store.BodyText(ctx, e, func(text string) bool {
+				preview = excerpt(text, inBody)
+				return preview == nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+		list = append(list, object{"emailId": id, "subject": subject, "preview": preview})
 	}
 	return object{"accountId": c.accountID(), "list": list, "notFound": orNull(notFound)}, nil
 }
 
-// subjectWords gives the words a filter looks for in the subject.
-func subjectWords(f store.Filter) []string {
-	var words []string
+// searchedWords gives the words a filter looks for in the subject and in the text.
+func searchedWords(f store.Filter) (subject, body []string) {
+	fold := func(text string) []string {
+		words := store.SearchWords(text)
+		for i, word := range words {
+			words[i] = store.Fold(strings.Join(strings.Fields(word), " "))
+		}
+		return words
+	}
 	switch f := f.(type) {
 	case store.Condition:
-		for _, pattern := range store.SearchWords(f.Text + " " + f.Subject) {
-			words = append(words, store.Fold(pattern))
-		}
+		return fold(f.Text + " " + f.Subject), fold(f.Text + " " + f.Body)
 	case store.Operator:
 		if f.Name != "NOT" {
 			for _, child := range f.Filters {
-				words = append(words, subjectWords(child)...)
+				s, b := searchedWords(child)
+				subject, body = append(subject, s...), append(body, b...)
 			}
 		}
 	}
-	return words
+	return subject, body
+}
+
+// folded is a text without capitals and accents, which knows where everything was.
+type folded struct {
+	text string
+	// starts has for each byte of it where its character is in the text.
+	starts []int
+}
+
+func fold(text string) folded {
+	var b strings.Builder
+	f := folded{starts: make([]int, 0, len(text)+1)}
+	for i, r := range text {
+		s := store.Fold(string(r))
+		b.WriteString(s)
+		for range len(s) {
+			f.starts = append(f.starts, i)
+		}
+	}
+	f.text, f.starts = b.String(), append(f.starts, len(text))
+	return f
 }
 
 // highlight gives a text as HTML with <mark> around the words, or nil when none is in it.
 func highlight(text string, words []string) any {
-	// starts has for each byte of the folded text where its character is in text.
-	var folded strings.Builder
-	var starts []int
-	for i, r := range text {
-		f := store.Fold(string(r))
-		folded.WriteString(f)
-		for range len(f) {
-			starts = append(starts, i)
-		}
-	}
-	starts = append(starts, len(text))
+	f := fold(text)
 	marked := make([]bool, len(text)+1)
 	found := false
 	for _, word := range words {
 		for from := 0; word != ""; {
-			at := strings.Index(folded.String()[from:], word)
+			at := strings.Index(f.text[from:], word)
 			if at < 0 {
 				break
 			}
 			at += from
 			from = at + len(word)
-			for i := starts[at]; i < starts[from]; i++ {
+			for i := f.starts[at]; i < f.starts[from]; i++ {
 				marked[i] = true
 			}
 			found = true
@@ -280,4 +316,55 @@ func highlight(text string, words []string) any {
 		start = i
 	}
 	return out.String()
+}
+
+const (
+	// maxExcerpt is how many bytes of HTML a part of a text can be (RFC 8621, 5).
+	maxExcerpt = 255
+	// beforeMatch is about how many bytes of the text come before the first word that is found.
+	beforeMatch = 60
+)
+
+// excerpt gives the part of a text around the first of the words as HTML, or nil when none of them
+// is in it.
+func excerpt(text string, words []string) any {
+	text = strings.Join(strings.Fields(strings.ToValidUTF8(text, "\uFFFD")), " ")
+	// Most texts do not have them, and this is less work.
+	whole := store.Fold(text)
+	if !slices.ContainsFunc(words, func(word string) bool { return strings.Contains(whole, word) }) {
+		return nil
+	}
+	f := fold(text)
+	first := len(f.text)
+	for _, word := range words {
+		if at := strings.Index(f.text, word); at >= 0 {
+			first = min(first, at)
+		}
+	}
+	if from := f.starts[first] - beforeMatch; from > 0 {
+		// From the start of a word, when there is one.
+		if space := strings.IndexByte(text[from:f.starts[first]], ' '); space >= 0 {
+			from += space + 1
+		}
+		for from < len(text) && !utf8.RuneStart(text[from]) {
+			from++
+		}
+		text = text[from:]
+	}
+	// As much as fits, with the marks and what HTML writes in another way.
+	for length := min(len(text), maxExcerpt); length > 0; {
+		for length < len(text) && !utf8.RuneStart(text[length]) {
+			length--
+		}
+		marked, ok := highlight(text[:length], words).(string)
+		if !ok {
+			return nil // the word itself is too long
+		}
+		over := len(marked) - maxExcerpt
+		if over <= 0 {
+			return marked
+		}
+		length -= max(over/8, 1)
+	}
+	return nil
 }

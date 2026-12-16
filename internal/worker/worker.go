@@ -28,6 +28,10 @@ const movePause = 3 * time.Second
 // emptyPause is how long the mail of an account can stay after somebody removed the account.
 const emptyPause = 10 * time.Second
 
+// indexPause is how long new messages are not looked at for the index of words. A search finds them
+// without it.
+const indexPause = 15 * time.Second
+
 const (
 	// learnPause is how long it takes at most before a filter learns from what somebody moved.
 	learnPause = 2 * time.Second
@@ -133,6 +137,15 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 			return nil
 		})
 	}
+	jobs.Go(func() error {
+		indexer := s.NewIndexer(func(err error) {
+			log.Error("a message cannot be read, the search does not find all of it", "error", err)
+		})
+		repeat(ctx, indexPause, time.Minute, func() error { return indexer.Run(ctx) }, func(err error) {
+			log.Error("making the index of words failed, searching is slower without it", "error", err)
+		})
+		return nil
+	})
 	jobs.Go(func() error {
 		if err := group.Try(func() error { return readOldMessages(ctx, s, log) }); err != nil && ctx.Err() == nil {
 			log.Error("reading older messages again for the search failed, until the next start they are not found by everything", "error", err)

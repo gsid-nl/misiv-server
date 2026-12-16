@@ -108,7 +108,11 @@ type Condition struct {
 	HasKeyword, NotKeyword                              string
 	AllInThreadHave, SomeInThreadHave, NoneInThreadHave string
 	HasAttachment                                       *bool
-	Text, From, To, Cc, Bcc, Subject                    string
+	// Of these every word has to be there, in any order, as a part of a word. What is in quotes
+	// is one word. Text is in the body, the subject or who it is from and to.
+	Text, From, To, Cc, Bcc, Subject, Body string
+	// Header is a field that the message has, with HeaderText somewhere in it.
+	Header, HeaderText string
 }
 
 // Operator is AND, OR or NOT over other filters. NOT is true when none of them is.
@@ -162,6 +166,73 @@ type query struct {
 	// messages tells that m is needed.
 	messages bool
 	args     []any
+	// texts are the messages with each text that the filter looks for.
+	texts map[textKey]*foundWords
+}
+
+// textKey is a text to look for.
+type textKey struct {
+	test        Test
+	field, text string
+}
+
+// texts gives the texts that a condition looks for.
+func (c Condition) texts() (keys []textKey) {
+	for _, t := range []struct {
+		text string
+		test Test
+	}{{c.From, InFrom}, {c.To, InTo}, {c.Cc, InCc}, {c.Bcc, InBcc}, {c.Subject, InSubject}, {c.Text, InMessage}, {c.Body, InBody}} {
+		for _, word := range SearchWords(t.text) {
+			keys = append(keys, textKey{test: t.test, text: word})
+		}
+	}
+	if c.Header != "" {
+		keys = append(keys, textKey{InHeader, c.Header, c.HeaderText})
+	}
+	return keys
+}
+
+// eachCondition gives the conditions in a filter.
+func eachCondition(f Filter, yield func(Condition)) {
+	switch f := f.(type) {
+	case Condition:
+		yield(f)
+	case Operator:
+		for _, child := range f.Filters {
+			eachCondition(child, yield)
+		}
+	}
+}
+
+// findTexts looks for all texts in a filter. mailbox is the one that the messages are in, or 0.
+func (s *Store) findTexts(ctx context.Context, account, mailbox uint64, f Filter) (map[textKey]*foundWords, error) {
+	terms := map[textKey]*Term{}
+	var all, unsure []*Term
+	eachCondition(f, func(c Condition) {
+		for _, key := range c.texts() {
+			if terms[key] != nil {
+				continue
+			}
+			t := Term{Test: key.test, Field: key.field, Text: key.text}.prepared()
+			terms[key] = &t
+			if all = append(all, &t); t.Test >= InHeader {
+				unsure = append(unsure, &t)
+			}
+		}
+	})
+	if err := s.findWords(ctx, account, all); err != nil {
+		return nil, err
+	}
+	// For the others the database looks in its columns, at what the index gives and what is not in
+	// it yet.
+	if err := s.readTexts(ctx, account, mailbox, unsure); err != nil {
+		return nil, err
+	}
+	found := make(map[textKey]*foundWords, len(terms))
+	for key, t := range terms {
+		found[key] = t.found
+	}
+	return found, nil
 }
 
 func (q *query) arg(v ...any) { q.args = append(q.args, v...) }
@@ -171,7 +242,8 @@ func (s *Store) Query(ctx context.Context, account uint64, request Query) (Resul
 	q := &query{account: account}
 	from, filter := "messages t", request.Filter
 	var conditions []string
-	if mailbox, rest, ok := singleMailbox(filter); ok {
+	mailbox, rest, ok := singleMailbox(filter)
+	if ok {
 		// The mailbox has to be of the account, because nothing else looks at that here.
 		var one int
 		if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM mailboxes WHERE id = ? AND account_id = ?", mailbox, account).Scan(&one); err != nil {
@@ -186,6 +258,10 @@ func (s *Store) Query(ctx context.Context, account uint64, request Query) (Resul
 		q.arg(account)
 	}
 	if filter != nil {
+		var err error
+		if q.texts, err = s.findTexts(ctx, account, mailbox, filter); err != nil {
+			return Result{}, err
+		}
 		where, err := filter.where(q)
 		if err != nil {
 			return Result{}, err
@@ -393,25 +469,31 @@ func (c Condition) where(q *query) (string, error) {
 		q.messages = true
 		add("m.has_attachment = ?", *c.HasAttachment)
 	}
-	for _, t := range []struct{ text, column string }{
-		{c.From, "m.from_text"}, {c.To, "m.to_text"}, {c.Cc, "m.cc_text"}, {c.Bcc, "m.bcc_text"}, {c.Subject, "m.subject_text"},
-	} {
-		// Every word has to be there, in any order.
-		for _, word := range searchWords(t.text) {
+	var fits *foundWords
+	for _, key := range c.texts() {
+		found := q.texts[key]
+		column, ok := textColumn[key.test]
+		if ok {
 			q.messages = true
-			add("COALESCE("+t.column+", '') LIKE ?", word)
+			add(found.where(q.id)+" AND COALESCE(m."+column+", '') LIKE ?", "%"+escapeLike(searchText(key.text, 1000))+"%")
+			continue
 		}
+		if fits != nil {
+			found = &foundWords{ids: both(fits.ids, found.ids), last: found.last}
+		}
+		fits = found
 	}
-	for _, word := range searchWords(c.Text) {
-		q.messages = true
-		add("(m.subject_text LIKE ? OR m.from_text LIKE ? OR COALESCE(m.to_text, '') LIKE ? OR COALESCE(m.cc_text, '') LIKE ? OR COALESCE(m.bcc_text, '') LIKE ?)",
-			word, word, word, word, word)
+	if fits != nil {
+		add(fits.where(q.id))
 	}
 	if len(parts) == 0 {
 		return "TRUE", nil
 	}
 	return "(" + strings.Join(parts, " AND ") + ")", nil
 }
+
+// textColumn has the columns of messages with a text.
+var textColumn = map[Test]string{InSubject: "subject_text", InFrom: "from_text", InTo: "to_text", InCc: "cc_text", InBcc: "bcc_text"}
 
 var flagNames = map[string]Flags{"$seen": Seen, "$answered": Answered, "$flagged": Flagged, "$draft": Draft}
 
@@ -426,15 +508,6 @@ func hasKeyword(table, keyword string) (string, any) {
 }
 
 var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace
-
-// searchWords gives the words of a search as patterns for LIKE.
-func searchWords(text string) []string {
-	words := SearchWords(text)
-	for i, word := range words {
-		words[i] = "%" + escapeLike(searchText(word, 200)) + "%"
-	}
-	return words
-}
 
 // SearchWords gives the words that Query looks for. What is in quotes is one word.
 func SearchWords(text string) []string {

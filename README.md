@@ -131,7 +131,15 @@ Dovecot.
 A JMAP client needs the name of the server, the address of the account and its password; it
 starts at `https://mail.example.com/.well-known/jmap`. With a DNS record
 `_jmap._tcp.example.com. SRV 0 1 443 mail.example.com.` the address and the password are enough.
-Searching looks in the subject and the addresses, not yet in the text of the messages.
+
+Searching looks in the subject, the addresses and the text of the messages, with JMAP and with IMAP.
+Capitals and accents make no difference, and a part of a word is enough: `morrow` finds `Tomorrow`,
+and `東京` finds `東京都`. The role `worker` keeps an index of words for each account in the database,
+about an eighth of the size of the texts. It looks for new mail every 15 seconds, and a search reads
+what is not in the index yet, so a message is found from the moment it is there. What has a space in
+it, such as `"see you tomorrow"`, is first looked up word for word, and then read in the messages
+that have all of them. `TEXT` in IMAP looks in the header too, but not in signatures and the other
+things that servers write there for each other.
 
 A client can keep a connection open to hear at once that something changed, or have it sent to a
 telephone or a browser that is closed, with Web Push (`PushSubscription` in JMAP). Then the server
