@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/mx"
+	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
@@ -316,11 +318,33 @@ func startJMAP(s *Server) (func(context.Context) error, error) {
 			return nil, errors.Join(errors.New("MISIV_ACME needs MISIV_JMAP_LISTEN on port 443 for everybody, because the authority looks there: use MISIV_TLS_CERTIFICATE behind a reverse proxy"), listener.Close())
 		}
 		encryption = s.issuer.HTTPSConfig()
+		if err := s.certifyKeyDirectories(); err != nil {
+			return nil, errors.Join(err, listener.Close())
+		}
 	}
 	handler := jmap.New(jmap.Options{
 		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
 	})
 	return func(ctx context.Context) error { return jmap.Serve(ctx, listener, encryption, handler) }, nil
+}
+
+// certifyKeyDirectories gets certificates for the names that others ask for OpenPGP keys.
+func (s *Server) certifyKeyDirectories() error {
+	resolver, err := mx.SystemResolver()
+	if err != nil {
+		return err
+	}
+	s.issuer.Also(func(ctx context.Context) ([]string, error) {
+		names, err := s.Store.OpenPGPDomains(ctx)
+		for i, domain := range names {
+			names[i] = openpgp.Host(domain)
+		}
+		return names, err
+	}, func(ctx context.Context, name string) ([]netip.Addr, error) {
+		list, _, err := resolver.Addresses(ctx, name)
+		return list, err
+	})
+	return nil
 }
 
 // Open connects to the database, brings its schema up to date and opens the messages.

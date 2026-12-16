@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -251,6 +252,91 @@ func TestSession(t *testing.T) {
 	res, _ = f.request("OPTIONS", "/jmap/api", "", "Authorization", "")
 	if res.StatusCode != 204 || !strings.Contains(res.Header.Get("Access-Control-Allow-Headers"), "Authorization") {
 		t.Errorf("OPTIONS: %s %v", res.Status, res.Header)
+	}
+}
+
+// TestOpenPGP publishes a key and finds it, as GnuPG and others do.
+func TestOpenPGP(t *testing.T) {
+	f := newFixture(t)
+	key, err := os.ReadFile("../openpgp/testdata/ada.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		hash  = "huin1uygftjfco69ypidm11zuqef9jyy"
+		found = "/.well-known/openpgpkey/example.com/hu/" + hash + "?l=ada"
+	)
+	// everybody asks without a password.
+	everybody := func(host, path string) (int, string) {
+		t.Helper()
+		r, err := http.NewRequest("GET", f.server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Host = host
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(body)
+	}
+	for _, path := range []string{found, "/.well-known/openpgpkey/example.com/policy"} {
+		if status, _ := everybody("openpgpkey.example.com", path); status != http.StatusNotFound {
+			t.Errorf("%s before there is a key: %d", path, status)
+		}
+	}
+	for _, test := range []struct {
+		method, address, body string
+		want                  int
+		says                  string
+	}{
+		{"GET", "ada@example.com", "", 404, ""},
+		{"DELETE", "ada@example.com", "", 404, ""},
+		{"PUT", "grace@example.com", string(key), 404, "not an address of yours"},
+		{"PUT", "bob@example.com", string(key), 404, "not an address of yours"},
+		{"PUT", "ada", string(key), 404, "not an address of yours"},
+		{"PUT", "ada@example.com", "hello", 400, "not a public OpenPGP key"},
+		{"PUT", "ada@example.com", strings.Repeat("a", maxKeyUpload+1), 413, "too large"},
+		{"PUT", "Ada@Example.com", string(key), 204, ""},
+		{"PUT", "ada@example.com", string(key), 204, ""},
+	} {
+		if res, body := f.request(test.method, "/jmap/openpgp/"+test.address, test.body); res.StatusCode != test.want || !strings.Contains(body, test.says) {
+			t.Errorf("%s %s: %s %s", test.method, test.address, res.Status, body)
+		}
+	}
+
+	res, published := f.request("GET", "/jmap/openpgp/ada@example.com", "")
+	if res.StatusCode != http.StatusOK || !strings.Contains(published, "<ada@example.com>") || strings.Contains(published, "example.org") {
+		t.Errorf("the key of ada: %s %q", res.Status, published)
+	}
+	for _, test := range []struct {
+		host, path string
+		want       int
+	}{
+		{"openpgpkey.example.com", found, 200},
+		{"openpgpkey.example.com", strings.Replace(found, "example.com", "Example.COM", 1), 200},
+		{"example.com:443", "/.well-known/openpgpkey/hu/" + hash, 200},
+		{"example.org", "/.well-known/openpgpkey/hu/" + hash, 404},
+		{"openpgpkey.example.org", strings.Replace(found, "example.com", "example.org", 1), 404},
+		{"openpgpkey.example.com", strings.Replace(found, "huin", "yyyy", 1), 404},
+		{"openpgpkey.example.com", "/.well-known/openpgpkey/example.com/hu/ada", 404},
+		{"openpgpkey.example.com", "/.well-known/openpgpkey/example.com/", 404},
+		{"openpgpkey.example.com", "/.well-known/openpgpkey/example.com/policy", 200},
+		{"example.com", "/.well-known/openpgpkey/policy", 200},
+	} {
+		status, body := everybody(test.host, test.path)
+		if status != test.want || status == 200 && !strings.HasSuffix(test.path, "policy") && body != published {
+			t.Errorf("%s%s: %d %q", test.host, test.path, status, body)
+		}
+	}
+
+	if res, _ := f.request("DELETE", "/jmap/openpgp/ada@example.com", ""); res.StatusCode != http.StatusNoContent {
+		t.Error("removing:", res.Status)
+	}
+	if status, _ := everybody("openpgpkey.example.com", found); status != http.StatusNotFound {
+		t.Errorf("after removing: %d", status)
 	}
 }
 

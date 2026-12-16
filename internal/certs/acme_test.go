@@ -8,9 +8,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -50,9 +53,11 @@ func (m *memory) Delete(_ context.Context, name string) error {
 	return nil
 }
 
-// put keeps a new certificate for mail.example.com as autocert does, and gives its number.
+// put keeps a new certificate as autocert does, and gives its number. The file has the name that
+// the certificate is for, and maybe more after a +.
 func (m *memory) put(t *testing.T, file string) string {
-	cert, key := testcert.Write(t, t.TempDir(), "mail.example.com")
+	name, _, _ := strings.Cut(file, "+")
+	cert, key := testcert.Write(t, t.TempDir(), name)
 	var content []byte
 	for _, path := range []string{key, cert} {
 		part, err := os.ReadFile(path)
@@ -84,22 +89,23 @@ func TestLate(t *testing.T) {
 	}
 }
 
+// shown gives the number of the certificate that a client gets.
+func shown(config *tls.Config, asks string, protocols ...string) (string, error) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go tls.Server(server, config).Handshake()
+	conn := tls.Client(client, &tls.Config{ServerName: asks, InsecureSkipVerify: true, NextProtos: protocols})
+	if err := conn.Handshake(); err != nil {
+		return "", err
+	}
+	return conn.ConnectionState().PeerCertificates[0].SerialNumber.String(), nil
+}
+
 // TestIssuer is about what clients get. scripts/test-deb.sh gets a certificate from an authority.
 func TestIssuer(t *testing.T) {
 	cache := &memory{files: map[string][]byte{}}
 	i := NewIssuer("mail.example.com", "https://127.0.0.1:1/directory", cache, slog.New(slog.DiscardHandler))
-	// shown gives the number of the certificate that a client gets.
-	shown := func(config *tls.Config, asks string, protocols ...string) (string, error) {
-		client, server := net.Pipe()
-		defer client.Close()
-		defer server.Close()
-		go tls.Server(server, config).Handshake()
-		conn := tls.Client(client, &tls.Config{ServerName: asks, InsecureSkipVerify: true, NextProtos: protocols})
-		if err := conn.Handshake(); err != nil {
-			return "", err
-		}
-		return conn.ConnectionState().PeerCertificates[0].SerialNumber.String(), nil
-	}
 	if _, err := shown(i.Config(), "mail.example.com"); err == nil {
 		t.Error("there is a certificate before there is one")
 	}
@@ -140,5 +146,59 @@ func TestIssuer(t *testing.T) {
 	}
 	if err := i.Run(ctx); err != nil {
 		t.Error("stopping:", err)
+	}
+}
+
+func TestIssuerOthers(t *testing.T) {
+	cache := &memory{files: map[string][]byte{}}
+	own := cache.put(t, "mail.example.com")
+	i := NewIssuer("mail.example.com", "https://127.0.0.1:1/directory", cache, slog.New(slog.DiscardHandler))
+	if _, err := i.look(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	dns := map[string]string{"mail.example.com": "192.0.2.1", "keys.example.org": "192.0.2.1", "keys.example.net": "198.51.100.7"}
+	asked := map[string]int{}
+	i.Also(nil, func(_ context.Context, name string) ([]netip.Addr, error) {
+		asked[name]++
+		if a, ok := dns[name]; ok {
+			return []netip.Addr{netip.MustParseAddr(a)}, nil
+		}
+		return nil, fmt.Errorf("%s: no such name", name)
+	})
+	certificates := map[string]string{}
+	for _, name := range []string{"keys.example.org", "keys.example.net", "keys.example.com"} {
+		certificates[name] = cache.put(t, name)
+	}
+	check := func(when string, want map[string]string) {
+		t.Helper()
+		for name, want := range want {
+			if got, err := shown(i.HTTPSConfig(), name); err != nil || got != want {
+				t.Errorf("%s, %s: %q, %v, want %q", when, name, got, err, want)
+			}
+		}
+	}
+
+	names := []string{"keys.example.org", "keys.example.net", "keys.example.com"}
+	attempts, now := map[string]attempt{}, time.Now()
+	i.lookAtOthers(t.Context(), names, attempts, now)
+	first := map[string]string{"Keys.example.org": certificates["keys.example.org"], "keys.example.net": own, "keys.example.com": own, "": own}
+	check("only one points here", first)
+	if got, err := shown(i.Config(), "keys.example.org"); err != nil || got != own {
+		t.Errorf("a mail server gets %q, %v", got, err)
+	}
+
+	dns["keys.example.net"], dns["keys.example.com"] = "192.0.2.1", "192.0.2.1"
+	i.lookAtOthers(t.Context(), names, attempts, now.Add(time.Minute))
+	check("too early", first)
+	if asked["keys.example.net"] != 1 || asked["keys.example.org"] != 1 {
+		t.Errorf("DNS was asked: %v", asked)
+	}
+	i.lookAtOthers(t.Context(), names, attempts, now.Add(3*time.Minute))
+	check("all point here", certificates)
+
+	i.lookAtOthers(t.Context(), names[:1], attempts, now.Add(4*time.Minute))
+	check("two are gone", first)
+	if len(attempts) != 0 {
+		t.Errorf("attempts: %v", attempts)
 	}
 }

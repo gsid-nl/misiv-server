@@ -27,7 +27,7 @@ ln -s ../sbin/sendmail "$root/usr/lib/sendmail"
 install -m 0644 packaging/misiv-server.service "$root/usr/lib/systemd/system/"
 install -m 0644 packaging/misiv-server.conf "$root/usr/share/misiv-server/"
 install -m 0755 packaging/certbot-hook "$root/usr/share/misiv-server/"
-install -m 0644 docs/install.md docs/admin-api.md "$doc/"
+install -m 0644 docs/install.md docs/admin-api.md docs/openpgp.md "$doc/"
 
 # The licenses of everything in the program, which have to come along.
 {

@@ -7,6 +7,7 @@ import (
 	"context"
 
 	"github.com/gsid-nl/misiv-server/internal/arc"
+	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -17,6 +18,9 @@ const (
 	ForDKIM    = "dkim"
 	ForDMARC   = "dmarc"
 	ForClients = "clients"
+	// ForOpenPGP is only there when the server has OpenPGP keys of the domain: programs that find
+	// this name do not look for keys elsewhere.
+	ForOpenPGP = "openpgp"
 )
 
 // Record is a DNS record a domain needs.
@@ -68,7 +72,11 @@ func Records(ctx context.Context, s *store.Store, hostname, domain string) ([]Re
 			Priority: new(0), Weight: new(1), Port: new(service.port), Value: hostname,
 		})
 	}
-	return list, nil
+	has, err := s.HasOpenPGPKeys(ctx, domain)
+	if has {
+		list = append(list, Record{Purpose: ForOpenPGP, Name: openpgp.Host(domain), Type: "CNAME", TTL: recordTTL, Value: hostname})
+	}
+	return list, err
 }
 
 // keyRecord gives the record other servers find the public half of a key in.

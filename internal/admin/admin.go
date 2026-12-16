@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package admin is the HTTP API for whoever manages the server, such as a control panel:
-// domains, accounts, addresses, forwards and DKIM keys. docs/admin-api.md describes it.
+// domains, accounts, addresses, forwards and keys. docs/admin-api.md describes it.
 package admin
 
 import (
@@ -75,6 +75,10 @@ func New(o Options) http.Handler {
 		"GET /v1/forwards/{address}":    h.showForwards,
 		"PUT /v1/forwards/{address}":    h.setForwards,
 		"DELETE /v1/forwards/{address}": h.removeForwards,
+
+		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,
+		"PUT /v1/openpgp/{address}":    h.setOpenPGPKey,
+		"DELETE /v1/openpgp/{address}": h.removeOpenPGPKey,
 	} {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.serve(w, r, do) })
 	}

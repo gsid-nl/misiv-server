@@ -50,6 +50,11 @@ func TestServer(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	openpgpKey, err := os.ReadFile("../../internal/openpgp/testdata/ada.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	command := func(in string, args ...string) error {
@@ -94,6 +99,13 @@ func TestServer(t *testing.T) {
 		{"", []string{"forward:add", "sales@example.com", "ada"}, "not complete"},
 		{"", []string{"forward:keep", "info@example.com", "maybe"}, "say yes or no"},
 		{"", []string{"forward:keep", "sales@example.com", "no"}, "has no mailbox"},
+		{"hello", []string{"openpgp:add", "ada@example.com"}, "not a public OpenPGP key"},
+		{string(openpgpKey), []string{"openpgp:add", "info@example.com"}, "no user ID with this address"},
+		{string(openpgpKey), []string{"openpgp:add", "eve@example.com"}, "not found"},
+		{string(openpgpKey), []string{"openpgp:add", "ada@example.com"}, ""},
+		{"", []string{"openpgp:remove", "ada@example.com"}, ""},
+		{"", []string{"openpgp:remove", "ada@example.com"}, "not found"},
+		{string(openpgpKey), []string{"openpgp:add", "Ada@example.com"}, ""},
 		{"", []string{"frobnicate"}, "unknown command"},
 	} {
 		err := command(test.in, test.args...)
@@ -122,7 +134,8 @@ func TestServer(t *testing.T) {
 		}
 	}
 	rsaKey := regexp.MustCompile(`(?m)^rsa-\d{6}\._domainkey\.example\.com\. 3600 IN TXT "v=DKIM1; k=rsa; p=[^"]{237}" "[^"]{50,255}"$`)
-	if !rsaKey.MatchString(first.String()) || !strings.Contains(first.String(), "\nexample.com. 3600 IN MX 10 mx.example.com.\n") || first.String() != second.String() {
+	if !rsaKey.MatchString(first.String()) || !strings.Contains(first.String(), "\nexample.com. 3600 IN MX 10 mx.example.com.\n") ||
+		!strings.Contains(first.String(), "\nopenpgpkey.example.com. 3600 IN CNAME mx.example.com.\n") || first.String() != second.String() {
 		t.Errorf("DNS records: %s", first.String())
 	}
 

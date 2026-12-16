@@ -6,7 +6,8 @@ Status: early development. It receives mail for its own domains and stores it, a
 SPF, DKIM, DMARC and ARC. Mail programs read and file it over IMAP, and send through it (SMTP on
 ports 465 and 587). A JMAP client can do all of that too. Both see at once what is new. Addresses
 can forward their mail to other servers. Every account has a spam filter that learns from what
-is moved to Junk. A control panel manages all of it over HTTP.
+is moved to Junk. Who writes to an address here finds its OpenPGP key. A control panel manages all
+of it over HTTP.
 
 ## Why
 
@@ -131,6 +132,9 @@ A JMAP client needs the name of the server, the address of the account and its p
 starts at `https://mail.example.com/.well-known/jmap`. With a DNS record
 `_jmap._tcp.example.com. SRV 0 1 443 mail.example.com.` the address and the password are enough.
 Searching looks in the subject and the addresses, not yet in the text of the messages.
+
+People can publish the public OpenPGP key of their address here, and then GnuPG, Thunderbird and
+Misiv find it when somebody writes to them: see [docs/openpgp.md](docs/openpgp.md).
 
 What somebody sends is signed with the DKIM keys of the domain (RSA and Ed25519), which are made
 with the domain. An account can use the addresses it gets mail for, also in From. The message is

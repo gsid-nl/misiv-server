@@ -231,6 +231,10 @@ func (s *Store) RemoveAddress(ctx context.Context, account uint64, a address.Add
 		change := "DELETE FROM addresses"
 		if forwards {
 			change = "UPDATE addresses SET account_id = NULL, keep_mail = 1"
+			// Otherwise it goes with the address.
+			if _, err := tx.ExecContext(ctx, "DELETE FROM openpgp_keys WHERE domain_id = ? AND local_part = ?", domain, a.Local); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, change+" WHERE domain_id = ? AND local_part = ?", domain, a.Local); err != nil {
 			return err

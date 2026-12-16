@@ -153,6 +153,8 @@ directory, so that the group `misiv-server` can read them and nobody else can.
   work.
 - **A control panel** uses the [administration API](admin-api.md) on `127.0.0.1:8091`, with a key of
   `misiv-server key:add NAME`.
+- **OpenPGP keys** of the addresses can be [published here](openpgp.md), so that others can send them
+  encrypted mail.
 - **Backup:** first the database, with `mariadb-dump --single-transaction misiv_server`, then
   `/var/lib/misiv-server/blobs`, where the messages are, and `/etc/misiv-server`.
 - **DNS:** each message takes several lookups, so a resolver on the same machine, such as unbound,

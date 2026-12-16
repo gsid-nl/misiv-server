@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 
@@ -354,4 +355,42 @@ func TestForwards(t *testing.T) {
 		step{"DELETE /v1/forwards/sales@example.com", ``, `404`},
 		step{"GET /v1/accounts/ada@example.com", ``, `200`},
 	)
+}
+
+func TestOpenPGP(t *testing.T) {
+	f := newFixture(t)
+	content, err := os.ReadFile("../openpgp/testdata/ada.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]string{"publicKey": string(content)})
+	key := string(body)
+	f.steps(
+		step{"POST /v1/domains", `{"name": "example.com"}`, `201`},
+		step{"POST /v1/accounts", `{"address": "ada@example.com", "aliases": ["info@example.com"]}`, `201`},
+		step{"GET /v1/openpgp/ada@example.com", ``, `404 {"error": "not_found"}`},
+		step{"DELETE /v1/openpgp/ada@example.com", ``, `404`},
+		step{"PUT /v1/openpgp/ada@example.com", `{"publicKey": "hello"}`, `400 {"message": "this is not a public OpenPGP key"}`},
+		step{"PUT /v1/openpgp/info@example.com", key, `400 {"message": "the key has no user ID with this address"}`},
+		step{"PUT /v1/openpgp/bob@example.com", key, `404`},
+		step{"PUT /v1/openpgp/ada", key, `400`},
+		step{"PUT /v1/openpgp/ada@example.com", key, `200 {"address": "ada@example.com", "fingerprint": "3a8da971574b5d84f6755c33d82d4fffa06669c4"}`},
+	)
+	// What comes out can go in again.
+	_, answer := f.do("GET", "/v1/openpgp/ada@example.com", "")
+	var out struct{ PublicKey string }
+	if err := json.Unmarshal([]byte(answer), &out); err != nil {
+		t.Fatal(err)
+	}
+	body, _ = json.Marshal(out)
+	f.steps(step{"PUT /v1/openpgp/ada@example.com", strings.Replace(string(body), "PublicKey", "publicKey", 1), `200`})
+
+	const record = `"name":"openpgpkey.example.com","type":"CNAME","ttl":3600,"value":"mx.example.net"`
+	if _, records := f.do("GET", "/v1/domains/example.com/dns", ""); !strings.Contains(records, record) {
+		t.Errorf("DNS: %s", records)
+	}
+	f.steps(step{"DELETE /v1/openpgp/ada@example.com", ``, `204`}, step{"GET /v1/openpgp/ada@example.com", ``, `404`})
+	if _, records := f.do("GET", "/v1/domains/example.com/dns", ""); strings.Contains(records, "openpgpkey") {
+		t.Errorf("DNS without keys: %s", records)
+	}
 }

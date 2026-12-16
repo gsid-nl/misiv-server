@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
+	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -19,6 +20,8 @@ const (
 	mailCapability = "urn:ietf:params:jmap:mail"
 	// submissionCapability is only there on a server that sends.
 	submissionCapability = "urn:ietf:params:jmap:submission"
+	// openpgpCapability is of this server: people can publish the OpenPGP keys of their addresses.
+	openpgpCapability = "https://misiv.dev/jmap/openpgp"
 )
 
 // The limits a client gets to know.
@@ -52,7 +55,8 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 				"maxObjectsInGet": maxObjectsInGet, "maxObjectsInSet": maxObjectsInSet,
 				"collationAlgorithms": []string{collation},
 			},
-			mailCapability: object{},
+			mailCapability:    object{},
+			openpgpCapability: object{"keyUrl": base + "/jmap/openpgp/{address}", "maxSizeKey": openpgp.MaxKey},
 		},
 		"accounts": object{account: object{
 			"name": address, "isPersonal": true, "isReadOnly": false,

@@ -68,6 +68,10 @@ func New(o Options) *Handler {
 	h.mux.HandleFunc("GET /jmap/download/{account}/{blob}/{name...}", h.user(h.serveDownload))
 	h.mux.HandleFunc("POST /jmap/upload/{account}/{$}", h.user(h.serveUpload))
 	h.mux.HandleFunc("GET /jmap/events", h.user(h.serveEvents))
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		h.mux.HandleFunc(method+" /jmap/openpgp/{address}", h.user(h.serveKey))
+	}
+	h.mux.HandleFunc("GET /.well-known/openpgpkey/{path...}", h.serveKeyDirectory)
 	return h
 }
 
@@ -79,7 +83,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header.Set("Access-Control-Allow-Origin", "*")
 	header.Set("X-Content-Type-Options", "nosniff")
 	if r.Method == http.MethodOptions {
-		header.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		header.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
 		header.Set("Access-Control-Max-Age", "86400")
 		w.WriteHeader(http.StatusNoContent)

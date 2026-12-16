@@ -1,12 +1,12 @@
 # The administration API
 
-Everything a control panel needs to do with domains, accounts, aliases, forwards and DKIM keys, over
-HTTP with JSON. It does the same as the commands of `misiv-server`, and what it changes counts at
+Everything a control panel needs to do with domains, accounts, aliases, forwards and keys, over HTTP
+with JSON. It does the same as the commands of `misiv-server`, and what it changes counts at
 once: there are no files to write and nothing to reload.
 
 The `admin` role serves it, on `MISIV_ADMIN_LISTEN` (`127.0.0.1:8091`). On an address of this
 machine only it speaks plain HTTP, for a program on the same machine or a reverse proxy. On any other
-address it uses the certificate of the server (`MISIV_TLS_CERTIFICATE`).
+address it uses the certificate of the server.
 
 ## Keys
 
@@ -84,8 +84,9 @@ or the whole text of a TXT record, which can be longer than the 255 bytes that f
 ]}
 ```
 
-`purpose` is `mx`, `spf`, `dkim`, `dmarc` or `clients`. The domain can have an SPF or DMARC record
-already, for others that send its mail: add to that one, because two of them count as none.
+`purpose` is `mx`, `spf`, `dkim`, `dmarc`, `clients`, or `openpgp` when the server has
+[keys](#openpgp-keys) of the domain. The domain can have an SPF or DMARC record already, for others
+that send its mail: add to that one, because two of them count as none.
 
 ## Accounts
 
@@ -171,3 +172,29 @@ To move a domain here without changing DNS, bring its key along, as PEM:
 ```
 
 Private keys never come out again.
+
+## OpenPGP keys
+
+Who wants to send somebody encrypted mail needs their public key. The server gives it to programs that
+ask, such as GnuPG, Thunderbird and Misiv, in the way that they all know (Web Key Directory).
+
+| | |
+|---|---|
+| `GET /v1/openpgp/ada@example.com` | the key of an address |
+| `PUT /v1/openpgp/ada@example.com` | `{"publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n..."}`: publish it, in the place of the one before |
+| `DELETE /v1/openpgp/ada@example.com` | stop publishing it |
+
+```json
+{"address": "ada@example.com", "fingerprint": "3a8da971574b5d84f6755c33d82d4fffa06669c4", "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n...", "changedAt": "2026-12-16T12:00:00Z"}
+```
+
+The key needs a user ID with the address, which has to be one of an account. Other addresses and
+photos in the key do not go out. A private key is refused. When an address is removed or goes to
+another account, its key is gone.
+
+With the first key of a domain, `GET /v1/domains/example.com/dns` has one more record:
+`openpgpkey.example.com`. Without keys here it has not, because programs that find that name look
+nowhere else. With the last key, take the record away.
+
+People can do the same for their own addresses, from a mail program: see
+[OpenPGP keys](openpgp.md).

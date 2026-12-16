@@ -113,6 +113,23 @@ systemctl restart misiv-server
 printf 'From: root (Cron Daemon)\nTo: root\nSubject: from cron\n\nThe disk is full\n' | runuser -u nobody -- /usr/sbin/sendmail -FCronDaemon -i -oem root
 python3 mail.py "from cron" wait
 
+step "an OpenPGP key"
+apt-get -q -y install gnupg dirmngr >/dev/null
+export GNUPGHOME=$PWD/ada
+mkdir -m 0700 ada bob
+gpg -q --batch --passphrase '' --quick-gen-key 'Ada <ada@example.com>' default default never 2>/dev/null
+echo "127.0.0.1 openpgpkey.example.com" >>/etc/hosts
+gpg --export ada@example.com | misiv-server openpgp:add ada@example.com 2>/dev/null | grep -q 'domain:dns'
+fingerprint() { gpg --with-colons --fingerprint ada@example.com 2>/dev/null | sed -n 's/^fpr:*\([0-9A-F]*\):$/\1/p' | head -n 1; }
+key=$(fingerprint)
+curl -ks https://localhost:15000/roots/0 >/usr/local/share/ca-certificates/pebble-root.crt
+update-ca-certificates >/dev/null 2>&1
+# The server looks each minute for domains that have keys now.
+for _ in $(seq 150); do curl -sf https://openpgpkey.example.com/.well-known/openpgpkey/example.com/policy && break; sleep 0.5; done
+export GNUPGHOME=$PWD/bob
+gpg --batch --auto-key-locate clear,nodefault,wkd --locate-keys ada@example.com >/dev/null 2>gpg.log || { cat gpg.log; exit 1; }
+[ -n "$key" ] && [ "$(fingerprint)" = "$key" ]
+
 step "again, with the package installed over itself"
 before=$(systemctl show -p MainPID --value misiv-server)
 apt-get -q -y install --reinstall "$DEB" >/dev/null

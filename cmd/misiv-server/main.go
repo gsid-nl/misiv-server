@@ -17,6 +17,8 @@
 //	misiv-server [--config FILE] forward:remove ADDRESS TO  stop doing that
 //	misiv-server [--config FILE] forward:keep ADDRESS yes|no  keep a copy of it in the mailbox, or not
 //	misiv-server [--config FILE] forward:list [DOMAIN]      show what is sent on to where
+//	misiv-server [--config FILE] openpgp:add ADDRESS        publish the OpenPGP key on the standard input
+//	misiv-server [--config FILE] openpgp:remove ADDRESS     stop doing that
 //	misiv-server [--config FILE] key:add NAME               make a key for the administration API
 //	misiv-server [--config FILE] key:remove NAME            make a key useless
 //	misiv-server [--config FILE] key:list                   show the names of the keys
@@ -73,6 +75,8 @@ const usage = `misiv-server [--config FILE] COMMAND
   forward:remove ADDRESS TO   stop doing that
   forward:keep ADDRESS yes|no keep a copy of it in the mailbox of ADDRESS (yes, the default), or not
   forward:list [DOMAIN]       show which addresses send their mail on, and to where
+  openpgp:add ADDRESS         give the public OpenPGP key on the standard input to who wants to write to ADDRESS
+  openpgp:remove ADDRESS      stop doing that
   key:add NAME                make a key for a program that uses the administration API
   key:remove NAME             make that key useless
   key:list                    show the names of the keys, and when they were used
@@ -112,6 +116,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:remove": {1, 1},
 		"account:add": {1, 2}, "account:password": {1, 1}, "account:remove": {1, 1}, "address:add": {2, 2}, "address:remove": {1, 1},
 		"key:add": {1, 1}, "key:remove": {1, 1}, "key:list": {0, 0},
+		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
@@ -181,6 +186,10 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return addAccount(ctx, s.Store, args[0], name, in, out)
 	case "address:add":
 		return addAddress(ctx, s.Store, args[0], args[1])
+	case "openpgp:add":
+		return addOpenPGPKey(ctx, s.Store, args[0], in, out)
+	case "openpgp:remove":
+		return removeOpenPGPKey(ctx, s.Store, args[0])
 	case "forward:add":
 		if c.LessorMQURL == "" {
 			fmt.Fprintln(out, "MISIV_LESSORMQ_URL is not set, and without it this server cannot send: until it is, mail for this address has to wait at the sender.")
