@@ -35,3 +35,14 @@ jobs:
           sha256sum *.deb > SHA256SUMS
           kind=(); [[ $VERSION != *-* ]] || kind=(--prerelease)
           gh release create "$VERSION" --verify-tag --title "Misiv server $VERSION" --generate-notes "${kind[@]}" *.deb SHA256SUMS
+
+  apt:
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # On the branch, because Pages does not take anything from a tag.
+      - run: gh workflow run apt.yml --repo "$GITHUB_REPOSITORY" --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}

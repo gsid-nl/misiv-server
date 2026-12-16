@@ -1,0 +1,49 @@
+# The apt repository, on GitHub Pages: the packages of the last releases of Misiv server and LessorMQ.
+# It is made from nothing each time, so the releases are all there is to keep.
+#
+# It does nothing until the repository on GitHub has
+# - Pages, with "GitHub Actions" as the source and a domain,
+# - the variable APT_URL, such as https://apt.misiv.dev,
+# - the secret APT_KEY: the private key to sign with, from gpg --armor --export-secret-keys.
+name: apt
+
+on:
+  workflow_dispatch: # also by release.yml, after it publishes
+  schedule:
+    - cron: '17 4 * * *' # for releases of LessorMQ
+
+jobs:
+  apt:
+    if: vars.APT_URL != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment: github-pages
+    concurrency: apt
+    steps:
+      - uses: actions/checkout@v5
+      - name: Make the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APT_KEY: ${{ secrets.APT_KEY }}
+          URL: ${{ vars.APT_URL }}
+        run: |
+          set -euo pipefail
+          sudo apt-get -q update >/dev/null
+          sudo apt-get -q -y install apt-utils dpkg-dev >/dev/null
+          mkdir debs
+          for repository in gsid-nl/misiv-server gsid-nl/lessormq; do
+            gh api "repos/$repository/releases?per_page=10" --jq '[.[] | select(.draft or .prerelease | not)][:5][].assets[] | select(.name | endswith(".deb")) | .browser_download_url' |
+              (cd debs && xargs -r -n 1 curl -fsSLO)
+          done
+          gpg --batch --quiet --import <<<"$APT_KEY"
+          KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          export KEY
+          shopt -s nullglob
+          scripts/build-apt.sh site debs/*.deb
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
