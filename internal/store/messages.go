@@ -218,52 +218,72 @@ func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint
 // is an error. It goes to the mailbox with the role, or to the inbox when an account has no
 // mailbox with that role.
 //
-// The quota is not looked at. FindRecipient did when the recipient was accepted, and by now
-// the message cannot be refused for one of them.
-func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, content *blob.Spool, receivedAt time.Time) error {
+// forwards are messages to send on, with the same bytes; their Content and Blob are not used.
+// They are stored together with the message, and their deliveries are for the queue, as those
+// of AddOutgoing. There can be forwards without accounts.
+//
+// The quota is not looked at. Route did when the recipient was accepted, and by now the
+// message cannot be refused for one of them.
+func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing) (due []Due, err error) {
 	// Always in the same order, so two deliveries never wait for each other.
 	accounts = slices.Clone(accounts)
 	slices.Sort(accounts)
 	accounts = slices.Compact(accounts)
-	incoming, err := s.read(content)
+	var message *incoming
+	addBlob := s.addBlob
+	if len(accounts) > 0 {
+		message, err = s.read(content)
+	} else {
+		addBlob = s.addOutgoingBlob
+		message = &incoming{content: content}
+		message.ref, err = content.Ref()
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		stored, err := s.addBlob(ctx, tx, incoming)
+		due = nil
+		stored, err := addBlob(ctx, tx, message)
 		if err != nil {
-			return fmt.Errorf("blob %s: %w", incoming.ref.ID, err)
+			return fmt.Errorf("blob %s: %w", message.ref.ID, err)
 		}
 		defer func() {
 			if failed := stored(); failed != nil && err == nil {
-				err = fmt.Errorf("blob %s: %w", incoming.ref.ID, failed)
+				err = fmt.Errorf("blob %s: %w", message.ref.ID, failed)
 			}
 		}()
 		for _, account := range accounts {
 			modseq, err := next(ctx, tx,
-				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", incoming.ref.Size, account)
+				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", message.ref.Size, account)
 			if err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}
 			var mailbox, thread uint64
-			expression, args := threadExpression(account, incoming.refs)
+			expression, args := threadExpression(account, message.refs)
 			if err := tx.QueryRowContext(ctx, "SELECT id, COALESCE("+expression+`, ?) FROM mailboxes WHERE account_id = ? AND role IN (?, 'inbox')
 				ORDER BY role = ? DESC LIMIT 1`, append(args, modseq, account, role, role)...).Scan(&mailbox, &thread); err != nil {
 				return fmt.Errorf("account %d: mailbox %s: %w", account, role, notFound(err))
 			}
-			if _, err := insertMessage(ctx, tx, account, modseq, thread, incoming, receivedAt, 0, "", []uint64{mailbox}); err != nil {
+			if _, err := insertMessage(ctx, tx, account, modseq, thread, message, receivedAt, 0, "", []uint64{mailbox}); err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}
+		}
+		for _, f := range forwards {
+			_, more, err := s.addOutgoingRows(ctx, tx, f, message.ref)
+			if err != nil {
+				return fmt.Errorf("forwarding for %s: %w", f.ForwardedFor, err)
+			}
+			due = append(due, more...)
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, account := range accounts {
 		s.hub.Changed(account)
 	}
-	return nil
+	return due, nil
 }
 
 // FlagChange says which flags and keywords to add and which to remove.

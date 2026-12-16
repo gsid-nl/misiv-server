@@ -156,11 +156,8 @@ func (b *Outbox) MaySendAs(ctx context.Context, account uint64, addr string) err
 	if known {
 		return nil
 	}
-	owner, err := b.Store.FindRecipient(ctx, a, 0)
-	if errors.Is(err, store.ErrOverQuota) {
-		err = nil // somebody with a full mailbox can still write
-	}
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrNoDomain) || err == nil && owner != account {
+	owner, err := b.Store.Owner(ctx, a)
+	if errors.Is(err, store.ErrNotFound) || err == nil && owner != account {
 		return ErrSender
 	}
 	if err != nil {
@@ -193,8 +190,8 @@ func (b *Outbox) Recipient(ctx context.Context, addr string) (address.Address, e
 	if known {
 		return to, nil
 	}
-	switch _, err = b.Store.FindRecipient(ctx, local, 0); {
-	case errors.Is(err, store.ErrNotFound):
+	switch _, err = b.Store.Route(ctx, local, 0, false); {
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrLoop):
 		return to, ErrNoUser
 	case errors.Is(err, store.ErrOverQuota):
 		return to, nil
@@ -275,13 +272,7 @@ func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	if _, err := io.Copy(io.Discard, look); err != nil {
 		return Sent{}, err
 	}
-	if slices.ContainsFunc(header, func(f message.Field) bool { return !ascii(f.Raw) }) {
-		outgoing.Flags |= store.EightBit
-		if m.UTF8 {
-			outgoing.Flags |= store.SMTPUTF8
-		}
-	}
-	if look.found {
+	if outgoing.Flags |= headerFlags(header, m.UTF8); look.found {
 		outgoing.Flags |= store.EightBit
 	}
 	if !ascii([]byte(m.Sender)) || slices.ContainsFunc(m.Recipients, func(r store.NewRecipient) bool { return !ascii([]byte(r.Address.Local)) }) {

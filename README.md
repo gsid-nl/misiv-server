@@ -4,8 +4,8 @@ An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
 Status: early development. It receives mail for its own domains and stores it, after checking
 SPF, DKIM, DMARC and ARC. A JMAP client can read it, file it, write and send mail, and see at
-once what is new. Other mail programs can send through it (SMTP on ports 465 and 587). It has no
-IMAP yet, does not forward mail, and has no spam filter.
+once what is new. Other mail programs can send through it (SMTP on ports 465 and 587). Addresses
+can forward their mail to other servers. It has no IMAP yet, and no spam filter.
 
 ## Why
 
@@ -111,6 +111,27 @@ then every two hours; after five days, or at a refusal, the sender gets a report
 wherever the other server can, and insists on it, with a certificate that is right, when that
 server's domain asks for that with DANE or MTA-STS. DANE needs a resolver that checks DNSSEC. With
 JMAP a message can also wait up to 30 days, and be taken back until it goes.
+
+An address can send its mail on to others, here or at another server, with or without a copy in
+its own mailbox. An address that nobody has here can do that too:
+
+```sh
+go run ./cmd/misiv-server forward:add ada@example.com ada@example.org
+go run ./cmd/misiv-server forward:keep ada@example.com no
+go run ./cmd/misiv-server forward:add sales@example.com grace@example.net
+go run ./cmd/misiv-server forward:list
+```
+
+The next server gets the message as it came in, so the signature of its sender stays good, with
+two things that make it pass the checks there. The sender of the envelope becomes an address in
+the domain that forwards (SRS), such as `srs0=mzxw6ytboi2dqnjw=1234@example.com`, so SPF passes
+for this server. And the message gets what this server found out about the real sender, sealed
+with the DKIM key of the domain (ARC). A bounce to that address goes on to the real sender,
+until a month after the message was delivered. It takes nothing but bounces, and nobody can
+make one up. When SPF said that the sender was somebody else, nobody gets a bounce. A report of
+this server names the address that forwards, and not where its mail goes. A message that comes
+back to an address that forwarded it before is not forwarded again. Forwarding needs LessorMQ,
+like all sending.
 
 What it refuses from other servers, besides unknown addresses and full mailboxes: a message that
 fails DMARC (RFC 9989) when the domain in From asks for that (`p=reject`; with `p=quarantine` it

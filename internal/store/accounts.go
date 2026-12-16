@@ -6,9 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 )
@@ -89,10 +87,18 @@ func (s *Store) AddAddress(ctx context.Context, account uint64, a address.Addres
 }
 
 func (s *Store) addAddress(ctx context.Context, tx *sql.Tx, account uint64, a address.Address, primary bool) error {
-	var domain uint64
-	err := tx.QueryRowContext(ctx, "SELECT id FROM domains WHERE name = ?", a.Domain).Scan(&domain)
+	domain, err := domainID(ctx, tx, a.Domain)
 	if err != nil {
-		return fmt.Errorf("domain %s: %w", a.Domain, notFound(err))
+		return err
+	}
+	// One that only forwards becomes an address of the account, and goes on forwarding.
+	result, err := tx.ExecContext(ctx, "UPDATE addresses SET account_id = ?, is_primary = ? WHERE domain_id = ? AND local_part = ? AND account_id IS NULL",
+		account, primary, domain, a.Local)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 1 {
+		return err
 	}
 	if _, err := insert(ctx, tx,
 		"INSERT INTO addresses (domain_id, local_part, account_id, is_primary, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -106,35 +112,8 @@ func (s *Store) addAddress(ctx context.Context, tx *sql.Tx, account uint64, a ad
 func (s *Store) FindAccount(ctx context.Context, a address.Address) (uint64, error) {
 	var account uint64
 	err := s.db.QueryRowContext(ctx, `SELECT a.account_id FROM addresses a JOIN domains d ON d.id = a.domain_id
-		WHERE d.name = ? AND a.local_part = ?`, a.Domain, a.Local).Scan(&account)
+		WHERE d.name = ? AND a.local_part = ? AND a.account_id IS NOT NULL`, a.Domain, a.Local).Scan(&account)
 	return account, notFound(err)
-}
-
-// FindRecipient gives the account that mail for an address goes to: ada+shop@example.com
-// is ada@example.com, unless that whole address exists. It returns ErrNoDomain for a domain
-// that is not ours, ErrNotFound for an address that does not exist in one that is, and
-// ErrOverQuota, with the account, when that is full or has no room for a message of this
-// size (0 when the size is not known).
-func (s *Store) FindRecipient(ctx context.Context, a address.Address, size int64) (uint64, error) {
-	base, _, _ := strings.Cut(a.Local, "+")
-	var account, used, quota sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT c.id, c.used_bytes, c.quota_bytes FROM domains d
-		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
-		LEFT JOIN accounts c ON c.id = a.account_id
-		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).Scan(&account, &used, &quota)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrNoDomain
-	}
-	if err != nil {
-		return 0, err
-	}
-	if !account.Valid {
-		return 0, ErrNotFound
-	}
-	if quota.Valid && (used.Int64 >= quota.Int64 || used.Int64+size > quota.Int64) {
-		return uint64(account.Int64), ErrOverQuota
-	}
-	return uint64(account.Int64), nil
 }
 
 // Usage gives the bytes an account uses, its quota (0 is no limit) and its MODSEQ.

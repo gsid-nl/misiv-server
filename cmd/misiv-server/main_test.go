@@ -65,11 +65,33 @@ func TestServer(t *testing.T) {
 		{"", []string{"address:add", "ada@example.com", "info@example.com"}, ""},
 		{"", []string{"address:add", "bob@example.com", "sales@example.com"}, "address bob@example.com: not found"},
 		{"", []string{"address:add", "ada@example.com"}, "wrong number of arguments"},
+		{"", []string{"forward:add", "Info@example.com", "Ada@example.org"}, ""},
+		{"", []string{"forward:add", "info@example.com", "ada@example.org"}, ""},
+		{"", []string{"forward:add", "info@example.com", "ada@example.org"}, "already exists"},
+		{"", []string{"forward:remove", "info@example.com", "ada@example.org"}, ""},
+		{"", []string{"forward:add", "sales@example.com", "ada@example.com"}, ""},
+		{"", []string{"forward:add", "sales@example.org", "ada@example.com"}, "domain example.org: not found"},
+		{"", []string{"forward:add", "sales@example.com", "ada"}, "not complete"},
+		{"", []string{"forward:keep", "info@example.com", "maybe"}, "say yes or no"},
+		{"", []string{"forward:keep", "sales@example.com", "no"}, "has no mailbox"},
 		{"", []string{"frobnicate"}, "unknown command"},
 	} {
 		err := command(test.in, test.args...)
 		if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
 			t.Errorf("%q: got %v, want %q", test.args, err, test.want)
+		}
+	}
+
+	for _, test := range []struct{ keep, want string }{
+		{"yes", "info@example.com to Ada@example.org, its own mailbox\nsales@example.com to ada@example.com\n"},
+		{"no", "info@example.com to Ada@example.org\nsales@example.com to ada@example.com\n"},
+	} {
+		if err := command("", "forward:keep", "info@example.com", test.keep); err != nil {
+			t.Fatal(err)
+		}
+		var list bytes.Buffer
+		if err := run(ctx, []string{"--config", conf, "forward:list", "Example.com"}, nil, &list); err != nil || list.String() != test.want {
+			t.Errorf("forwards with keep %s: %q, %v", test.keep, list.String(), err)
 		}
 	}
 

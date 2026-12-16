@@ -38,6 +38,8 @@ type outcome struct {
 	// server is who gave the reply: a name, or empty when there was none.
 	server    string
 	encrypted bool
+	// forwarded: it went on to another server, and not to a mailbox here.
+	forwarded bool
 }
 
 func whole(w *item, reply smtpout.Reply, server string) []outcome {
@@ -69,7 +71,7 @@ func (d *deliverer) finish(w *item, outcomes []outcome, dsn bool) {
 		case o.reply.Positive():
 			state = store.Delivered
 			if o.Notify&store.NotifySuccess != 0 && !dsn {
-				if action = "relayed"; w.Local {
+				if action = "relayed"; w.Local && !o.forwarded {
 					action = "delivered"
 				}
 			}

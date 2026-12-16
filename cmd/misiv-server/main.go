@@ -9,6 +9,10 @@
 //	misiv-server [--config FILE] domain:dns DOMAIN          show the DNS records of a domain
 //	misiv-server [--config FILE] account:add ADDRESS [NAME] make an account; asks for the password
 //	misiv-server [--config FILE] address:add ACCOUNT ALIAS  add an address to the account of another
+//	misiv-server [--config FILE] forward:add ADDRESS TO     send the mail for an address on to another
+//	misiv-server [--config FILE] forward:remove ADDRESS TO  stop doing that
+//	misiv-server [--config FILE] forward:keep ADDRESS yes|no  keep a copy of it in the mailbox, or not
+//	misiv-server [--config FILE] forward:list [DOMAIN]      show what is sent on to where
 //	misiv-server version
 //
 // The configuration is /etc/misiv-server/misiv-server.conf, or the file given with
@@ -49,6 +53,10 @@ const usage = `misiv-server [--config FILE] COMMAND
   domain:dns DOMAIN         show the DNS records the domain needs
   account:add ADDRESS [NAME]  make an account; asks for its password
   address:add ACCOUNT ALIAS   add the address ALIAS to the account with the address ACCOUNT
+  forward:add ADDRESS TO      send the mail for ADDRESS, which can be a new one, on to the address TO
+  forward:remove ADDRESS TO   stop doing that
+  forward:keep ADDRESS yes|no keep a copy of it in the mailbox of ADDRESS (yes, the default), or not
+  forward:list [DOMAIN]       show which addresses send their mail on, and to where
   version
 `
 
@@ -80,6 +88,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	count, known := map[string][2]int{
 		"serve": {0, 0}, "migrate": {0, 0}, "version": {0, 0}, "help": {0, 0},
 		"domain:add": {1, 1}, "domain:dns": {1, 1}, "account:add": {1, 2}, "address:add": {2, 2},
+		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -119,6 +128,21 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return addAccount(ctx, s.Store, args[0], name, in, out)
 	case "address:add":
 		return addAddress(ctx, s.Store, args[0], args[1])
+	case "forward:add":
+		if c.LessorMQURL == "" {
+			fmt.Fprintln(out, "MISIV_LESSORMQ_URL is not set, and without it this server cannot send: until it is, mail for this address has to wait at the sender.")
+		}
+		return changeForward(ctx, s.Store.AddForward, args[0], args[1])
+	case "forward:remove":
+		return changeForward(ctx, s.Store.RemoveForward, args[0], args[1])
+	case "forward:keep":
+		return keepForwarded(ctx, s.Store, args[0], args[1])
+	case "forward:list":
+		domain := ""
+		if len(args) == 1 {
+			domain = args[0]
+		}
+		return listForwards(ctx, s.Store, domain, out)
 	}
 	return nil // migrate: Open did it
 }

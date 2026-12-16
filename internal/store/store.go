@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -41,6 +42,10 @@ type Store struct {
 	blobs blob.Store
 	hub   *changes.Hub
 	now   func() time.Time
+
+	mu sync.Mutex
+	// srs is the key of srsKey, once it was read.
+	srs []byte
 }
 
 // New makes a store. Every change is signalled on hub after it is committed.

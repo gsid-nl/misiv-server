@@ -85,7 +85,7 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	}
 	options := smtpin.Options{
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler,
-		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"),
+		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"), Outbox: s.outbox,
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
 	var err error
@@ -160,7 +160,7 @@ func startDelivery(s *Server) (func(context.Context) error, error) {
 	return func(ctx context.Context) error {
 		return delivery.Run(ctx, delivery.Options{
 			Hostname: s.config.Hostname, Store: s.Store, Queue: s.queue, Connector: connector, OneDestination: connector.Relay != nil,
-			Spooler: s.spooler, Log: log, AtOnce: s.config.DeliveriesAtOnce, PerDestination: s.config.ConnectionsPerDestination,
+			Outbox: s.outbox, Spooler: s.spooler, Log: log, AtOnce: s.config.DeliveriesAtOnce, PerDestination: s.config.ConnectionsPerDestination,
 		})
 	}, nil
 }

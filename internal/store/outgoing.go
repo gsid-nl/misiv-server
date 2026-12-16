@@ -61,6 +61,8 @@ type NewOutgoing struct {
 	// Content has the bytes, or Blob is what has them already.
 	Content *blob.Spool
 	Blob    blob.Ref
+	// Offset is how many bytes at the start of them are left out.
+	Offset int64
 	// Header goes before those bytes: whole fields.
 	Header string
 	// Sender is the address for bounces; empty when there must be none.
@@ -72,6 +74,9 @@ type NewOutgoing struct {
 	Recipients []NewRecipient
 	// Submission is what a JMAP client wants to know about it later; nil for others.
 	Submission *NewSubmission
+	// ForwardedFor is the address here that sends on a message that came in, with the sender
+	// it came with; empty for other messages.
+	ForwardedFor string
 }
 
 // NewRecipient is somebody to send a message to.
@@ -133,14 +138,19 @@ func (s *Store) addOutgoing(ctx context.Context, tx *sql.Tx, o NewOutgoing, m *i
 			err = fmt.Errorf("blob %s: %w", m.ref.ID, failed)
 		}
 	}()
+	return s.addOutgoingRows(ctx, tx, o, m.ref)
+}
+
+// addOutgoingRows adds a message to send whose bytes the transaction holds.
+func (s *Store) addOutgoingRows(ctx context.Context, tx *sql.Tx, o NewOutgoing, ref blob.Ref) (id uint64, due []Due, err error) {
 	now := s.now().Truncate(time.Millisecond)
 	sendAt := o.SendAt.UTC().Truncate(time.Millisecond)
 	if sendAt.Before(now) {
 		sendAt = now
 	}
-	id, err = insert(ctx, tx, `INSERT INTO outgoing (account_id, blob_hash, size, header, sender, flags, envelope_id, created_at, send_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, sql.NullInt64{Int64: int64(o.Account), Valid: o.Account != 0}, m.ref.ID[:],
-		int64(len(o.Header))+m.ref.Size, []byte(o.Header), o.Sender, o.Flags, o.EnvelopeID, now, sendAt)
+	id, err = insert(ctx, tx, `INSERT INTO outgoing (account_id, blob_hash, blob_offset, size, header, sender, forwarded_for, flags, envelope_id, created_at, send_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, sql.NullInt64{Int64: int64(o.Account), Valid: o.Account != 0}, ref.ID[:], o.Offset,
+		int64(len(o.Header))+ref.Size-o.Offset, []byte(o.Header), o.Sender, o.ForwardedFor, o.Flags, o.EnvelopeID, now, sendAt)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -202,13 +212,18 @@ type Delivery struct {
 	// CreatedAt is when the message was sent, NextAttemptAt when it must be tried.
 	CreatedAt, NextAttemptAt time.Time
 	// Account, Sender and so on are those of NewOutgoing.
-	Account    uint64
-	Blob       blob.ID
-	Header     string
-	Size       int64
-	Sender     string
-	Flags      OutgoingFlags
-	EnvelopeID string
+	Account      uint64
+	Blob         blob.ID
+	Offset       int64
+	Header       string
+	Size         int64
+	Sender       string
+	ForwardedFor string
+	Flags        OutgoingFlags
+	EnvelopeID   string
+	// MailFrom is what other servers get as the sender: of a forwarded message it is an address
+	// here that leads back to Sender.
+	MailFrom string
 	// Recipients are the ones that still wait.
 	Recipients []Recipient
 }
@@ -229,7 +244,7 @@ func (s *Store) Deliveries(ctx context.Context, ids []uint64) ([]Delivery, error
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT d.id, d.outgoing_id, d.domain, EXISTS (SELECT 1 FROM domains WHERE name = d.domain), d.attempts, o.send_at, d.next_attempt_at,
-			COALESCE(o.account_id, 0), o.blob_hash, o.header, o.size, o.sender, o.flags, o.envelope_id,
+			COALESCE(o.account_id, 0), o.blob_hash, o.blob_offset, o.header, o.size, o.sender, o.forwarded_for, o.flags, o.envelope_id,
 			r.id, r.address, r.notify, r.original, r.reply, r.server
 		FROM deliveries d JOIN outgoing o ON o.id = d.outgoing_id JOIN recipients r ON r.delivery_id = d.id
 		WHERE d.id IN (`+marks(len(ids), "?")+`) AND d.next_attempt_at IS NOT NULL AND o.blob_hash IS NOT NULL AND r.state = 0
@@ -242,8 +257,8 @@ func (s *Store) Deliveries(ctx context.Context, ids []uint64) ([]Delivery, error
 		var d Delivery
 		var r Recipient
 		var hash []byte
-		if err := rows.Scan(&d.ID, &d.Outgoing, &d.Domain, &d.Local, &d.Attempts, &d.CreatedAt, &d.NextAttemptAt, &d.Account, &hash, &d.Header, &d.Size,
-			&d.Sender, &d.Flags, &d.EnvelopeID, &r.ID, &r.Address, &r.Notify, &r.Original, &r.Reply, &r.Server); err != nil {
+		if err := rows.Scan(&d.ID, &d.Outgoing, &d.Domain, &d.Local, &d.Attempts, &d.CreatedAt, &d.NextAttemptAt, &d.Account, &hash, &d.Offset, &d.Header, &d.Size,
+			&d.Sender, &d.ForwardedFor, &d.Flags, &d.EnvelopeID, &r.ID, &r.Address, &r.Notify, &r.Original, &r.Reply, &r.Server); err != nil {
 			return err
 		}
 		if len(list) == 0 || list[len(list)-1].ID != d.ID {
@@ -254,7 +269,21 @@ func (s *Store) Deliveries(ctx context.Context, ids []uint64) ([]Delivery, error
 		last.Recipients = append(last.Recipients, r)
 		return nil
 	})
-	return list, err
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		d := &list[i]
+		if d.MailFrom = d.Sender; d.Sender == "" || d.ForwardedFor == "" {
+			continue
+		}
+		key, err := s.srsKey(ctx)
+		if err != nil {
+			return nil, err
+		}
+		d.MailFrom = srsAddress(key, d.Outgoing, split(d.ForwardedFor).Domain).String()
+	}
+	return list, nil
 }
 
 // Attempt is how one attempt at a delivery ended.

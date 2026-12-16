@@ -11,6 +11,7 @@ package delivery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/mx"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -68,8 +70,10 @@ type Options struct {
 	Connector Connector
 	// OneDestination: all mail goes to the same server, a relay.
 	OneDestination bool
-	Spooler        *blob.Spooler
-	Log            *slog.Logger
+	// Outbox takes what addresses here forward to other servers.
+	Outbox  *outbox.Outbox
+	Spooler *blob.Spooler
+	Log     *slog.Logger
 	// AtOnce is how many deliveries this server has in hand at most, and PerDestination how
 	// many connections it makes to one destination.
 	AtOnce, PerDestination int
@@ -307,7 +311,7 @@ func (d *deliverer) addLost() {
 
 func (d *deliverer) message(w *item) smtpout.Message {
 	return smtpout.Message{
-		Sender: w.Sender, Size: w.Size, UTF8: w.Flags&store.SMTPUTF8 != 0, EightBit: w.Flags&store.EightBit != 0,
+		Sender: w.MailFrom, Size: w.Size, UTF8: w.Flags&store.SMTPUTF8 != 0, EightBit: w.Flags&store.EightBit != 0,
 		HeaderOnly: w.Flags&store.HeaderOnly != 0, EnvelopeID: w.EnvelopeID,
 		Open: func() (io.ReadCloser, error) { return d.open(w) },
 	}
@@ -318,6 +322,11 @@ func (d *deliverer) open(w *item) (io.ReadCloser, error) {
 	file, err := d.Store.OpenKnownBlob(d.ctx, w.Blob)
 	if err != nil {
 		return nil, fmt.Errorf("blob %s: %w", w.Blob, err)
+	}
+	if w.Offset > 0 {
+		if _, err := file.Seek(w.Offset, io.SeekStart); err != nil {
+			return nil, errors.Join(fmt.Errorf("blob %s: %w", w.Blob, err), file.Close())
+		}
 	}
 	return &content{io.MultiReader(strings.NewReader(w.Header), file), file}, nil
 }

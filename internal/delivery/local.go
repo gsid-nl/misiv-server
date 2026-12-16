@@ -10,34 +10,47 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/message"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
-// deliverLocally puts a message in mailboxes here.
+// deliverLocally puts a message in mailboxes here, and sends it on for the addresses that
+// forward their mail.
 func (d *deliverer) deliverLocally(w *item) {
 	if d.closing() {
 		d.putBack(w)
 		return
 	}
 	outcomes := whole(w, smtpout.Reply{Code: 250, Enhanced: "2.0.0", Text: "Delivered"}, d.Hostname)
-	var accounts []uint64
+	var route store.Route
+	var notify store.Notify
 	for i := range outcomes {
-		a, err := address.Parse(outcomes[i].Address)
-		var account uint64
+		o := &outcomes[i]
+		a, err := address.Parse(o.Address)
+		var one store.Route
 		if err != nil {
 			err = store.ErrNotFound
 		} else {
-			account, err = d.Store.FindRecipient(d.ctx, a, w.Size)
+			one, err = d.Store.Route(d.ctx, a, w.Size, w.Sender == "")
 		}
-		if err == nil {
-			accounts = append(accounts, account)
-		} else {
-			outcomes[i].reply = d.localReply(w, err)
+		if err != nil {
+			o.reply = d.localReply(w, err)
+			continue
 		}
+		for _, reason := range one.Skipped {
+			d.Log.Warn("an address that should get a copy does not", "id", w.Outgoing, "to", o.Address, "reason", reason.Error())
+		}
+		if len(one.Accounts) == 0 {
+			o.forwarded, o.reply.Text = true, "Forwarded"
+		}
+		route.Add(one)
+		notify |= o.Notify
 	}
-	if len(accounts) > 0 {
-		if err := d.deliverTo(accounts, w); err != nil {
+	if len(route.Accounts) > 0 || len(route.Forwards) > 0 {
+		if err := d.deliverTo(route, w, notify); err != nil {
 			for i := range outcomes {
 				if outcomes[i].reply.Positive() {
 					outcomes[i].reply = d.localReply(w, err)
@@ -58,6 +71,8 @@ func (d *deliverer) localReply(w *item, err error) smtpout.Reply {
 		return smtpout.Reply{Code: 550, Enhanced: "5.1.1", Text: "This address does not exist"}
 	case errors.Is(err, store.ErrOverQuota):
 		return smtpout.Reply{Code: 452, Enhanced: "4.2.2", Text: "The mailbox is full"}
+	case errors.Is(err, store.ErrLoop):
+		return smtpout.Reply{Code: 554, Enhanced: "5.4.6", Text: "This address forwards its mail to itself"}
 	}
 	if d.ctx.Err() == nil {
 		d.Log.Error("delivering to a mailbox failed, it is tried again", "id", w.Outgoing, "error", err)
@@ -65,7 +80,7 @@ func (d *deliverer) localReply(w *item, err error) smtpout.Reply {
 	return smtpout.Reply{Code: 451, Enhanced: "4.3.0", Text: "Temporary problem on this server"}
 }
 
-func (d *deliverer) deliverTo(accounts []uint64, w *item) error {
+func (d *deliverer) deliverTo(route store.Route, w *item, notify store.Notify) error {
 	content, err := d.open(w)
 	if err != nil {
 		return err
@@ -80,5 +95,37 @@ func (d *deliverer) deliverTo(accounts []uint64, w *item) error {
 	}); err != nil {
 		return err
 	}
-	return d.Store.Deliver(d.ctx, accounts, store.RoleInbox, spool, time.Now())
+	forwards, err := d.forward(route, w, spool, int64(len(path)), notify)
+	if err != nil {
+		return err
+	}
+	due, err := d.Store.Deliver(d.ctx, route.Accounts, store.RoleInbox, spool, time.Now(), forwards)
+	if len(due) > 0 {
+		d.Outbox.Publish(due)
+	}
+	return err
+}
+
+// forward gives the messages for other servers. What goes on is in the spool from offset on.
+func (d *deliverer) forward(route store.Route, w *item, spool *blob.Spool, offset int64, notify store.Notify) ([]store.NewOutgoing, error) {
+	if len(route.Forwards) == 0 {
+		return nil, nil
+	}
+	whole := func() *io.SectionReader { return io.NewSectionReader(spool.Reader(), offset, spool.Size()-offset) }
+	header, bodyStart, err := message.ReadHeader(whole())
+	if err != nil {
+		return nil, err
+	}
+	rest, loops := outbox.WithoutLoops(header, route.Forwards)
+	if len(loops) > 0 {
+		d.Log.Warn("a message is not forwarded, because it came back from where it went before", "id", w.Outgoing, "addresses", loops)
+		if len(rest) == 0 && len(route.Accounts) == 0 {
+			return nil, store.ErrLoop
+		}
+	}
+	return d.Outbox.Forward(d.ctx, outbox.Incoming{
+		Header: header, Body: func() io.Reader { return io.NewSectionReader(whole(), bodyStart, 1<<62) }, Offset: offset,
+		// That it was delivered is for the report about the address here. After that nobody knows.
+		Sender: w.Sender, Flags: w.Flags, EnvelopeID: w.EnvelopeID, Notify: notify &^ store.NotifySuccess,
+	}, rest)
 }

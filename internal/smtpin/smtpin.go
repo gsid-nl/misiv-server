@@ -13,6 +13,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -38,7 +39,10 @@ type Options struct {
 	Store   *store.Store
 	Spooler *blob.Spooler
 	Checker *mailauth.Checker
-	Log     *slog.Logger
+	// Outbox takes what addresses here forward to other servers. It is nil on a server that
+	// does not send mail.
+	Outbox *outbox.Outbox
+	Log    *slog.Logger
 	// MaxConnections and MaxConnectionsPerIP bound the connections at one time.
 	MaxConnections, MaxConnectionsPerIP int
 }

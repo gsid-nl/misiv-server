@@ -89,7 +89,7 @@ func (f *fixture) deliver(raw string) string {
 	defer spool.Close()
 	io.WriteString(spool, strings.ReplaceAll(raw, "\n", "\r\n"))
 	f.clock = f.clock.Add(time.Minute)
-	if err := f.store.Deliver(f.ctx, []uint64{1}, store.RoleInbox, spool, f.clock); err != nil {
+	if _, err := f.store.Deliver(f.ctx, []uint64{1}, store.RoleInbox, spool, f.clock, nil); err != nil {
 		f.t.Fatal(err)
 	}
 	found, err := f.store.Query(f.ctx, 1, store.Query{Limit: 1})

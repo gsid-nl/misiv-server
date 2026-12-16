@@ -20,7 +20,9 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/message"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
+	"github.com/gsid-nl/misiv-server/internal/spf"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -31,13 +33,15 @@ var (
 	errFull       = smtpserver.Reply(452, 4, 2, 2, "The mailbox is full")
 	errTooMany    = smtpserver.Reply(421, 4, 7, 0, "Too many unknown recipients, closing the connection")
 	errLoop       = smtpserver.Reply(554, 5, 4, 6, "The message goes round in a loop: it passed too many servers")
+	errBeenHere   = smtpserver.Reply(554, 5, 4, 6, "The message goes round in a loop: this address forwarded it before")
+	errToItself   = smtpserver.Reply(554, 5, 4, 6, "This address forwards its mail to itself")
 	errDMARC      = smtpserver.Reply(550, 5, 7, 26, "The domain in From asks to refuse this message: SPF and DKIM do not pass for it (DMARC)")
 	errDMARCLater = smtpserver.Reply(451, 4, 7, 26, "The DNS records for SPF or DKIM are not available, try again later")
 )
 
 type recipient struct {
 	address string
-	account uint64
+	route   store.Route
 }
 
 // session is one connection.
@@ -55,9 +59,13 @@ type session struct {
 	size       int64
 	utf8       bool
 	recipients []recipient
+	// forwarded says which address forwards it to where, for the log.
+	forwarded []string
 }
 
-func (s *session) Reset() { s.from, s.size, s.utf8, s.recipients = "", 0, false, nil }
+func (s *session) Reset() {
+	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
+}
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
 	s.from, s.size, s.utf8 = from, o.Size, o.UTF8
@@ -67,9 +75,9 @@ func (s *session) Mail(from string, o smtpserver.MailOptions) error {
 func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	ctx, cancel := context.WithTimeout(s.ctx, handleTimeout)
 	defer cancel()
-	account, err := s.find(ctx, to)
+	route, err := s.find(ctx, to)
 	if err == nil {
-		s.recipients = append(s.recipients, recipient{address: to, account: account})
+		s.recipients = append(s.recipients, recipient{address: to, route: route})
 		return nil
 	}
 	log := s.log.With("from", s.from, "to", to)
@@ -86,25 +94,32 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	return err
 }
 
-// find gives the account of a recipient, or the answer that refuses it.
-func (s *session) find(ctx context.Context, to string) (uint64, error) {
+// find gives where the mail for a recipient goes, or the answer that refuses it.
+func (s *session) find(ctx context.Context, to string) (store.Route, error) {
 	a, err := address.Parse(to)
 	if err != nil {
-		return 0, errNoUser
+		return store.Route{}, errNoUser
 	}
-	account, err := s.Store.FindRecipient(ctx, a, s.size)
+	route, err := s.Store.Route(ctx, a, s.size, s.from == "")
 	switch {
+	case err == nil && len(route.Forwards) > 0 && s.Outbox == nil:
+		err = errors.New("the address forwards its mail, and this server cannot send: MISIV_LESSORMQ_URL is not set")
 	case err == nil:
-		return account, nil
+		for _, reason := range route.Skipped {
+			s.log.Warn("an address that should get a copy does not", "to", to, "reason", reason.Error())
+		}
+		return route, nil
 	case errors.Is(err, store.ErrNoDomain):
-		return 0, errNoRelay
+		return route, errNoRelay
 	case errors.Is(err, store.ErrNotFound):
-		return 0, errNoUser
+		return route, errNoUser
 	case errors.Is(err, store.ErrOverQuota):
-		return 0, errFull
+		return route, errFull
+	case errors.Is(err, store.ErrLoop):
+		return route, errToItself
 	}
 	s.log.Error("looking up a recipient failed", "to", to, "error", err)
-	return 0, smtpserver.ErrTemporary
+	return route, smtpserver.ErrTemporary
 }
 
 // Data takes the content. Only when it returns nil the server has answered for the message,
@@ -131,6 +146,9 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 	var answer *smtpserver.Answer
 	switch {
 	case err == nil:
+		if len(s.forwarded) > 0 {
+			log = log.With("forwarded", s.forwarded)
+		}
 		log.Info("message received", "junk", result.DMARC.Action == mailauth.Quarantine)
 		return id, nil
 	case errors.As(err, &answer):
@@ -182,6 +200,10 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if err != nil {
 		return nil, size, smtpserver.ErrAuthor
 	}
+	route, err := s.route(header)
+	if err != nil {
+		return nil, size, err
+	}
 	result, err := s.Checker.Check(ctx, mailauth.Message{
 		IP: s.ip, Helo: s.conn.Helo(), MailFrom: s.from, Author: author,
 		Header: header, Content: incoming.Reader(), BodyStart: bodyStart,
@@ -199,6 +221,10 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 		role = store.RoleJunk
 	}
 
+	forwards, err := s.forward(ctx, route.Forwards, incoming, header, bodyStart, result)
+	if err != nil {
+		return &result, size, err
+	}
 	stored := s.Spooler.New(1 << 62)
 	defer stored.Close()
 	if err := stored.Fill(size, func(w io.Writer) error {
@@ -206,17 +232,63 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	}); err != nil {
 		return &result, size, err
 	}
-	accounts := make([]uint64, len(s.recipients))
-	for i, r := range s.recipients {
-		accounts[i] = r.account
+	due, err := s.Store.Deliver(ctx, route.Accounts, role, stored, received, forwards)
+	if len(due) > 0 {
+		s.Outbox.Publish(due)
 	}
-	return &result, size, s.Store.Deliver(ctx, accounts, role, stored, received)
+	return &result, size, err
 }
+
+// route gives where the message goes, without the addresses that forwarded it before.
+func (s *session) route(header message.Header) (store.Route, error) {
+	var route store.Route
+	for _, r := range s.recipients {
+		route.Add(r.route)
+	}
+	var loops []string
+	if route.Forwards, loops = outbox.WithoutLoops(header, route.Forwards); len(loops) == 0 {
+		return route, nil
+	}
+	if len(route.Accounts) == 0 && len(route.Forwards) == 0 {
+		return route, errBeenHere
+	}
+	s.log.Warn("a message is not forwarded, because it came back from where it went before", "addresses", loops)
+	return route, nil
+}
+
+// forward gives the messages for other servers.
+func (s *session) forward(ctx context.Context, list []store.Forward, incoming *blob.Spool, header message.Header, bodyStart int64, result mailauth.Result) ([]store.NewOutgoing, error) {
+	if len(list) == 0 {
+		return nil, nil
+	}
+	for _, f := range list {
+		for _, to := range f.To {
+			s.forwarded = append(s.forwarded, f.Address.String()+" to "+to.String())
+		}
+	}
+	body := func() io.Reader { return io.NewSectionReader(incoming.Reader(), bodyStart, incoming.Size()-bodyStart) }
+	flags, err := outbox.Contents(header, body(), s.utf8)
+	if err != nil {
+		return nil, err
+	}
+	notify := store.NotifyFailure
+	if result.SPF.Result == spf.Fail || result.SPF.Result == spf.SoftFail {
+		// Somebody else wrote this in the name of the sender, who must not get the bounces.
+		notify = 0
+	}
+	return s.Outbox.Forward(ctx, outbox.Incoming{
+		Header: header, Body: body, Offset: int64(len(s.returnPath())), Sender: s.from, Flags: flags, Notify: notify,
+		Checked: true, Results: result.Results(), Chain: result.ARC,
+	}, list)
+}
+
+// returnPath is the first line of a message as it is stored.
+func (s *session) returnPath() string { return "Return-Path: <" + s.from + ">\r\n" }
 
 // writeMessage writes the message as it is stored: the trace of this server on top, and
 // without the fields only this server may write.
 func (s *session) writeMessage(w io.Writer, incoming *blob.Spool, header message.Header, bodyStart int64, result mailauth.Result, id string, received time.Time) error {
-	top := "Return-Path: <" + s.from + ">\r\n" + result.Header(s.Hostname) + s.receivedField(id, received)
+	top := s.returnPath() + result.Header(s.Hostname) + s.receivedField(id, received)
 	if _, err := io.WriteString(w, top); err != nil {
 		return err
 	}

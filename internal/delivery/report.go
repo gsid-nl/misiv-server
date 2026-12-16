@@ -32,6 +32,9 @@ func (d *deliverer) report(w *item, list []reported, now time.Time) (*store.NewO
 	if err != nil {
 		return nil, err
 	}
+	if w.ForwardedFor != "" {
+		list = forwarded(w, list)
+	}
 	spool := d.Spooler.New(1 << 62)
 	if err := d.writeReport(spool, w, to, list, now); err != nil {
 		spool.Close()
@@ -42,6 +45,21 @@ func (d *deliverer) report(w *item, list []reported, now time.Time) (*store.NewO
 		// A report about a report would go round for ever.
 		Recipients: []store.NewRecipient{{Address: to}},
 	}, nil
+}
+
+// forwarded gives what the sender of a forwarded message may know: that the address they wrote
+// to did not get it. To where that forwards its mail is nobody's business.
+func forwarded(w *item, list []reported) []reported {
+	r := list[0]
+	for _, other := range list[1:] {
+		// The worst news counts.
+		if other.action == "failed" && r.action != "failed" {
+			r = other
+		}
+	}
+	r.Address, r.Original, r.server = w.ForwardedFor, "", ""
+	r.reply.Text = "The address forwards its mail, and the next server did not take this message"
+	return []reported{r}
 }
 
 func (d *deliverer) writeReport(out io.Writer, w *item, to address.Address, list []reported, now time.Time) error {

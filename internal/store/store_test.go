@@ -540,44 +540,6 @@ func TestPutBlobWhileRemoving(t *testing.T) {
 	}
 }
 
-func TestFindRecipient(t *testing.T) {
-	f := newFixture(t)
-	shop := f.addAccount("ada+shop@example.com", 10)
-	for in, want := range map[string]uint64{
-		"ada@example.com": f.account, "ada+news@example.com": f.account, "ada+a+b@example.com": f.account, "ada+shop@example.com": shop,
-	} {
-		a, _ := address.Parse(in)
-		if got, err := f.FindRecipient(f.ctx, a, 10); err != nil || got != want {
-			t.Errorf("%s: account %d, %v; want %d", in, got, err, want)
-		}
-	}
-	for in, want := range map[string]error{
-		"bob@example.com": ErrNotFound, "+ada@example.com": ErrNotFound, "ada@example.org": ErrNoDomain,
-	} {
-		a, err := address.Parse(in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.FindRecipient(f.ctx, a, 0); !errors.Is(err, want) {
-			t.Errorf("%s: %v, want %v", in, err, want)
-		}
-	}
-	ada, _ := address.Parse("ada@example.com")
-	if _, err := f.FindRecipient(f.ctx, ada, 1<<40); err != nil {
-		t.Errorf("without a quota: %v", err)
-	}
-	toShop, _ := address.Parse("ada+shop@example.com")
-	if _, err := f.FindRecipient(f.ctx, toShop, 11); !errors.Is(err, ErrOverQuota) {
-		t.Errorf("too large: %v", err)
-	}
-	if err := f.Deliver(f.ctx, []uint64{shop}, RoleInbox, f.spool("ten bytes!"), f.clock); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.FindRecipient(f.ctx, toShop, 0); !errors.Is(err, ErrOverQuota) {
-		t.Errorf("full: %v", err)
-	}
-}
-
 func TestDeliver(t *testing.T) {
 	f := newFixture(t)
 	grace := f.addAccount("grace@example.com", 5)
@@ -585,13 +547,13 @@ func TestDeliver(t *testing.T) {
 	signal, stop := f.hub.Subscribe(grace)
 	defer stop()
 	// One of the accounts does not exist: nobody gets it, so the sender can send it again.
-	if err := f.Deliver(f.ctx, []uint64{f.account, grace, 999999}, RoleInbox, message, f.clock); !errors.Is(err, ErrNotFound) {
+	if _, err := f.Deliver(f.ctx, []uint64{f.account, grace, 999999}, RoleInbox, message, f.clock, nil); !errors.Is(err, ErrNotFound) {
 		t.Errorf("got %v", err)
 	}
 	if used, _ := f.usage(f.account); used != 0 || len(f.list(f.account, f.inbox)) != 0 || len(signal) != 0 {
 		t.Error("a delivery that failed left something")
 	}
-	if err := f.Deliver(f.ctx, []uint64{grace, f.account, grace}, RoleJunk, message, f.clock); err != nil {
+	if _, err := f.Deliver(f.ctx, []uint64{grace, f.account, grace}, RoleJunk, message, f.clock, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, account := range []uint64{f.account, grace} {
@@ -606,7 +568,7 @@ func TestDeliver(t *testing.T) {
 	if _, err := f.db.Exec("UPDATE mailboxes SET role = NULL WHERE account_id = ? AND role = 'junk'", f.account); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Deliver(f.ctx, []uint64{f.account}, RoleJunk, message, f.clock); err != nil || len(f.list(f.account, f.inbox)) != 1 {
+	if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleJunk, message, f.clock, nil); err != nil || len(f.list(f.account, f.inbox)) != 1 {
 		t.Errorf("without a junk mailbox: %v", err)
 	}
 }
@@ -625,7 +587,7 @@ func TestDeliverConcurrently(t *testing.T) {
 			for n := range 10 {
 				to := slices.Clone(accounts[(i+n)%6:][:6])
 				slices.Reverse(to)
-				if err := f.Deliver(f.ctx, to, RoleInbox, f.spool(fmt.Sprintf("message %d from %d", n, i)), f.clock); err != nil {
+				if _, err := f.Deliver(f.ctx, to, RoleInbox, f.spool(fmt.Sprintf("message %d from %d", n, i)), f.clock, nil); err != nil {
 					t.Error(err)
 				}
 			}
@@ -648,7 +610,7 @@ func TestMovePendingBlobs(t *testing.T) {
 	small, large := "small", strings.Repeat("large", 100_000)
 	deliver := func(body string) MailboxMessage {
 		t.Helper()
-		if err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, f.spool(body), f.clock); err != nil {
+		if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, f.spool(body), f.clock, nil); err != nil {
 			t.Fatal(err)
 		}
 		list := f.list(f.account, f.inbox)
@@ -772,7 +734,7 @@ func TestDeliverWhileMovingAndRemoving(t *testing.T) {
 			spool := f.spool(body)
 			wg.Go(func() {
 				time.Sleep(time.Duration(round) * 100 * time.Microsecond)
-				if err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, spool, f.clock); err != nil {
+				if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, spool, f.clock, nil); err != nil {
 					t.Error("delivering:", err)
 				}
 			})

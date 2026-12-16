@@ -239,7 +239,12 @@ func asciiDomain(s string) (string, error) {
 // Header gives the Authentication-Results field (RFC 8601) of the server with this name,
 // with its last CRLF.
 func (r Result) Header(hostname string) string {
-	lines := []string{hostname}
+	return "Authentication-Results: " + hostname + ";\r\n\t" + r.Results() + "\r\n"
+}
+
+// Results gives what is in that field, without the name of the server.
+func (r Result) Results() string {
+	var lines []string
 	add := func(method, result, property, value string) {
 		s := method + "=" + result
 		if value != "" {
@@ -266,7 +271,7 @@ func (r Result) Header(hostname string) string {
 	if r.ARC.Result != arc.None {
 		add("arc", r.ARC.Result, "", "")
 	}
-	return "Authentication-Results: " + strings.Join(lines, ";\r\n\t") + "\r\n"
+	return strings.Join(lines, ";\r\n\t")
 }
 
 // quote writes a value the sender chose so that it cannot add a result of its own.

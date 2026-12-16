@@ -44,7 +44,7 @@ func TestRun(t *testing.T) {
 	message := spooler.New(1 << 20)
 	defer message.Close()
 	io.WriteString(message, "hello")
-	if err := s.Deliver(ctx, []uint64{account}, store.RoleInbox, message, time.Now()); err != nil {
+	if _, err := s.Deliver(ctx, []uint64{account}, store.RoleInbox, message, time.Now(), nil); err != nil {
 		t.Fatal(err)
 	}
 	ref, err := message.Ref()

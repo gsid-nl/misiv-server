@@ -1,0 +1,384 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+)
+
+const (
+	// maxForwards is how many destinations one address has at most.
+	maxForwards = 100
+	// maxRoute is how many addresses of this server one message can go through.
+	maxRoute = 1000
+)
+
+// ErrLoop: an address forwards its mail to itself, through others or not.
+var ErrLoop = errors.New("the address forwards its mail to itself")
+
+// Route is where the mail for an address goes.
+type Route struct {
+	// Accounts are those that get it in their mailbox, each of them once.
+	Accounts []uint64
+	Forwards []Forward
+	// Skipped says which destinations get nothing, and why. Others do get it.
+	Skipped []error
+}
+
+// Forward is an address here that sends its mail on to other servers.
+type Forward struct {
+	Address address.Address
+	To      []address.Address
+}
+
+// Add adds another route to a route, for a message that takes both.
+func (r *Route) Add(other Route) {
+	for _, account := range other.Accounts {
+		if !slices.Contains(r.Accounts, account) {
+			r.Accounts = append(r.Accounts, account)
+		}
+	}
+	for _, f := range other.Forwards {
+		for _, to := range f.To {
+			r.forward(f.Address, to)
+		}
+	}
+	r.Skipped = append(r.Skipped, other.Skipped...)
+}
+
+func (r *Route) forward(from, to address.Address) {
+	i := slices.IndexFunc(r.Forwards, func(f Forward) bool { return f.Address == from })
+	if i < 0 {
+		i = len(r.Forwards)
+		r.Forwards = append(r.Forwards, Forward{Address: from})
+	}
+	if f := &r.Forwards[i]; !slices.Contains(f.To, to) {
+		// Never in an array that another route has too.
+		f.To = append(slices.Clip(f.To), to)
+	}
+}
+
+func (r *Route) empty() bool { return len(r.Accounts) == 0 && len(r.Forwards) == 0 }
+
+// Route gives where mail for an address goes: to the account that has it, and to where that
+// address forwards it. ada+shop@example.com is ada@example.com, unless that whole address
+// exists. size is the size of the message, 0 when it is not known. bounce tells that the
+// message has no sender, so that it can be a bounce of a message that was forwarded.
+//
+// It returns ErrNoDomain for a domain that is not ours, ErrNotFound for an address that does
+// not exist in one that is, ErrOverQuota when the account is full or has no room for the
+// message, and ErrLoop. When only a part of the destinations has such a problem, the others
+// get the message.
+func (s *Store) Route(ctx context.Context, a address.Address, size int64, bounce bool) (Route, error) {
+	r := router{store: s, size: size, seen: map[address.Address]bool{}}
+	err := r.add(ctx, a)
+	if bounce && errors.Is(err, ErrNotFound) {
+		var sender address.Address
+		if sender, err = s.bouncesTo(ctx, a); err == nil {
+			err = r.send(ctx, a, sender)
+		}
+	}
+	if err != nil {
+		return Route{}, err
+	}
+	if r.route.empty() {
+		if len(r.route.Skipped) > 0 {
+			return Route{}, r.route.Skipped[0]
+		}
+		return Route{}, fmt.Errorf("%s: %w", a, ErrLoop)
+	}
+	return r.route, nil
+}
+
+// router finds out where the mail for an address goes.
+type router struct {
+	store *Store
+	size  int64
+	route Route
+	seen  map[address.Address]bool
+}
+
+// add adds where the mail for an address of this server goes.
+func (r *router) add(ctx context.Context, a address.Address) error {
+	found, err := r.store.lookUp(ctx, a)
+	if err != nil || r.seen[found.address] {
+		return err
+	}
+	if len(r.seen) == maxRoute {
+		return fmt.Errorf("%s: it goes through more than %d addresses", a, maxRoute)
+	}
+	r.seen[found.address] = true
+	a = found.address
+	if found.account != 0 && (found.keep || len(found.forwards) == 0) {
+		if found.full(r.size) {
+			r.route.Skipped = append(r.route.Skipped, fmt.Errorf("%s: %w", a, ErrOverQuota))
+		} else if !slices.Contains(r.route.Accounts, found.account) {
+			r.route.Accounts = append(r.route.Accounts, found.account)
+		}
+	}
+	for _, f := range found.forwards {
+		if !f.here {
+			r.route.forward(a, f.to)
+		} else if err := r.send(ctx, a, f.to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// send adds a destination that an address forwards to, which may be one of this server.
+func (r *router) send(ctx context.Context, from, to address.Address) error {
+	local, err := address.Parse(to.String())
+	if err == nil {
+		err = r.add(ctx, local)
+	} else {
+		err = ErrNoDomain // the quoted form, which nobody has here
+	}
+	switch {
+	case errors.Is(err, ErrNoDomain):
+		r.route.forward(from, to)
+	case errors.Is(err, ErrNotFound):
+		r.route.Skipped = append(r.route.Skipped, fmt.Errorf("%s forwards to %s: %w", from, to, err))
+	default:
+		return err
+	}
+	return nil
+}
+
+// found is what there is about an address.
+type found struct {
+	// address is the one that exists: without what comes after the plus, unless that is part of it.
+	address address.Address
+	// account is 0 for an address that only forwards.
+	account     uint64
+	used, quota sql.NullInt64
+	keep        bool
+	forwards    []destination
+}
+
+type destination struct {
+	to address.Address
+	// here: it is in a domain of this server.
+	here bool
+}
+
+func (f found) full(size int64) bool {
+	return f.quota.Valid && (f.used.Int64 >= f.quota.Int64 || f.used.Int64+size > f.quota.Int64)
+}
+
+// lookUp finds an address, or the one without what comes after the plus.
+func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
+	base, _, _ := strings.Cut(a.Local, "+")
+	rows, err := s.db.QueryContext(ctx, `SELECT a.local_part, COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(a.keep_mail, 0), f.destination,
+			EXISTS (SELECT 1 FROM domains o WHERE o.name = f.destination_domain)
+		FROM domains d
+		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
+		LEFT JOIN accounts c ON c.id = a.account_id
+		LEFT JOIN forwards f ON f.domain_id = a.domain_id AND f.local_part = a.local_part
+		WHERE d.name = ? ORDER BY a.local_part = ? DESC, f.created_at, f.destination`, a.Local, base, a.Domain, a.Local)
+	if err != nil {
+		return found{}, err
+	}
+	var result found
+	known := false
+	if err := scanAll(rows, func() error {
+		var one found
+		var local, to sql.NullString
+		var here bool
+		if err := rows.Scan(&local, &one.account, &one.used, &one.quota, &one.keep, &to, &here); err != nil {
+			return err
+		}
+		if known = true; !local.Valid {
+			return nil
+		}
+		if one.address = (address.Address{Local: local.String, Domain: a.Domain}); result.address == (address.Address{}) {
+			result = one
+		}
+		// When the whole address exists, its rows come first, and the others do not count.
+		if to.Valid && one.address == result.address {
+			result.forwards = append(result.forwards, destination{split(to.String), here})
+		}
+		return nil
+	}); err != nil {
+		return found{}, err
+	}
+	switch {
+	case !known:
+		return found{}, ErrNoDomain
+	case result.address == address.Address{}:
+		return found{}, ErrNotFound
+	}
+	return result, nil
+}
+
+// split reads an address from the database.
+func split(s string) address.Address {
+	at := strings.LastIndexByte(s, '@')
+	return address.Address{Local: s[:at], Domain: s[at+1:]}
+}
+
+// Owner gives the account that an address belongs to, also for ada+shop@example.com. It
+// returns ErrNotFound for an address that nobody has here.
+func (s *Store) Owner(ctx context.Context, a address.Address) (uint64, error) {
+	f, err := s.lookUp(ctx, a)
+	if errors.Is(err, ErrNoDomain) || err == nil && f.account == 0 {
+		err = ErrNotFound
+	}
+	return f.account, err
+}
+
+// AddForward makes an address send its mail on to another one. The address can be one of an
+// account, which keeps its mail as well, or a new one in a domain of this server.
+func (s *Store) AddForward(ctx context.Context, a, to address.Address) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		domain, err := domainID(ctx, tx, a.Domain)
+		if err != nil {
+			return err
+		}
+		to, err := stored(ctx, tx, to)
+		if err != nil {
+			return err
+		}
+		if to == a {
+			return fmt.Errorf("%s: %w", a, ErrLoop)
+		}
+		// This also locks the row, so the count stays right.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, created_at) VALUES (?, ?, NULL, ?)
+			ON DUPLICATE KEY UPDATE local_part = VALUES(local_part)`, domain, a.Local, s.now()); err != nil {
+			return err
+		}
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM forwards WHERE domain_id = ? AND local_part = ?", domain, a.Local).Scan(&count); err != nil {
+			return err
+		}
+		if count >= maxForwards {
+			return fmt.Errorf("%s forwards to %d addresses, which is the most one can have: %w", a, count, ErrInvalid)
+		}
+		if _, err := insert(ctx, tx, "INSERT INTO forwards (domain_id, local_part, destination, destination_domain, created_at) VALUES (?, ?, ?, ?, ?)",
+			domain, a.Local, to.String(), to.Domain, s.now()); err != nil {
+			return fmt.Errorf("%s to %s: %w", a, to, err)
+		}
+		return nil
+	})
+}
+
+// RemoveForward takes back AddForward. An address of an account keeps its mail again when
+// this was the last one, and one that only forwards is gone then.
+func (s *Store) RemoveForward(ctx context.Context, a, to address.Address) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		domain, err := domainID(ctx, tx, a.Domain)
+		if err != nil {
+			return err
+		}
+		to, err := stored(ctx, tx, to)
+		if err != nil {
+			return err
+		}
+		// The lock keeps the count below right.
+		var account sql.NullInt64
+		if err := tx.QueryRowContext(ctx, "SELECT account_id FROM addresses WHERE domain_id = ? AND local_part = ? FOR UPDATE", domain, a.Local).Scan(&account); err != nil {
+			return fmt.Errorf("address %s: %w", a, notFound(err))
+		}
+		result, err := tx.ExecContext(ctx, "DELETE FROM forwards WHERE domain_id = ? AND local_part = ? AND destination = ?", domain, a.Local, to.String())
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n == 0 {
+			return errors.Join(err, fmt.Errorf("%s to %s: %w", a, to, ErrNotFound))
+		}
+		change := "UPDATE addresses SET keep_mail = 1"
+		if !account.Valid {
+			change = "DELETE FROM addresses"
+		}
+		_, err = tx.ExecContext(ctx, change+` WHERE domain_id = ? AND local_part = ?
+			AND NOT EXISTS (SELECT 1 FROM forwards f WHERE f.domain_id = addresses.domain_id AND f.local_part = addresses.local_part)`, domain, a.Local)
+		return err
+	})
+}
+
+// KeepForwarded says whether an account gets a copy of the mail that one of its addresses
+// forwards.
+func (s *Store) KeepForwarded(ctx context.Context, a address.Address, keep bool) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		var account sql.NullInt64
+		var forwards bool
+		if err := tx.QueryRowContext(ctx, `SELECT a.account_id, EXISTS (SELECT 1 FROM forwards f WHERE f.domain_id = a.domain_id AND f.local_part = a.local_part)
+			FROM addresses a JOIN domains d ON d.id = a.domain_id WHERE d.name = ? AND a.local_part = ? FOR UPDATE`, a.Domain, a.Local).Scan(&account, &forwards); err != nil {
+			return fmt.Errorf("address %s: %w", a, notFound(err))
+		}
+		if !account.Valid {
+			return fmt.Errorf("%s only forwards, it has no mailbox: %w", a, ErrInvalid)
+		}
+		if !forwards {
+			return fmt.Errorf("%s does not forward its mail: %w", a, ErrInvalid)
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE addresses a JOIN domains d ON d.id = a.domain_id SET a.keep_mail = ? WHERE d.name = ? AND a.local_part = ?",
+			keep, a.Domain, a.Local)
+		return err
+	})
+}
+
+// Forwarding is an address that forwards its mail, and to where.
+type Forwarding struct {
+	Forward
+	// Keep: the account that has the address gets a copy.
+	Keep bool
+}
+
+// Forwards gives the addresses that forward their mail, of one domain or of all when that is
+// empty.
+func (s *Store) Forwards(ctx context.Context, domain string) ([]Forwarding, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.local_part, d.name, a.account_id IS NOT NULL AND a.keep_mail = 1, f.destination
+		FROM forwards f JOIN addresses a ON a.domain_id = f.domain_id AND a.local_part = f.local_part JOIN domains d ON d.id = f.domain_id
+		WHERE d.name = ? OR ? = '' ORDER BY d.name, a.local_part, f.created_at, f.destination`, domain, domain)
+	if err != nil {
+		return nil, err
+	}
+	var list []Forwarding
+	err = scanAll(rows, func() error {
+		var f Forwarding
+		var to string
+		if err := rows.Scan(&f.Address.Local, &f.Address.Domain, &f.Keep, &to); err != nil {
+			return err
+		}
+		if len(list) == 0 || list[len(list)-1].Address != f.Address {
+			list = append(list, f)
+		}
+		last := &list[len(list)-1]
+		last.To = append(last.To, split(to))
+		return nil
+	})
+	return list, err
+}
+
+// stored gives a destination in the form it is stored in: in a domain of this server capitals
+// make no difference, and elsewhere they can.
+func stored(ctx context.Context, tx *sql.Tx, to address.Address) (address.Address, error) {
+	local, err := address.Parse(to.String())
+	if err != nil {
+		return to, nil
+	}
+	if _, err := domainID(ctx, tx, to.Domain); errors.Is(err, ErrNotFound) {
+		return to, nil
+	} else if err != nil {
+		return to, err
+	}
+	return local, nil
+}
+
+// domainID gives the number of a domain of this server.
+func domainID(ctx context.Context, tx *sql.Tx, name string) (uint64, error) {
+	var id uint64
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM domains WHERE name = ?", name).Scan(&id); err != nil {
+		return 0, fmt.Errorf("domain %s: %w", name, notFound(err))
+	}
+	return id, nil
+}

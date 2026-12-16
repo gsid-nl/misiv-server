@@ -21,6 +21,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/mx"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
@@ -282,6 +283,8 @@ func newFixture(t *testing.T) *fixture {
 		Hostname: "mx.example.com", Store: f.Store, Queue: f.queue, Connector: f.remote, Spooler: f.spooler, Log: slog.New(slog.DiscardHandler),
 		AtOnce: 100, PerDestination: 2,
 	}
+	f.options.Outbox = outbox.New(outbox.Options{Hostname: "mx.example.com", Store: f.Store, Queue: f.queue, Spooler: f.spooler, Log: f.options.Log})
+	t.Cleanup(f.options.Outbox.Close)
 	return f
 }
 
@@ -311,12 +314,16 @@ func (f *fixture) send(to ...string) {
 	f.queue.Add(f.t.Context(), due)
 }
 
+func (f *fixture) content(text string) *blob.Spool {
+	content := f.spooler.New(1 << 20)
+	f.t.Cleanup(func() { content.Close() })
+	io.WriteString(content, text)
+	return content
+}
+
 func (f *fixture) store(notify store.Notify, to ...string) []store.Due {
 	f.t.Helper()
-	content := f.spooler.New(1 << 20)
-	defer content.Close()
-	io.WriteString(content, body)
-	o := store.NewOutgoing{Account: f.ada, Content: content, Header: "DKIM-Signature: x\r\n", Sender: "ada@example.com"}
+	o := store.NewOutgoing{Account: f.ada, Content: f.content(body), Header: "DKIM-Signature: x\r\n", Sender: "ada@example.com"}
 	for _, text := range to {
 		a, err := address.ParseRemote(text)
 		if err != nil {

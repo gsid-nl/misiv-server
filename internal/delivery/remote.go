@@ -225,7 +225,7 @@ func (d *deliverer) send(connection *mx.Connection, w *item) (outcomes []outcome
 			if answered = answered || reply.Code != 0; reply.Code == 0 {
 				reply = smtpout.Reply{Code: 450, Enhanced: "4.4.2", Text: fmt.Sprint(err)}
 			}
-			outcomes = append(outcomes, outcome{recipients[i], reply, connection.Host, encrypted})
+			outcomes = append(outcomes, outcome{Recipient: recipients[i], reply: reply, server: connection.Host, encrypted: encrypted})
 		}
 	}
 	return outcomes, answered, err
