@@ -6,6 +6,9 @@ Installed-Size: @SIZE@
 Depends: adduser, ca-certificates
 Recommends: mariadb-server | virtual-mysql-server
 Suggests: certbot
+Provides: mail-transport-agent
+Conflicts: mail-transport-agent
+Replaces: mail-transport-agent
 Section: mail
 Priority: optional
 Homepage: https://misiv.dev

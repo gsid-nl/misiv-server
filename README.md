@@ -84,6 +84,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_ACME` | | `letsencrypt`: the server gets and renews the certificate for its name by itself, and you agree to the terms of Let's Encrypt. Others have to reach `MISIV_JMAP_LISTEN` on port 443. Or the `https://` address of the directory of another authority that speaks ACME |
 | `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | a certificate from somewhere else: files in PEM, read again when they change. Without any certificate mail comes in unencrypted, and nobody can log in over a network |
 | `MISIV_LESSORMQ_URL`, `MISIV_LESSORMQ_KEY` | | the LessorMQ server for outgoing mail, and the secret of a tenant there. Without them this server only receives mail |
+| `MISIV_SENDMAIL_ACCOUNT` | | the account for the mail of the machine itself: it gets the mail for `root` and the other users, and programs that use the command `sendmail` send in its name. `sendmail` is this program under that name, as the package installs it; they meet at `/run/misiv-server/sendmail.sock`. Without this setting they cannot send |
 | `MISIV_RECIPIENTS_PER_HOUR` | `1000` | how many recipients one account can send to in an hour, for when somebody steals a password; `0` is no limit |
 | `MISIV_RELAY` | | a server that all outgoing mail goes through: `smtp://user:password@host:587`, or `smtps://`. Empty: straight to the servers of the recipients |
 | `MISIV_DELIVERIES_AT_ONCE` | `500` | how many deliveries are in hand at one time |

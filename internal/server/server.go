@@ -33,6 +33,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/imap"
 	"github.com/gsid-nl/misiv-server/internal/jmap"
+	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
@@ -177,12 +178,30 @@ func startSubmission(s *Server) (func(context.Context) error, error) {
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Auth: s.auth(), Outbox: s.outbox, Spooler: s.spooler,
 		Log: s.log.With("role", "submission"), MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
-	return s.forPrograms("MISIV_SUBMISSION", s.config.SubmissionListen, s.config.SubmissionTLSListen,
+	run, err := s.forPrograms("MISIV_SUBMISSION", s.config.SubmissionListen, s.config.SubmissionTLSListen,
 		func(ctx context.Context, listener net.Listener, immediate bool, encryption *tls.Config) error {
 			options := options
 			options.TLS = encryption
 			return submission.Serve(ctx, listener, immediate, options)
 		})
+	if err != nil || s.config.SendmailAccount == nil {
+		return run, err
+	}
+	listener, err := localmail.Listen(localmail.Socket)
+	if err != nil {
+		return nil, fmt.Errorf("MISIV_SENDMAIL_ACCOUNT: %w", err)
+	}
+	return func(ctx context.Context) error {
+		group, ctx := errgroup.WithContext(ctx)
+		group.Go(func() error { return run(ctx) })
+		group.Go(func() error {
+			return localmail.Serve(ctx, listener, localmail.Options{
+				Account: *s.config.SendmailAccount, Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes,
+				Store: s.Store, Outbox: s.outbox, Spooler: s.spooler, Log: options.Log,
+			})
+		})
+		return group.Wait()
+	}, nil
 }
 
 func startIMAP(s *Server) (func(context.Context) error, error) {

@@ -10,8 +10,8 @@ You need:
 - a `PTR` record that turns the address back into that name: the provider of the server sets it.
   Many servers refuse mail from an address without one;
 - port 25 open in both directions. Some providers open it only when you ask.
-- no other mail server on the machine, because both need port 25. `apt purge 'exim4*' postfix`
-  removes the usual ones. The local mail of the machine, such as that of cron, goes with them.
+- no other mail server on the machine: there can be one. Installing the package removes Exim and
+  Postfix, and their command `sendmail` is replaced by [one of its own](#mail-of-the-machine-itself).
 
 ## 1. The package
 
@@ -113,6 +113,20 @@ that others need.
 
 `misiv-server help` shows the other commands. They work as the user of the server, also when root
 gives them.
+
+## Mail of the machine itself
+
+Cron, websites and other programs on the machine send mail with the command `sendmail`. Choose an
+account for it in `misiv-server.conf`, and restart the server:
+
+```ini
+MISIV_SENDMAIL_ACCOUNT=ada@example.com
+```
+
+That account gets the mail for `root` and the other users of the machine. What programs send to others
+goes out in its name, with the user it came from, and answers go to the address that the program gave.
+So a website that was broken into cannot send as somebody else, nor more than an account may. A
+website that needs an address of its own logs in, as a mail program does, at port 465 or 587.
 
 ## Another certificate
 

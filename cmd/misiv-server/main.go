@@ -22,6 +22,8 @@
 //	misiv-server [--config FILE] key:list                   show the names of the keys
 //	misiv-server version
 //
+// Under the name sendmail it is the command that programs on the machine send mail with.
+//
 // The configuration is /etc/misiv-server/misiv-server.conf, or the file given with
 // --config, and environment variables with the same names, which override it.
 package main
@@ -36,6 +38,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -45,6 +48,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/admin"
 	"github.com/gsid-nl/misiv-server/internal/config"
+	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/server"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -76,6 +80,9 @@ const usage = `misiv-server [--config FILE] COMMAND
 `
 
 func main() {
+	if filepath.Base(os.Args[0]) == "sendmail" {
+		os.Exit(sendmail(localmail.Socket, os.Args[1:], os.Stdin, os.Stderr))
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {

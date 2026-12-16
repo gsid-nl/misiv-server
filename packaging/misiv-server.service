@@ -20,6 +20,9 @@ User=misiv-server
 Group=misiv-server
 StateDirectory=misiv-server
 StateDirectoryMode=0750
+# For the command sendmail, which every user may use.
+RuntimeDirectory=misiv-server
+RuntimeDirectoryMode=0755
 UMask=0027
 
 # The ports below 1024 are all it needs more than any user can do.

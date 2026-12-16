@@ -54,6 +54,9 @@ type Config struct {
 	// RecipientsPerHour is how many recipients an account can send to in one hour; 0 is no
 	// limit.
 	RecipientsPerHour int
+	// SendmailAccount is the account that programs on this machine send as, and that gets the mail
+	// for its users, such as root. Nil: they cannot send.
+	SendmailAccount *address.Address
 	// LessorMQURL and LessorMQKey are the server with the queue for outgoing mail. Without it
 	// nobody can send.
 	LessorMQURL, LessorMQKey string
@@ -107,6 +110,7 @@ const (
 	imapMaxConnections     = "MISIV_IMAP_MAX_CONNECTIONS"
 	imapMaxPerIP           = "MISIV_IMAP_MAX_CONNECTIONS_PER_IP"
 	recipientsPerHour      = "MISIV_RECIPIENTS_PER_HOUR"
+	sendmailAccount        = "MISIV_SENDMAIL_ACCOUNT"
 	lessorMQURL            = "MISIV_LESSORMQ_URL"
 	lessorMQKey            = "MISIV_LESSORMQ_KEY"
 	relay                  = "MISIV_RELAY"
@@ -143,6 +147,7 @@ var defaults = map[string]string{
 	imapMaxConnections:     "20000",
 	imapMaxPerIP:           "500",
 	recipientsPerHour:      "1000",
+	sendmailAccount:        "",
 	lessorMQURL:            "",
 	lessorMQKey:            "",
 	relay:                  "",
@@ -288,6 +293,13 @@ func parse(values map[string]string) (Config, error) {
 	}
 	if c.ACME != "" && c.Hostname == "" {
 		return c, fmt.Errorf("%s needs %s, the name that the certificate is for", acme, hostname)
+	}
+	if s := values[sendmailAccount]; s != "" {
+		a, err := address.Parse(s)
+		if err != nil {
+			return c, fmt.Errorf("%s: %w", sendmailAccount, err)
+		}
+		c.SendmailAccount = &a
 	}
 	if (c.LessorMQURL == "") != (c.LessorMQKey == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", lessorMQURL, lessorMQKey)

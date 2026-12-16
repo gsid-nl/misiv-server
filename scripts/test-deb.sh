@@ -91,9 +91,10 @@ step "a message"
 cat >mail.py <<'EOF'
 import imaplib, smtplib, ssl, sys, time
 context = ssl._create_unverified_context()
-smtp = smtplib.SMTP_SSL("127.0.0.1", 465, context=context)
-smtp.login("ada@example.com", "correct horse")
-smtp.sendmail("ada@example.com", ["bob@example.net"], f"From: ada@example.com\r\nTo: bob@example.net\r\nSubject: {sys.argv[1]}\r\n\r\nHello\r\n")
+if len(sys.argv) == 2:
+    smtp = smtplib.SMTP_SSL("127.0.0.1", 465, context=context)
+    smtp.login("ada@example.com", "correct horse")
+    smtp.sendmail("ada@example.com", ["bob@example.net"], f"From: ada@example.com\r\nTo: bob@example.net\r\nSubject: {sys.argv[1]}\r\n\r\nHello\r\n")
 imap = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=context)
 imap.login("bob@example.net", "correct horse")
 imap.select()
@@ -105,6 +106,12 @@ for _ in range(200):
 sys.exit("the message did not come")
 EOF
 python3 mail.py first
+
+step "mail of the machine itself"
+echo MISIV_SENDMAIL_ACCOUNT=bob@example.net >>/etc/misiv-server/misiv-server.conf
+systemctl restart misiv-server
+printf 'From: root (Cron Daemon)\nTo: root\nSubject: from cron\n\nThe disk is full\n' | runuser -u nobody -- /usr/sbin/sendmail -FCronDaemon -i -oem root
+python3 mail.py "from cron" wait
 
 step "again, with the package installed over itself"
 before=$(systemctl show -p MainPID --value misiv-server)
