@@ -87,8 +87,12 @@ type count struct {
 	bytes            int64
 }
 
-const countsUpdate = `total = total + ?, unseen = unseen + ?, total_threads = total_threads + ?, unseen_threads = unseen_threads + ?,
-	deleted = deleted + ?, not_seen = not_seen + ?, bytes = bytes + ?, counts_modseq = ?`
+// countsUpdate changes the counts of a mailbox, and countsSums is that without the value of
+// counts_modseq, which is the last.
+const countsUpdate = countsSums + "?"
+
+const countsSums = `total = total + ?, unseen = unseen + ?, total_threads = total_threads + ?, unseen_threads = unseen_threads + ?,
+	deleted = deleted + ?, not_seen = not_seen + ?, bytes = bytes + ?, counts_modseq = `
 
 // values are those of countsUpdate.
 func (c *count) values(modseq uint64) []any {

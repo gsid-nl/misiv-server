@@ -310,16 +310,24 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 				err = fmt.Errorf("blob %s: %w", message.ref.ID, failed)
 			}
 		}()
-		for _, account := range accounts {
+		roleOf := func(account uint64) string {
+			if _, junk := out.Junk[account]; junk {
+				return RoleJunk
+			}
+			return role
+		}
+		if len(accounts) > 1 {
+			if err := insertForAll(ctx, tx, accounts, roleOf, message, receivedAt); err != nil {
+				return err
+			}
+		} else if len(accounts) == 1 {
+			account := accounts[0]
 			modseq, err := next(ctx, tx,
 				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ? AND removed_at IS NULL", message.ref.Size, account)
 			if err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}
-			role := role
-			if _, junk := out.Junk[account]; junk {
-				role = RoleJunk
-			}
+			role := roleOf(account)
 			var mailbox, thread uint64
 			expression, args := threadExpression(account, message.refs)
 			if err := tx.QueryRowContext(ctx, "SELECT id, COALESCE("+expression+`, ?) FROM mailboxes WHERE account_id = ? AND role IN (?, 'inbox')

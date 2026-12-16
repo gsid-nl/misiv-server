@@ -64,14 +64,19 @@ func threadExpression(account uint64, refs [][]byte) (string, []any) {
 }
 
 func addThreadRefs(ctx context.Context, tx *sql.Tx, account, thread uint64, refs [][]byte) error {
-	if len(refs) == 0 {
-		return nil
-	}
 	var args []any
 	for _, ref := range refs {
 		args = append(args, account, ref, thread)
 	}
-	_, err := tx.ExecContext(ctx, "INSERT INTO thread_refs (account_id, ref, thread_id) VALUES "+marks(len(refs), "(?, ?, ?)")+
+	return insertThreadRefs(ctx, tx, args)
+}
+
+// insertThreadRefs takes an account, a reference and a thread for each row.
+func insertThreadRefs(ctx context.Context, tx *sql.Tx, args []any) error {
+	if len(args) == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "INSERT INTO thread_refs (account_id, ref, thread_id) VALUES "+marks(len(args)/3, "(?, ?, ?)")+
 		" ON DUPLICATE KEY UPDATE thread_id = VALUES(thread_id)", args...)
 	return err
 }

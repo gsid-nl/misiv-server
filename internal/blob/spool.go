@@ -42,14 +42,21 @@ func (s *Spooler) New(limit int64) *Spool {
 	return &Spool{dir: s.dir, limit: limit}
 }
 
+// Passing starts an empty spool for a message that is not stored as it is: what is stored is made
+// of it. So the disk does not have to write it, which only happens when it stays for long.
+func (s *Spooler) Passing(limit int64) *Spool {
+	return &Spool{dir: s.dir, limit: limit, passing: true}
+}
+
 // Spool is one message: written once from start to end, then read as often as needed.
 // Close it when done.
 type Spool struct {
-	dir    string
-	limit  int64
-	size   int64
-	memory []byte
-	file   *os.File
+	dir     string
+	limit   int64
+	passing bool
+	size    int64
+	memory  []byte
+	file    *os.File
 	// started is how much of the file is on its way to the disk.
 	started int64
 	ref     *Ref
@@ -115,7 +122,7 @@ func (s *Spool) Write(p []byte) (int, error) {
 		s.memory = append(s.memory, p...)
 	}
 	s.size += int64(len(p))
-	if s.file != nil && s.size-s.started >= spoolMemory {
+	if s.file != nil && !s.passing && s.size-s.started >= spoolMemory {
 		// Nearly every message is kept, so the disk can begin while the rest comes in. Whoever
 		// syncs the file waits for it, and hears of errors.
 		unix.SyncFileRange(int(s.file.Fd()), s.started, s.size-s.started, unix.SYNC_FILE_RANGE_WRITE)

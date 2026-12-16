@@ -196,7 +196,7 @@ func dkimResults(list []mailauth.DKIM) []string {
 
 func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Result, int64, error) {
 	// A bare LF becomes two bytes, so the size can double; the server watches the limit.
-	incoming := s.Spooler.New(2 * s.MaxMessageBytes)
+	incoming := s.Spooler.Passing(2 * s.MaxMessageBytes)
 	defer incoming.Close()
 	if err := content.CopyTo(incoming); err != nil {
 		return nil, incoming.Size(), err

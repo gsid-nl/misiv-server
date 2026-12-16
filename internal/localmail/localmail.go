@@ -158,7 +158,7 @@ func (o *Options) take(ctx context.Context, who string, to []string, fromHeader 
 		return 0, 0, refusal("the account for mail of this machine is suspended")
 	}
 
-	in := o.Spooler.New(2 * o.MaxMessageBytes)
+	in := o.Spooler.Passing(2 * o.MaxMessageBytes)
 	defer in.Close()
 	if err := message.Normalize(in, body); err != nil {
 		return 0, 0, err
