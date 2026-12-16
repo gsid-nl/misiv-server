@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload
+fi
+
+if [ "$1" = purge ]; then
+	rm -rf /etc/misiv-server
+	if [ -d /var/lib/misiv-server ]; then
+		echo "The mail is still in /var/lib/misiv-server and in the database: remove it yourself if nobody needs it."
+	fi
+fi

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Gives a certificate of Let's Encrypt to Misiv server, which may not read the files of certbot.
+# The server notices the new files within a minute or two, without a restart. Use it with
+#
+#   certbot certonly ... --deploy-hook /usr/share/misiv-server/certbot-hook
+#
+# and certbot runs it now, and each time it renews the certificate.
+set -eu
+to=/etc/misiv-server/tls
+for name in fullchain privkey; do
+	install -m 0640 -o root -g misiv-server "$RENEWED_LINEAGE/$name.pem" "$to/$name.pem.new"
+done
+for name in fullchain privkey; do
+	mv "$to/$name.pem.new" "$to/$name.pem"
+done

@@ -1,0 +1,18 @@
+Package: misiv-server
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Guido Smit <guido@gsid.nl>
+Installed-Size: @SIZE@
+Depends: adduser, ca-certificates
+Recommends: mariadb-server | virtual-mysql-server
+Suggests: certbot
+Section: mail
+Priority: optional
+Homepage: https://misiv.dev
+Description: mail server with SMTP, IMAP and JMAP in one program
+ Misiv server receives, stores and sends the mail of your own domains. Mail
+ programs use IMAP or JMAP. It checks SPF, DKIM, DMARC and ARC, signs what it
+ sends, forwards mail, and has a spam filter for each account. A control panel
+ can manage domains and accounts over HTTP.
+ .
+ It keeps mailboxes in MariaDB or MySQL and needs LessorMQ to send mail.

@@ -34,6 +34,12 @@ administrator or a control panel needs to do.
 - **One program, several roles.** On one server everything runs in one process; a larger
   installation runs some of the roles on other servers, with the same program.
 
+## Installing
+
+There is a package for Debian and Ubuntu, and [docs/install.md](docs/install.md) goes from an empty
+machine to the first message. The server runs under systemd, as a user of its own that has no more
+rights than it needs.
+
 ## Development
 
 Misiv server needs Go 1.26 and MariaDB (10.11 or newer) or MySQL (8.4). To run the tests, with
@@ -59,6 +65,8 @@ go run ./cmd/misiv-server domain:add example.com
 go run ./cmd/misiv-server account:add ada@example.com "Ada Lovelace"
 go run ./cmd/misiv-server serve
 ```
+
+## Settings
 
 | Setting | Default | |
 |---|---|---|

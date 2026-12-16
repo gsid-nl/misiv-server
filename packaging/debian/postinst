@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	if ! getent passwd misiv-server >/dev/null; then
+		adduser --quiet --system --group --home /var/lib/misiv-server --no-create-home misiv-server
+	fi
+	for dir in /etc/misiv-server /etc/misiv-server/tls; do
+		[ -d $dir ] || install -d -m 0750 -o root -g misiv-server $dir
+	done
+	[ -d /var/lib/misiv-server ] || install -d -m 0750 -o misiv-server -g misiv-server /var/lib/misiv-server
+
+	# No conffile of dpkg: it would ask about the passwords in it at each upgrade.
+	conf=/etc/misiv-server/misiv-server.conf
+	[ -e $conf ] || install -m 0640 -o root -g misiv-server /usr/share/misiv-server/misiv-server.conf $conf
+fi
+
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload
+	if [ -z "$2" ]; then
+		echo "Misiv server needs a database, a certificate and its settings before it can start:"
+		echo "https://github.com/gsid-nl/misiv-server/blob/main/docs/install.md"
+	# Only when it was running.
+	elif ! systemctl try-restart misiv-server.service; then
+		echo "The new version of Misiv server does not start: see journalctl -u misiv-server" >&2
+	fi
+fi

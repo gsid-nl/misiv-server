@@ -1,0 +1,139 @@
+# Installing Misiv server
+
+This sets up one machine with Debian 12 or 13, or Ubuntu 24.04, that receives and sends the mail of
+your domains. MariaDB keeps the mailboxes, and [LessorMQ](https://lessormq.dev) the queue for
+outgoing mail. Give all commands as root.
+
+You need:
+
+- a name for the server, such as `mail.example.com`, with an `A` record (and `AAAA` for IPv6);
+- a `PTR` record that turns the address back into that name: the provider of the server sets it.
+  Many servers refuse mail from an address without one;
+- port 25 open in both directions. Some providers open it only when you ask.
+- no other mail server on the machine, because both need port 25. `apt purge 'exim4*' postfix`
+  removes the usual ones. The local mail of the machine, such as that of cron, goes with them.
+
+## 1. The package
+
+Until the first release you make it yourself, on any machine with Go 1.26, and copy it to the server:
+
+```sh
+git clone https://github.com/gsid-nl/misiv-server && cd misiv-server && scripts/build-deb.sh
+```
+
+Install it. MariaDB comes along; add `--no-install-recommends` when the database is on another
+machine.
+
+```sh
+apt update && apt install ./misiv-server_*.deb
+```
+
+The server does not run yet. First it needs the next four steps.
+
+## 2. The database
+
+```sh
+mariadb <<'SQL'
+CREATE DATABASE misiv_server;
+CREATE USER 'misiv-server'@'localhost' IDENTIFIED VIA unix_socket;
+GRANT ALL PRIVILEGES ON misiv_server.* TO 'misiv-server'@'localhost';
+SQL
+```
+
+There is no password: MariaDB sees that it is the user `misiv-server` of this machine. A database on
+another machine does need one, in `MISIV_DATABASE_URL`. The server makes its tables itself.
+
+MariaDB keeps 128 MB of its tables in memory, which is little. With enough for the mailboxes that
+people use, a quarter of the memory of the machine for a start, opening and searching them does not
+wait for the disk:
+
+```sh
+printf '[mariadb]\ninnodb_buffer_pool_size = 1G\n' > /etc/mysql/mariadb.conf.d/60-misiv-server.cnf
+systemctl restart mariadb
+```
+
+## 3. The queue for outgoing mail
+
+Install LessorMQ as [its own guide](https://lessormq.dev/docs/self-hosting) tells, with a database
+in the same MariaDB; it does not need Redis here. Then make a tenant for Misiv server, which can be
+the only one. This shows its key:
+
+```sh
+OPERATOR_KEY=$(runuser -u lessormq -- lessormq operator-key:create --name=misiv | tail -n 1)
+curl -sS -X POST http://127.0.0.1:8080/v1/tenants -H "Authorization: Bearer $OPERATOR_KEY" \
+  -H 'Content-Type: application/json' -d '{"name": "Misiv server"}' | grep -o '"secret": *"[^"]*"'
+```
+
+Without LessorMQ the server only receives mail.
+
+## 4. The certificate
+
+With [certbot](https://certbot.eff.org), and port 80 free and open:
+
+```sh
+apt install certbot
+certbot certonly --standalone -d mail.example.com --deploy-hook /usr/share/misiv-server/certbot-hook
+```
+
+The hook copies the certificate to `/etc/misiv-server/tls`, now and each time certbot renews it, and
+the server uses the new one without a restart. With a certificate from somewhere else, put
+`fullchain.pem` and `privkey.pem` in that directory yourself, so that the group `misiv-server` can
+read them and nobody else can.
+
+## 5. The settings
+
+In `/etc/misiv-server/misiv-server.conf`, set the name of the server and the key of step 3:
+
+```ini
+MISIV_HOSTNAME=mail.example.com
+MISIV_LESSORMQ_URL=http://127.0.0.1:8080
+MISIV_LESSORMQ_KEY=...
+```
+
+The other settings are explained there and in the [README](../README.md).
+
+## 6. Start
+
+```sh
+systemctl enable --now misiv-server
+```
+
+It comes back by itself after a restart of the machine. When it does not start, this says why:
+
+```sh
+journalctl -u misiv-server -n 20
+```
+
+Open these ports in the firewall: 25 for mail from other servers, 465 and 587 for mail programs that
+send, 993 and 143 for reading, and 443 for JMAP. Port 80 is for certbot.
+
+## 7. The first domain
+
+```sh
+misiv-server domain:add example.com
+misiv-server account:add ada@example.com "Ada Lovelace"
+misiv-server domain:dns example.com
+```
+
+The last one shows the DNS records of the domain. Once they are there, mail comes in, and mail
+programs that look for their settings find the server. Its name, the address and the password are all
+that others need.
+
+`misiv-server help` shows the other commands. They work as the user of the server, also when root
+gives them.
+
+## Good to know
+
+- **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -f`.
+- **Monitoring:** `http://127.0.0.1:8090/healthz` answers 200 as long as the database and the disk
+  work.
+- **A control panel** uses the [administration API](admin-api.md) on `127.0.0.1:8091`, with a key of
+  `misiv-server key:add NAME`.
+- **Backup:** first the database, with `mariadb-dump --single-transaction misiv_server`, then
+  `/var/lib/misiv-server/blobs`, where the messages are, and `/etc/misiv-server`.
+- **DNS:** each message takes several lookups, so a resolver on the same machine, such as unbound,
+  helps. Blocklists as those of Spamhaus only answer to a resolver of your own, and DANE needs one
+  that checks DNSSEC.
+- **Upgrade:** install the new package. It restarts the server, which changes its tables first when
+  it has to.
+- **Remove:** `apt purge misiv-server` leaves the mail, in `/var/lib/misiv-server` and the database.

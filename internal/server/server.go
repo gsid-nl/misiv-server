@@ -39,6 +39,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/submission"
+	"github.com/gsid-nl/misiv-server/internal/systemd"
 	"github.com/gsid-nl/misiv-server/internal/worker"
 )
 
@@ -345,6 +346,9 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 		})
 	}
 	log.Info("started", "version", version, "roles", strings.Join(names, ","), "http", listener.Addr().String())
+	if err := systemd.Ready(); err != nil {
+		log.Error("telling systemd that the server started failed", "error", err)
+	}
 	err = group.Wait()
 	log.Info("stopped")
 	return err

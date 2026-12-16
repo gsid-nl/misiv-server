@@ -125,7 +125,13 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: c.LogLevel}))
 	if command == "serve" {
+		if err := refuseRoot(c.DataDir); err != nil {
+			return err
+		}
 		return server.Run(ctx, c, version, log)
+	}
+	if err := becomeOwner(c.DataDir); err != nil {
+		return err
 	}
 	s, err := server.Open(ctx, c, log)
 	if err != nil {
