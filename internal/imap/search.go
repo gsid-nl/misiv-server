@@ -56,34 +56,18 @@ func (c *conn) searchFor(ctx context.Context, p *parser, tag string, byUID bool)
 	}
 	if p.is("CHARSET") {
 		p.space()
-		charset := strings.ToUpper(p.astring())
-		p.space()
-		if p.err == nil && charset != "UTF-8" && charset != "US-ASCII" {
-			return "", no("BADCHARSET (UTF-8 US-ASCII)", "Search in UTF-8")
+		if err := p.charset(); err != nil {
+			return "", err
 		}
+		p.space()
 	}
 	s := &searching{parser: p}
-	term := s.keys(false)
-	if err := p.end(); err != nil {
+	found, modseq, err := c.matching(ctx, s)
+	if err != nil {
+		if want.save && p.err == nil {
+			c.found = nil
+		}
 		return "", err
-	}
-	if s.modseq {
-		if err := c.tellModSeqs(ctx); err != nil {
-			return "", err
-		}
-	}
-	found, ok := c.box.view.search(term)
-	var modseq uint64
-	if !ok || s.modseq {
-		var err error
-		if found, modseq, err = c.Store.SearchMailbox(ctx, c.user.Account, c.box.id, term); err != nil {
-			if want.save {
-				c.found = nil
-			}
-			return "", err
-		}
-		// Without what came in since the client was told of the last one.
-		found = c.box.view.uids.Intersect(found)
 	}
 	ends := uidset.Set{}
 	if len(found) > 0 && !want.all && !want.count && (want.min || want.max) {
@@ -147,6 +131,34 @@ func (c *conn) searchFor(ctx context.Context, p *parser, tag string, byUID bool)
 	}
 	c.out = append(c.out, "\r\n"...)
 	return "", nil
+}
+
+// charset reads the name of the charset that the texts of a search are in.
+func (p *parser) charset() error {
+	name := strings.ToUpper(p.astring())
+	if p.err == nil && name != "UTF-8" && name != "US-ASCII" {
+		return no("BADCHARSET (UTF-8 US-ASCII)", "Search in UTF-8")
+	}
+	return nil
+}
+
+// matching reads the conditions that the command ends with, and gives the messages that fit. modseq
+// is the highest of them, when one of the conditions is about that.
+func (c *conn) matching(ctx context.Context, s *searching) (found uidset.Set, modseq uint64, err error) {
+	term := s.keys(false)
+	if err := s.end(); err != nil {
+		return nil, 0, err
+	}
+	if s.modseq {
+		if err := c.tellModSeqs(ctx); err != nil {
+			return nil, 0, err
+		}
+	} else if found, ok := c.box.view.search(term); ok {
+		return found, 0, nil
+	}
+	found, modseq, err = c.Store.SearchMailbox(ctx, c.user.Account, c.box.id, term)
+	// Without what came in since the client was told of the last one.
+	return c.box.view.uids.Intersect(found), modseq, err
 }
 
 // tellFound answers a search as IMAP4rev1 does: with every number.

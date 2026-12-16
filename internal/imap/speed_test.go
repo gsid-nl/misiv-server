@@ -80,6 +80,12 @@ func BenchmarkLargeMailbox(b *testing.B) {
 		"SEARCH UNSEEN",
 		"SEARCH SUBJECT 999",
 		"SEARCH 1:5000 BODY nowhere",
+		"UID SORT (ARRIVAL) UTF-8 ALL",
+		"UID SORT (REVERSE DATE) UTF-8 ALL",
+		"UID SORT (SUBJECT DATE) UTF-8 ALL",
+		"UID SORT (FROM) UTF-8 ALL",
+		"UID THREAD REFERENCES UTF-8 ALL",
+		"UID THREAD REFS UTF-8 ALL",
 	} {
 		b.Run(strings.ReplaceAll(command, " ", "_"), func(b *testing.B) {
 			for b.Loop() {

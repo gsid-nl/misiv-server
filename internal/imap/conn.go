@@ -454,7 +454,7 @@ func (c *conn) command(ctx context.Context, line string) error {
 
 // keepsNumbers are the commands that cannot have an EXPUNGE in their answer: the client can
 // have sent the next command already, with sequence numbers from before it.
-var keepsNumbers = map[string]bool{"FETCH": true, "STORE": true, "SEARCH": true}
+var keepsNumbers = map[string]bool{"FETCH": true, "STORE": true, "SEARCH": true, "SORT": true, "THREAD": true}
 
 // The states a connection is in: every command is for some of them.
 type phase int
@@ -504,12 +504,16 @@ func init() {
 		"UNSELECT":     {withMailbox, (*conn).unselect},
 		"EXPUNGE":      {withMailbox, (*conn).expunge},
 		"SEARCH":       {withMailbox, (*conn).search},
+		"SORT":         {withMailbox, (*conn).sort},
+		"THREAD":       {withMailbox, (*conn).thread},
 		"FETCH":        {withMailbox, (*conn).fetch},
 		"STORE":        {withMailbox, (*conn).store},
 		"COPY":         {withMailbox, (*conn).copy},
 		"MOVE":         {withMailbox, (*conn).move},
 		"UID EXPUNGE":  {withMailbox, (*conn).expungeUIDs},
 		"UID SEARCH":   {withMailbox, (*conn).searchUIDs},
+		"UID SORT":     {withMailbox, (*conn).sortUIDs},
+		"UID THREAD":   {withMailbox, (*conn).threadUIDs},
 		"UID FETCH":    {withMailbox, (*conn).fetchUIDs},
 		"UID STORE":    {withMailbox, (*conn).storeUIDs},
 		"UID COPY":     {withMailbox, (*conn).copyUIDs},

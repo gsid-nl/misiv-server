@@ -12,9 +12,9 @@ import (
 	"strings"
 )
 
-// ContentVersion goes up when Parse finds something else in the same message. What an older
-// version found is then read again.
-const ContentVersion = 2
+// ContentVersion goes up when Parse finds something else in the same message, or the store keeps
+// something else of it. What an older version found is then read again.
+const ContentVersion = 3
 
 // Limits for messages that are made to be hard to read. What is past them is one part.
 const (

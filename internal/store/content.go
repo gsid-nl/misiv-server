@@ -22,7 +22,7 @@ import (
 
 // textColumns are what a message says about itself as the database searches and sorts it.
 // The rest of that is with its blob.
-var textColumns = []string{"sent_at", "has_attachment", "subject_text", "base_subject", "from_text", "to_text", "cc_text", "bcc_text"}
+var textColumns = []string{"sent_at", "has_attachment", "subject_text", "base_subject", "from_text", "to_text", "cc_text", "bcc_text", "reply_ids"}
 
 // textValues gives the values of textColumns.
 func textValues(c *message.Content) []any {
@@ -37,7 +37,7 @@ func textValues(c *message.Content) []any {
 	return []any{
 		sentAt, c.HasAttachment(), searchText(subject, 1000), searchText(message.BaseSubject(subject), 200),
 		searchText(addressText(c, "from"), 1000), searchText(addressText(c, "to"), 10000),
-		searchText(addressText(c, "cc"), 10000), searchText(addressText(c, "bcc"), 10000),
+		searchText(addressText(c, "cc"), 10000), searchText(addressText(c, "bcc"), 10000), replyIDs(c),
 	}
 }
 
