@@ -72,6 +72,10 @@ const (
 	KindSubmission Kind = "submission"
 	// KindDelivery changes when there is a new message. It has no Changes.
 	KindDelivery Kind = "delivery"
+
+	// kindReturned are messages that were destroyed and came back with the same ID. To a client
+	// they are new, but who still has an old result of a query can have them in it.
+	kindReturned Kind = "returned"
 )
 
 // The queries give an ID, the MODSEQ of its last change, the one it was made with (0 when it

@@ -246,7 +246,7 @@ func submissionQuery(ctx context.Context, c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return args.window(c, state, formatIDs(submissionPrefix, ids))
+	return args.window(c, state, false, formatIDs(submissionPrefix, ids))
 }
 
 func submissionSet(ctx context.Context, c *call) (any, error) {

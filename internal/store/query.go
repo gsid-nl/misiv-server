@@ -292,8 +292,18 @@ func (s *Store) findTexts(ctx context.Context, account, mailbox uint64, f Filter
 
 func (q *query) arg(v ...any) { q.args = append(q.args, v...) }
 
-// Query searches the messages of an account.
-func (s *Store) Query(ctx context.Context, account uint64, request Query) (Result, error) {
+// search is a Query as SQL.
+type search struct {
+	s *Store
+	// id is the column with the ID of the message, and tail what comes after the columns, up to
+	// the order.
+	id, tail, order     string
+	tailArgs, orderArgs []any
+	collapseThreads     bool
+}
+
+// search makes a Query ready. It returns ErrNotFound when the mailbox is not there.
+func (s *Store) search(ctx context.Context, account uint64, request Query) (*search, error) {
 	q := &query{account: account}
 	from, filter := "messages t", request.Filter
 	var conditions []string
@@ -302,7 +312,7 @@ func (s *Store) Query(ctx context.Context, account uint64, request Query) (Resul
 		// The mailbox has to be of the account, because nothing else looks at that here.
 		var one int
 		if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM mailboxes WHERE id = ? AND account_id = ?", mailbox, account).Scan(&one); err != nil {
-			return Result{}, notFound(err)
+			return nil, notFound(err)
 		}
 		from, filter, q.id = "mailbox_messages t", rest, "t.message_id"
 		conditions = append(conditions, "t.mailbox_id = ?")
@@ -315,31 +325,93 @@ func (s *Store) Query(ctx context.Context, account uint64, request Query) (Resul
 	if filter != nil {
 		var err error
 		if q.texts, err = s.findTexts(ctx, account, mailbox, filter); err != nil {
-			return Result{}, err
+			return nil, err
 		}
 		where, err := filter.where(q)
 		if err != nil {
-			return Result{}, err
+			return nil, err
 		}
 		conditions = append(conditions, where)
 	}
-	whereArgs := slices.Clone(q.args)
+	tailArgs := slices.Clone(q.args)
 	order, err := q.order(request.Sort)
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	if q.messages {
 		from += " JOIN messages m ON m.id = " + q.id
 	}
-	tail := " FROM " + from + " WHERE " + strings.Join(conditions, " AND ")
+	// The order also has the ID, so it is the same every time.
+	return &search{
+		s: s, id: q.id, tail: " FROM " + from + " WHERE " + strings.Join(conditions, " AND "), order: order,
+		tailArgs: tailArgs, orderArgs: q.args[len(tailArgs):], collapseThreads: request.CollapseThreads,
+	}, nil
+}
 
+// count gives how many there are in the whole result, or how many of these messages.
+func (q *search) count(ctx context.Context, of ...uint64) (n int, err error) {
+	count, in, args := "COUNT(*)", "", q.tailArgs
+	if q.collapseThreads {
+		count = "COUNT(DISTINCT t.thread_id)"
+	}
+	if len(of) > 0 {
+		in, args = " AND "+q.id+" IN ("+marks(len(of), "?")+")", append(slices.Clone(args), values(of)...)
+	}
+	return n, q.s.db.QueryRowContext(ctx, "SELECT "+count+q.tail+in, args...).Scan(&n)
+}
+
+// read gives a part of the messages that were found with their threads. All of a thread are
+// there.
+func (q *search) read(ctx context.Context, limit, offset int) ([][2]uint64, error) {
+	rows, err := q.s.db.QueryContext(ctx, "SELECT "+q.id+", t.thread_id"+q.tail+" ORDER BY "+q.order+" LIMIT ? OFFSET ?",
+		slices.Concat(q.tailArgs, q.orderArgs, []any{limit, offset})...)
+	if err != nil {
+		return nil, err
+	}
+	var list [][2]uint64
+	return list, scanAll(rows, func() error {
+		var r [2]uint64
+		err := rows.Scan(&r[0], &r[1])
+		list = append(list, r)
+		return err
+	})
+}
+
+// each gives the IDs of the whole result in their order, until yield returns false.
+// The first time it reads size of them.
+func (q *search) each(ctx context.Context, size int, yield func(id uint64) bool) error {
+	seen := map[uint64]bool{}
+	for offset := 0; ; offset, size = offset+size, min(4*size, 20000) {
+		rows, err := q.read(ctx, size, offset)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if q.collapseThreads {
+				if seen[r[1]] {
+					continue
+				}
+				seen[r[1]] = true
+			}
+			if !yield(r[0]) {
+				return nil
+			}
+		}
+		if len(rows) < size {
+			return nil
+		}
+	}
+}
+
+// Query searches the messages of an account.
+func (s *Store) Query(ctx context.Context, account uint64, request Query) (Result, error) {
+	q, err := s.search(ctx, account, request)
+	if err != nil {
+		return Result{}, err
+	}
 	result := Result{Total: -1}
 	if request.CountTotal || request.Position < 0 && request.Anchor == 0 {
-		count := "COUNT(*)"
-		if request.CollapseThreads {
-			count = "COUNT(DISTINCT t.thread_id)"
-		}
-		if err := s.db.QueryRowContext(ctx, "SELECT "+count+tail, whereArgs...).Scan(&result.Total); err != nil {
+		if result.Total, err = q.count(ctx); err != nil {
 			return Result{}, err
 		}
 	}
@@ -354,23 +426,8 @@ func (s *Store) Query(ctx context.Context, account uint64, request Query) (Resul
 		return result, nil
 	}
 
-	// The order also has the ID, so it is the same every time.
-	statement := "SELECT " + q.id + ", t.thread_id" + tail + " ORDER BY " + order + " LIMIT ? OFFSET ?"
-	read := func(limit, offset int) ([][2]uint64, error) {
-		rows, err := s.db.QueryContext(ctx, statement, append(slices.Clone(q.args), limit, offset)...)
-		if err != nil {
-			return nil, err
-		}
-		var list [][2]uint64
-		return list, scanAll(rows, func() error {
-			var r [2]uint64
-			err := rows.Scan(&r[0], &r[1])
-			list = append(list, r)
-			return err
-		})
-	}
 	if !request.CollapseThreads && request.Anchor == 0 {
-		rows, err := read(request.Limit, start)
+		rows, err := q.read(ctx, request.Limit, start)
 		if err != nil {
 			return Result{}, err
 		}
@@ -383,37 +440,19 @@ func (s *Store) Query(ctx context.Context, account uint64, request Query) (Resul
 
 	// Otherwise the result is counted from its start.
 	var ids []uint64
-	seen := map[uint64]bool{}
-	anchor, end := -1, start+request.Limit
-	for offset, size := 0, max(2*request.Limit+start, 200); ; offset, size = offset+size, min(4*size, 20000) {
-		rows, err := read(size, offset)
-		if err != nil {
-			return Result{}, err
+	found, end := request.Anchor == 0, start+request.Limit
+	if err := q.each(ctx, max(2*request.Limit+start, 200), func(id uint64) bool {
+		if id == request.Anchor && request.Anchor != 0 {
+			start = max(0, len(ids)+request.AnchorOffset)
+			found, end = true, start+request.Limit
 		}
-		for _, r := range rows {
-			if request.CollapseThreads {
-				if seen[r[1]] {
-					continue
-				}
-				seen[r[1]] = true
-			}
-			if r[0] == request.Anchor && request.Anchor != 0 {
-				anchor = len(ids)
-				start = max(0, anchor+request.AnchorOffset)
-				end = start + request.Limit
-			}
-			ids = append(ids, r[0])
-		}
-		found := request.Anchor == 0 || anchor >= 0
-		if len(rows) < size {
-			if !found {
-				return Result{}, ErrAnchorNotFound
-			}
-			break
-		}
-		if found && len(ids) >= end {
-			break
-		}
+		ids = append(ids, id)
+		return !found || len(ids) < end
+	}); err != nil {
+		return Result{}, err
+	}
+	if !found {
+		return Result{}, ErrAnchorNotFound
 	}
 	result.Position = start
 	if start < len(ids) {

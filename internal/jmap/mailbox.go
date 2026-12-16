@@ -172,18 +172,17 @@ func (f mailboxFilter) check() error {
 	return nil
 }
 
-func mailboxQuery(ctx context.Context, c *call) (any, error) {
-	var args struct {
-		queryArgs
-		SortAsTree   bool `json:"sortAsTree"`
-		FilterAsTree bool `json:"filterAsTree"`
-	}
-	if err := c.decode(&args); err != nil {
-		return nil, err
-	}
+// treeArgs are for a list of mailboxes that looks at what they are in.
+type treeArgs struct {
+	SortAsTree   bool `json:"sortAsTree"`
+	FilterAsTree bool `json:"filterAsTree"`
+}
+
+// find gives the function that takes the result of a query out of all mailboxes.
+func (args treeArgs) find(rawFilter json.RawMessage, sort []comparator) (func(list []store.Mailbox) []uint64, error) {
 	var filter mailboxFilter
-	if !isNull(args.Filter) {
-		d := json.NewDecoder(bytes.NewReader(args.Filter))
+	if !isNull(rawFilter) {
+		d := json.NewDecoder(bytes.NewReader(rawFilter))
 		d.DisallowUnknownFields()
 		if err := d.Decode(&filter); err != nil {
 			return nil, &methodError{"unsupportedFilter", strings.TrimPrefix(err.Error(), "json: ")}
@@ -192,7 +191,7 @@ func mailboxQuery(ctx context.Context, c *call) (any, error) {
 			return nil, err
 		}
 	}
-	for _, s := range args.Sort {
+	for _, s := range sort {
 		if err := s.check(); err != nil {
 			return nil, err
 		}
@@ -200,69 +199,163 @@ func mailboxQuery(ctx context.Context, c *call) (any, error) {
 			return nil, &methodError{"unsupportedSort", "mailboxes are sorted by sortOrder, name and parentId"}
 		}
 	}
-	state, err := c.h.Store.State(ctx, c.user.Account)
-	if err != nil {
-		return nil, err
-	}
-	list, err := c.h.Store.Mailboxes(ctx, c.user.Account)
-	if err != nil {
-		return nil, err
-	}
-	slices.SortStableFunc(list, func(a, b store.Mailbox) int {
-		for _, s := range args.Sort {
-			order := 0
-			switch s.Property {
-			case "sortOrder":
-				order = cmp.Compare(a.SortOrder, b.SortOrder)
-			case "name":
-				order = cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
-			case "parentId":
-				order = cmp.Compare(a.Parent, b.Parent)
+	return func(list []store.Mailbox) (ids []uint64) {
+		slices.SortStableFunc(list, func(a, b store.Mailbox) int {
+			for _, s := range sort {
+				order := 0
+				switch s.Property {
+				case "sortOrder":
+					order = cmp.Compare(a.SortOrder, b.SortOrder)
+				case "name":
+					order = cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+				case "parentId":
+					order = cmp.Compare(a.Parent, b.Parent)
+				}
+				if s.descending() {
+					order = -order
+				}
+				if order != 0 {
+					return order
+				}
 			}
-			if s.descending() {
-				order = -order
+			return cmp.Compare(a.ID, b.ID)
+		})
+		children := map[uint64][]store.Mailbox{}
+		matches := map[uint64]bool{}
+		parents := map[uint64]uint64{}
+		for _, m := range list {
+			children[m.Parent] = append(children[m.Parent], m)
+			matches[m.ID] = filter.matches(m)
+			parents[m.ID] = m.Parent
+		}
+		if args.SortAsTree {
+			list = list[:0:0]
+			var walk func(parent uint64)
+			walk = func(parent uint64) {
+				for _, m := range children[parent] {
+					list = append(list, m)
+					walk(m.ID)
+				}
 			}
-			if order != 0 {
-				return order
+			walk(0)
+		}
+		for _, m := range list {
+			show := matches[m.ID]
+			// With FilterAsTree everything above it has to match too.
+			for parent := m.Parent; args.FilterAsTree && parent != 0; parent = parents[parent] {
+				show = show && matches[parent]
+			}
+			if show {
+				ids = append(ids, m.ID)
 			}
 		}
-		return cmp.Compare(a.ID, b.ID)
+		return ids
+	}, nil
+}
+
+func mailboxQuery(ctx context.Context, c *call) (any, error) {
+	var args struct {
+		queryArgs
+		treeArgs
+	}
+	if err := c.decode(&args); err != nil {
+		return nil, err
+	}
+	find, err := args.find(args.Filter, args.Sort)
+	if err != nil {
+		return nil, err
+	}
+	var list []store.Mailbox
+	state, steady, err := c.h.Store.Steady(ctx, c.user.Account, func(store.State) (err error) {
+		list, err = c.h.Store.Mailboxes(ctx, c.user.Account)
+		return err
 	})
-	children := map[uint64][]store.Mailbox{}
-	matches := map[uint64]bool{}
-	parents := map[uint64]uint64{}
-	for _, m := range list {
-		children[m.Parent] = append(children[m.Parent], m)
-		matches[m.ID] = filter.matches(m)
-		parents[m.ID] = m.Parent
+	if err != nil {
+		return nil, err
 	}
-	if args.SortAsTree {
-		list = list[:0:0]
-		var walk func(parent uint64)
-		walk = func(parent uint64) {
-			for _, m := range children[parent] {
-				list = append(list, m)
-				walk(m.ID)
+	return args.window(c, state, steady, formatIDs(mailboxPrefix, find(list)))
+}
+
+func mailboxQueryChanges(ctx context.Context, c *call) (any, error) {
+	var args struct {
+		queryChangesArgs
+		treeArgs
+	}
+	if err := c.decode(&args); err != nil {
+		return nil, err
+	}
+	since, limit, err := args.since()
+	if err != nil {
+		return nil, err
+	}
+	find, err := args.find(args.Filter, args.Sort)
+	if err != nil {
+		return nil, err
+	}
+	var list []store.Mailbox
+	var changes store.Changes
+	state, steady, err := c.h.Store.Steady(ctx, c.user.Account, func(now store.State) (err error) {
+		if since.Until != 0 {
+			return store.ErrInvalid
+		}
+		if changes, err = c.h.Store.Changes(ctx, c.user.Account, store.KindMailbox, since, store.MaxQueryChanges); err != nil {
+			return err
+		}
+		list, err = c.h.Store.Mailboxes(ctx, c.user.Account)
+		return err
+	})
+	switch {
+	case err != nil:
+		return nil, args.failed(err)
+	case !steady:
+		return nil, args.failed(store.ErrBusy)
+	case changes.More:
+		return nil, args.failed(store.ErrManyChanges)
+	}
+	if changes.CountsOnly {
+		changes.Updated = nil // these are not in filters, and nothing is sorted by them
+	}
+	result := store.QueryChanges{Removed: slices.Concat(changes.Updated, changes.Destroyed), State: state}
+	changed, known := map[uint64]bool{}, map[uint64]bool{}
+	for _, id := range slices.Concat(changes.Created, changes.Updated) {
+		changed[id] = true
+	}
+	for _, id := range slices.Concat(changes.Created, result.Removed) {
+		known[id] = true
+	}
+	if args.SortAsTree || args.FilterAsTree {
+		// What is in a mailbox goes where that one goes.
+		parents := map[uint64]uint64{}
+		for _, m := range list {
+			parents[m.ID] = m.Parent
+		}
+		for _, m := range list {
+			for parent := m.Parent; parent != 0 && !known[m.ID]; parent = parents[parent] {
+				if changed[parent] {
+					known[m.ID] = true
+					result.Removed = append(result.Removed, m.ID)
+				}
 			}
 		}
-		walk(0)
-	}
-	ids := []string{}
-	for _, m := range list {
-		show := matches[m.ID]
-		// With FilterAsTree everything above it has to match too.
-		for parent := m.Parent; args.FilterAsTree && parent != 0; parent = parents[parent] {
-			show = show && matches[parent]
-		}
-		if show {
-			ids = append(ids, formatID(mailboxPrefix, m.ID))
+		for _, id := range result.Removed {
+			changed[id] = true
 		}
 	}
-	return args.window(c, state, ids)
+	ids := find(list)
+	result.Total = len(ids)
+	for i, id := range ids {
+		if changed[id] {
+			result.Added = append(result.Added, store.Placed{ID: id, Index: i})
+		}
+	}
+	if len(result.Removed)+len(result.Added) > limit {
+		return nil, args.failed(store.ErrManyChanges)
+	}
+	return args.result(c, mailboxPrefix, result), nil
 }
 
 // window gives the part of a whole result that was asked for.
-func (args queryArgs) window(c *call, state store.State, ids []string) (any, error) {
+func (args queryArgs) window(c *call, state store.State, steady bool, ids []string) (any, error) {
 	start, total := args.Position, len(ids)
 	if args.Anchor != nil {
 		at := slices.Index(ids, *args.Anchor)
@@ -280,7 +373,8 @@ func (args queryArgs) window(c *call, state store.State, ids []string) (any, err
 		}
 		end = min(total, start+*args.Limit)
 	}
-	result := queryResult{AccountID: c.accountID(), QueryState: state.String(), Position: start, IDs: []string{}}
+	result := queryResult{AccountID: c.accountID(), Position: start, IDs: []string{}}
+	result.setState(state, steady)
 	if start < end {
 		result.IDs = ids[start:end]
 	}

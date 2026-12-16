@@ -630,7 +630,7 @@ func (s *Store) insertAgain(ctx context.Context, tx *sql.Tx, account, modseq uin
 	if err != nil {
 		return nil, err
 	}
-	refs := threadRefs(c)
+	refs, before := threadRefs(c), r.thread
 	expression, refArgs := threadExpression(account, refs)
 	var thread sql.NullInt64
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT m.thread_id FROM messages m WHERE m.account_id = ? AND m.thread_id = ? LIMIT 1), "+expression+")",
@@ -648,6 +648,10 @@ func (s *Store) insertAgain(ctx context.Context, tx *sql.Tx, account, modseq uin
 	args := append([]any{account, r.hash, r.size, r.receivedAt, r.flags, r.keywords, modseq, modseq, r.thread}, textValues(c)...)
 	if r.id != 0 {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM destroyed WHERE account_id = ? AND kind = 'message' AND object_id = ?", account, r.id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO destroyed (account_id, kind, object_id, modseq, thread_id) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE modseq = ?, thread_id = ?",
+			account, kindReturned, r.id, modseq, before, modseq, before); err != nil {
 			return nil, err
 		}
 		columns, args = "id, "+columns, append([]any{r.id}, args...)

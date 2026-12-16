@@ -124,6 +124,26 @@ func parseFilter(raw json.RawMessage, depth int, left *int) (store.Filter, error
 	return c, nil
 }
 
+// emailSearch reads what Email/query and Email/queryChanges both have.
+func emailSearch(rawFilter json.RawMessage, sort []comparator, collapseThreads bool) (store.Query, error) {
+	left := maxFilterConditions
+	filter, err := parseFilter(rawFilter, 0, &left)
+	if err != nil {
+		return store.Query{}, err
+	}
+	q := store.Query{Filter: filter, CollapseThreads: collapseThreads}
+	for _, s := range sort {
+		if err := s.check(); err != nil {
+			return q, err
+		}
+		if !slices.Contains(sortOptions, s.Property) || s.Property == "hasKeyword" && s.Keyword == "" {
+			return q, &methodError{"unsupportedSort", "emails are sorted by " + strings.Join(sortOptions, ", ")}
+		}
+		q.Sort = append(q.Sort, store.SortKey{By: s.Property, Keyword: s.Keyword, Descending: s.descending()})
+	}
+	return q, nil
+}
+
 func emailQuery(ctx context.Context, c *call) (any, error) {
 	var args struct {
 		queryArgs
@@ -132,24 +152,11 @@ func emailQuery(ctx context.Context, c *call) (any, error) {
 	if err := c.decode(&args); err != nil {
 		return nil, err
 	}
-	left := maxFilterConditions
-	filter, err := parseFilter(args.Filter, 0, &left)
+	q, err := emailSearch(args.Filter, args.Sort, args.CollapseThreads)
 	if err != nil {
 		return nil, err
 	}
-	q := store.Query{
-		Filter: filter, CollapseThreads: args.CollapseThreads, Position: args.Position, AnchorOffset: args.AnchorOffset,
-		Limit: maxQueryLimit, CountTotal: args.CalculateTotal,
-	}
-	for _, s := range args.Sort {
-		if err := s.check(); err != nil {
-			return nil, err
-		}
-		if !slices.Contains(sortOptions, s.Property) || s.Property == "hasKeyword" && s.Keyword == "" {
-			return nil, &methodError{"unsupportedSort", "emails are sorted by " + strings.Join(sortOptions, ", ")}
-		}
-		q.Sort = append(q.Sort, store.SortKey{By: s.Property, Keyword: s.Keyword, Descending: s.descending()})
-	}
+	q.Position, q.AnchorOffset, q.Limit, q.CountTotal = args.Position, args.AnchorOffset, maxQueryLimit, args.CalculateTotal
 	if args.Limit != nil {
 		if *args.Limit < 0 {
 			return nil, invalidArguments("the limit is below 0")
@@ -163,11 +170,11 @@ func emailQuery(ctx context.Context, c *call) (any, error) {
 		}
 		q.Anchor = id
 	}
-	state, err := c.h.Store.State(ctx, c.user.Account)
-	if err != nil {
-		return nil, err
-	}
-	found, err := c.h.Store.Query(ctx, c.user.Account, q)
+	var found store.Result
+	state, steady, err := c.h.Store.Steady(ctx, c.user.Account, func(store.State) (err error) {
+		found, err = c.h.Store.Query(ctx, c.user.Account, q)
+		return err
+	})
 	switch {
 	case errors.Is(err, store.ErrAnchorNotFound) || isNotFound(err) && args.Anchor != nil:
 		return nil, &methodError{Type: "anchorNotFound"}
@@ -176,7 +183,8 @@ func emailQuery(ctx context.Context, c *call) (any, error) {
 	case err != nil:
 		return nil, err
 	}
-	result := queryResult{AccountID: c.accountID(), QueryState: state.String(), Position: found.Position, IDs: formatIDs(emailPrefix, found.IDs)}
+	result := queryResult{AccountID: c.accountID(), Position: found.Position, IDs: formatIDs(emailPrefix, found.IDs)}
+	result.setState(state, steady)
 	if args.CalculateTotal {
 		result.Total = &found.Total
 	}
@@ -184,6 +192,34 @@ func emailQuery(ctx context.Context, c *call) (any, error) {
 		result.Limit = &q.Limit
 	}
 	return result, nil
+}
+
+func emailQueryChanges(ctx context.Context, c *call) (any, error) {
+	var args struct {
+		queryChangesArgs
+		CollapseThreads bool `json:"collapseThreads"`
+	}
+	if err := c.decode(&args); err != nil {
+		return nil, err
+	}
+	since, limit, err := args.since()
+	if err != nil {
+		return nil, err
+	}
+	q, err := emailSearch(args.Filter, args.Sort, args.CollapseThreads)
+	if err != nil {
+		return nil, err
+	}
+	q.CountTotal = args.CalculateTotal
+	var upTo uint64
+	if args.UpToID != nil {
+		upTo, _ = parseID(emailPrefix, *args.UpToID)
+	}
+	found, err := c.h.Store.QueryChanges(ctx, c.user.Account, q, since, upTo, limit)
+	if err != nil {
+		return nil, args.failed(err)
+	}
+	return args.result(c, emailPrefix, found), nil
 }
 
 // snippetGet shows where the words of a search are in the subject of emails, and in their text.

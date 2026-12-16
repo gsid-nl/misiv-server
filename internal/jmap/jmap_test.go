@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -412,7 +413,19 @@ func TestMethodErrors(t *testing.T) {
 		{"Mailbox/changes", `{"accountId": "a1", "sinceState": "1", "maxChanges": 0}`, "invalidArguments"},
 		{"Mailbox/changes", `{"accountId": "a1", "sinceState": "999"}`, "cannotCalculateChanges"},
 		{"Mailbox/changes", `{"accountId": "a1", "sinceState": "x"}`, "cannotCalculateChanges"},
-		{"Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "1"}`, "cannotCalculateChanges"},
+		{"Email/queryChanges", `{"accountId": "a1"}`, "invalidArguments"},
+		{"Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "1", "maxChanges": 0}`, "invalidArguments"},
+		{"Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "x"}`, "cannotCalculateChanges"},
+		{"Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "999"}`, "cannotCalculateChanges"},
+		{"Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "1-1-0"}`, "cannotCalculateChanges"},
+		{"Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "1", "filter": {"color": "x"}}`, "unsupportedFilter"},
+		{"Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "1", "sort": [{"property": "color"}]}`, "unsupportedSort"},
+		{"Mailbox/queryChanges", `{"accountId": "a1"}`, "invalidArguments"},
+		{"Mailbox/queryChanges", `{"accountId": "a1", "sinceQueryState": "999"}`, "cannotCalculateChanges"},
+		{"Mailbox/queryChanges", `{"accountId": "a1", "sinceQueryState": "1-1-0"}`, "cannotCalculateChanges"},
+		{"Mailbox/queryChanges", `{"accountId": "a1", "sinceQueryState": "0", "maxChanges": 2}`, "tooManyChanges"},
+		{"Mailbox/queryChanges", `{"accountId": "a1", "sinceQueryState": "1", "filter": {"color": "x"}}`, "unsupportedFilter"},
+		{"Mailbox/queryChanges", `{"accountId": "a1", "sinceQueryState": "1", "sort": [{"property": "color"}]}`, "unsupportedSort"},
 		{"Email/get", `{"accountId": "a1", "properties": ["header:From:asDate"]}`, "invalidArguments"},
 		{"Email/get", `{"accountId": "a1", "properties": ["header:From:asRaw:any"]}`, "invalidArguments"},
 		{"Email/get", `{"accountId": "a1", "bodyProperties": ["color"]}`, "invalidArguments"},
@@ -449,7 +462,7 @@ func TestMailboxes(t *testing.T) {
 			"unreadThreads": 0, "isSubscribed": true, "myRights": {"mayReadItems": true, "mayDelete": true}}, {"id": "$work", "parentId": null, "isSubscribed": false}],
 		"notFound": ["f999", "nonsense"]}`)
 	f.one("Mailbox/query", `{"accountId": "a1", "filter": {"hasAnyRole": true}, "sort": [{"property": "name", "isAscending": false}], "limit": 2, "calculateTotal": true}`,
-		`Mailbox/query {"ids": ["$trash", "$sent"], "total": 6, "position": 0, "canCalculateChanges": false}`)
+		`Mailbox/query {"ids": ["$trash", "$sent"], "total": 6, "position": 0, "canCalculateChanges": true}`)
 	f.one("Mailbox/query", `{"accountId": "a1", "filter": {"role": "inbox"}}`, `Mailbox/query {"ids": ["$inbox"]}`)
 	f.one("Mailbox/query", `{"accountId": "a1", "filter": {"parentId": null, "role": null}}`, `Mailbox/query {"ids": ["$work"]}`)
 	f.one("Mailbox/query", `{"accountId": "a1", "filter": {"operator": "OR", "conditions": [{"name": "RCHIV"}, {"isSubscribed": false}]}, "sort": [{"property": "sortOrder"}], "sortAsTree": true, "anchor": "$work", "anchorOffset": 1}`,
@@ -619,7 +632,7 @@ func TestEmailQuery(t *testing.T) {
 		t.Helper()
 		f.one("Email/query", `{"accountId": "a1", `+args+`}`, `Email/query `+want)
 	}
-	query(`"limit": 5`, `{"ids": ["`+b+`", "`+a+`"], "position": 0, "canCalculateChanges": false}`)
+	query(`"limit": 5`, `{"ids": ["`+b+`", "`+a+`"], "position": 0, "canCalculateChanges": true}`)
 	query(`"limit": 50000`, `{"limit": 10000}`)
 	query(`"filter": null`, `{"limit": 10000}`)
 	query(`"sort": [{"property": "from", "isAscending": false}], "position": -1`, `{"ids": ["`+b+`"], "position": 1}`)
@@ -652,6 +665,92 @@ func TestEmailQuery(t *testing.T) {
 	f.one("SearchSnippet/get", `{"accountId": "a1", "filter": {"operator": "OR", "conditions": [{"text": "cafe"}, {"body": "\"the day\""}]}, "emailIds": ["`+a+`", "`+c+`"]}`,
 		`SearchSnippet/get {"list": [{"emailId": "`+a+`", "subject": "<mark>Café</mark> &amp; &lt;b&gt;more&lt;/b&gt;", "preview": null},
 		{"emailId": "`+c+`", "subject": null, "preview": "The menu &lt;of <mark>the day</mark>&gt; is at the <mark>Café</mark>."}], "notFound": null}`)
+}
+
+func TestEmailQueryChanges(t *testing.T) {
+	f := newFixture(t)
+	query := `{"accountId": "a1", "filter": {"inMailbox": "$inbox"}, "collapseThreads": true`
+	state := func() string { return f.one("Email/query", query+"}", `Email/query {}`)["queryState"].(string) }
+	a := f.deliver("Subject: a\nMessage-ID: <a>\n\n")
+	start := state()
+	f.one("Email/queryChanges", query+`, "sinceQueryState": "`+start+`"}`, `Email/queryChanges {"accountId": "a1", "oldQueryState": "`+start+`", "newQueryState": "`+start+`", "removed": [], "added": []}`)
+	b := f.deliver("Subject: b\n\n")
+	c := f.deliver("Subject: Re: a\nReferences: <a>\n\n")
+	now := state()
+	f.one("Email/queryChanges", query+`, "sinceQueryState": "`+start+`", "calculateTotal": true, "maxChanges": 3}`,
+		`Email/queryChanges {"oldQueryState": "`+start+`", "newQueryState": "`+now+`", "total": 2, "removed": ["`+a+`"], "added": [{"id": "`+c+`", "index": 0}, {"id": "`+b+`", "index": 1}]}`)
+	f.one("Email/queryChanges", query+`, "sinceQueryState": "`+start+`", "maxChanges": 2}`, `error {"type": "tooManyChanges"}`)
+	// Without threads nothing goes away, and what comes after the last one is left out.
+	f.one("Email/queryChanges", `{"accountId": "a1", "sinceQueryState": "`+start+`", "upToId": "`+c+`"}`, `Email/queryChanges {"removed": [], "added": [{"id": "`+c+`", "index": 0}]}`)
+	if answer := f.one("Email/queryChanges", query+`, "sinceQueryState": "`+now+`"}`, `Email/queryChanges {}`); answer["total"] != nil {
+		t.Errorf("a total that nobody asked for: %v", answer)
+	}
+}
+
+// TestMailboxQueryChanges does all kinds of things with mailboxes, and has a client with an old
+// list get the new one out of the changes.
+func TestMailboxQueryChanges(t *testing.T) {
+	f := newFixture(t)
+	random := rand.New(rand.NewPCG(9, 10))
+	queries := []string{`"filter": null`, `"sort": [{"property": "name"}]`, `"sort": [{"property": "name", "isAscending": false}], "sortAsTree": true`, `"filter": {"name": "b"}`,
+		`"filter": {"isSubscribed": true}, "filterAsTree": true, "sort": [{"property": "sortOrder"}, {"property": "name"}], "sortAsTree": true`, `"filter": {"isSubscribed": true}, "filterAsTree": true`}
+	type result struct {
+		state string
+		ids   []any
+	}
+	ask := func(query string) result {
+		answer := f.one("Mailbox/query", `{"accountId": "a1", `+query+`}`, `Mailbox/query {"canCalculateChanges": true}`)
+		return result{answer["queryState"].(string), answer["ids"].([]any)}
+	}
+	results := map[string][]result{}
+	for step := range 40 {
+		list, err := f.store.Mailboxes(f.ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := list[random.IntN(len(list))]
+		name, order, subscribed, parent := fmt.Sprintf("%c%d", 'a'+rune(random.IntN(3)), step), uint32(random.IntN(4)), random.IntN(3) > 0, uint64(0)
+		if random.IntN(3) > 0 {
+			parent = list[random.IntN(len(list))].ID
+		}
+		switch random.IntN(6) {
+		case 0, 1:
+			_, err = f.store.AddMailbox(f.ctx, 1, store.NewMailbox{Name: name, Parent: parent, SortOrder: order, NotSubscribed: !subscribed})
+		case 2:
+			err = f.store.UpdateMailbox(f.ctx, 1, m.ID, store.MailboxUpdate{Name: &name, SortOrder: &order, IsSubscribed: &subscribed})
+		case 3:
+			err = f.store.UpdateMailbox(f.ctx, 1, m.ID, store.MailboxUpdate{Parent: &parent})
+		case 4:
+			err = f.store.DestroyMailbox(f.ctx, 1, m.ID, true)
+		case 5:
+			f.deliver("Subject: a\n\n")
+		}
+		if err != nil {
+			t.Log(step, err) // for example a mailbox in itself
+		}
+		for _, query := range queries {
+			now := ask(query)
+			results[query] = append(results[query], now)
+			for _, old := range results[query][max(0, len(results[query])-6):] {
+				answer := f.one("Mailbox/queryChanges", `{"accountId": "a1", "sinceQueryState": "`+old.state+`", "calculateTotal": true, `+query+`}`, `Mailbox/queryChanges {"oldQueryState": "`+old.state+`", "newQueryState": "`+now.state+`"}`)
+				removed := answer["removed"].([]any)
+				got := slices.DeleteFunc(slices.Clone(old.ids), func(id any) bool { return slices.Contains(removed, id) })
+				for _, a := range answer["added"].([]any) {
+					a := a.(map[string]any)
+					if index := int(a["index"].(float64)); index <= len(got) {
+						got = slices.Insert(got, index, a["id"])
+					}
+				}
+				if !slices.Equal(got, now.ids) || int(answer["total"].(float64)) != len(now.ids) {
+					t.Fatalf("step %d, %s: %v and then %v\nis  %v\nnot %v", step, query, old.ids, answer, got, now.ids)
+				}
+			}
+		}
+	}
+	// New messages change no list of mailboxes.
+	old := ask(queries[0])
+	f.deliver("Subject: a\n\n")
+	f.one("Mailbox/queryChanges", `{"accountId": "a1", "sinceQueryState": "`+old.state+`"}`, `Mailbox/queryChanges {"removed": [], "added": []}`)
 }
 
 func TestExcerpt(t *testing.T) {

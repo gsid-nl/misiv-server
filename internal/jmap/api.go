@@ -36,13 +36,13 @@ func init() {
 		"Mailbox/changes":      {mailCapability, mailboxChanges},
 		"Mailbox/set":          {mailCapability, mailboxSet},
 		"Mailbox/query":        {mailCapability, mailboxQuery},
-		"Mailbox/queryChanges": {mailCapability, queryChanges},
+		"Mailbox/queryChanges": {mailCapability, mailboxQueryChanges},
 		"Thread/get":           {mailCapability, threadGet},
 		"Thread/changes":       {mailCapability, threadChanges},
 		"Email/get":            {mailCapability, emailGet},
 		"Email/changes":        {mailCapability, emailChanges},
 		"Email/query":          {mailCapability, emailQuery},
-		"Email/queryChanges":   {mailCapability, queryChanges},
+		"Email/queryChanges":   {mailCapability, emailQueryChanges},
 		"Email/set":            {mailCapability, emailSet},
 		"Email/import":         {mailCapability, emailImport},
 		"Email/parse":          {mailCapability, emailParse},
@@ -59,7 +59,7 @@ func init() {
 		"EmailSubmission/get":          {submissionCapability, submissionGet},
 		"EmailSubmission/changes":      {submissionCapability, submissionChanges},
 		"EmailSubmission/query":        {submissionCapability, submissionQuery},
-		"EmailSubmission/queryChanges": {submissionCapability, queryChanges},
+		"EmailSubmission/queryChanges": {submissionCapability, noQueryChanges},
 		"EmailSubmission/set":          {submissionCapability, submissionSet},
 	}
 }
@@ -494,9 +494,75 @@ func (c *call) changes(ctx context.Context, kind store.Kind, prefix byte) (resul
 	}, found.CountsOnly, err
 }
 
-// queryChanges is for clients that keep the result of a query: they ask for it again.
-func queryChanges(_ context.Context, c *call) (any, error) {
+// noQueryChanges is for what a client has to ask for again.
+func noQueryChanges(_ context.Context, c *call) (any, error) {
 	return nil, &methodError{Type: "cannotCalculateChanges"}
+}
+
+// queryChangesArgs are the arguments of every /queryChanges.
+type queryChangesArgs struct {
+	accountArgs
+	Filter          json.RawMessage `json:"filter"`
+	Sort            []comparator    `json:"sort"`
+	SinceQueryState *string         `json:"sinceQueryState"`
+	MaxChanges      *int            `json:"maxChanges"`
+	UpToID          *string         `json:"upToId"`
+	CalculateTotal  bool            `json:"calculateTotal"`
+}
+
+// since gives the state a client has, and how many changes it wants at most.
+func (args queryChangesArgs) since() (since store.State, limit int, err error) {
+	if args.SinceQueryState == nil || args.MaxChanges != nil && *args.MaxChanges <= 0 {
+		return since, 0, invalidArguments("sinceQueryState must be there, and maxChanges above 0")
+	}
+	if since, err = store.ParseState(*args.SinceQueryState); err != nil {
+		return since, 0, args.failed(err)
+	}
+	limit = store.MaxQueryChanges
+	if args.MaxChanges != nil {
+		limit = min(limit, *args.MaxChanges)
+	}
+	return since, limit, nil
+}
+
+// failed gives the error for a client. After most of them it does the query again.
+func (args queryChangesArgs) failed(err error) error {
+	switch {
+	case errors.Is(err, store.ErrManyChanges) && args.MaxChanges != nil && *args.MaxChanges <= store.MaxQueryChanges:
+		return &methodError{Type: "tooManyChanges"}
+	case errors.Is(err, store.ErrManyChanges), errors.Is(err, store.ErrInvalid), errors.Is(err, store.ErrBusy):
+		return &methodError{Type: "cannotCalculateChanges"}
+	}
+	return err
+}
+
+// queryChangesResult is the answer to every /queryChanges.
+type queryChangesResult struct {
+	AccountID     string      `json:"accountId"`
+	OldQueryState string      `json:"oldQueryState"`
+	NewQueryState string      `json:"newQueryState"`
+	Total         *int        `json:"total,omitempty"`
+	Removed       []string    `json:"removed"`
+	Added         []addedItem `json:"added"`
+}
+
+type addedItem struct {
+	ID    string `json:"id"`
+	Index int    `json:"index"`
+}
+
+func (args queryChangesArgs) result(c *call, prefix byte, found store.QueryChanges) queryChangesResult {
+	result := queryChangesResult{
+		AccountID: c.accountID(), OldQueryState: *args.SinceQueryState, NewQueryState: found.State.String(),
+		Removed: formatIDs(prefix, found.Removed), Added: make([]addedItem, len(found.Added)),
+	}
+	for i, a := range found.Added {
+		result.Added[i] = addedItem{formatID(prefix, a.ID), a.Index}
+	}
+	if args.CalculateTotal {
+		result.Total = &found.Total
+	}
+	return result
 }
 
 // queryArgs are the arguments of every /query.
@@ -540,6 +606,16 @@ type queryResult struct {
 	Total               *int     `json:"total,omitempty"`
 	// Limit is only there when it is less than what was asked for.
 	Limit *int `json:"limit,omitempty"`
+}
+
+// setState puts the state in a result. When it was not steady the account has changes after the
+// state that are in the result already, and then changes in the result can not be calculated.
+func (r *queryResult) setState(state store.State, steady bool) {
+	if r.CanCalculateChanges = steady; !steady {
+		// With this QueryChanges refuses it, also for a client that asks for them nevertheless.
+		state.Until = max(1, state.ModSeq)
+	}
+	r.QueryState = state.String()
 }
 
 // isNull tells whether an optional JSON value is not there.
