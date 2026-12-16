@@ -4,8 +4,10 @@
 package certs
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"log/slog"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -56,5 +58,27 @@ func TestReload(t *testing.T) {
 	}
 	if _, err := Load(cert, cert, f.log); err == nil {
 		t.Error("a key that is not one is accepted")
+	}
+}
+
+// The keys of a connection are made with ML-KEM too, so what is recorded today cannot be read
+// by a quantum computer later. Go does that by itself; this is for the day somebody sets
+// something here that turns it off.
+func TestPostQuantum(t *testing.T) {
+	cert, key := testcert.Write(t, t.TempDir(), "mail.example.com")
+	config, err := Load(cert, key, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	here, there := net.Pipe()
+	defer here.Close()
+	defer there.Close()
+	go tls.Server(there, config).Handshake()
+	client := tls.Client(here, &tls.Config{InsecureSkipVerify: true})
+	if err := client.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if state := client.ConnectionState(); state.Version != tls.VersionTLS13 || state.CurveID != tls.X25519MLKEM768 {
+		t.Errorf("%s with %s", tls.VersionName(state.Version), state.CurveID)
 	}
 }
