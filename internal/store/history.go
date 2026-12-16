@@ -42,8 +42,11 @@ func ParseState(text string) (State, error) {
 // what changes in between is then given once more, and never missed.
 func (s *Store) State(ctx context.Context, account uint64) (State, error) {
 	var state State
-	err := s.db.QueryRowContext(ctx, "SELECT modseq FROM accounts WHERE id = ?", account).Scan(&state.ModSeq)
-	return state, notFound(err)
+	statement, err := s.often(ctx, "SELECT modseq FROM accounts WHERE id = ?")
+	if err != nil {
+		return state, err
+	}
+	return state, notFound(statement.QueryRowContext(ctx, account).Scan(&state.ModSeq))
 }
 
 // Changes is what changed after a State.

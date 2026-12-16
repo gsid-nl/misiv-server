@@ -249,7 +249,7 @@ func (s *Store) MailboxMessages(ctx context.Context, account, mailbox uint64, ui
 	var list []MailboxMessage
 	for part := range slices.Chunk(uids, maxRanges) {
 		condition, args := uidCondition(part)
-		rows, err := s.db.QueryContext(ctx, "SELECT "+columns+" FROM "+table+join+" WHERE "+own+" AND "+condition+" ORDER BY t.uid LIMIT ?",
+		rows, err := s.find(ctx, len(part) == 1, "SELECT "+columns+" FROM "+table+join+" WHERE "+own+" AND "+condition+" ORDER BY t.uid LIMIT ?",
 			append(append([]any{mailbox, account}, args...), limit-len(list))...)
 		if err != nil {
 			return nil, err

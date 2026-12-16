@@ -36,7 +36,7 @@ func (s *Store) Emails(ctx context.Context, account uint64, ids []uint64, withCo
 		if withContent {
 			columns, join = ", b.content_version, b.content", " JOIN blobs b ON b.hash = m.blob_hash"
 		}
-		rows, err := s.db.QueryContext(ctx, "SELECT "+messageColumns+", m.modseq"+columns+" FROM messages m"+join+
+		rows, err := s.find(ctx, len(part) == 1, "SELECT "+messageColumns+", m.modseq"+columns+" FROM messages m"+join+
 			" WHERE m.account_id = ? AND m.id IN ("+marks(len(part), "?")+")", append([]any{account}, values(part)...)...)
 		if err != nil {
 			return nil, err
@@ -52,7 +52,7 @@ func (s *Store) Emails(ctx context.Context, account uint64, ids []uint64, withCo
 		}); err != nil {
 			return nil, err
 		}
-		in, err := s.db.QueryContext(ctx, "SELECT message_id, mailbox_id FROM mailbox_messages WHERE message_id IN ("+marks(len(part), "?")+
+		in, err := s.find(ctx, len(part) == 1, "SELECT message_id, mailbox_id FROM mailbox_messages WHERE message_id IN ("+marks(len(part), "?")+
 			") ORDER BY message_id, mailbox_id", values(part)...)
 		if err != nil {
 			return nil, err

@@ -47,11 +47,54 @@ type Store struct {
 	mu sync.Mutex
 	// secrets are those of secret that were read, by their name.
 	secrets map[string][]byte
+	// statements are those of often, by their text.
+	statements map[string]*sql.Stmt
 }
 
 // New makes a store. Every change is signalled on hub after it is committed.
 func New(database *sql.DB, blobs blob.Store, hub *changes.Hub) *Store {
-	return &Store{db: database, blobs: blobs, hub: hub, secrets: map[string][]byte{}, now: func() time.Time { return time.Now().UTC() }}
+	return &Store{
+		db: database, blobs: blobs, hub: hub, now: func() time.Time { return time.Now().UTC() },
+		secrets: map[string][]byte{}, statements: map[string]*sql.Stmt{},
+	}
+}
+
+// often gives a query that comes all the time as a prepared statement. Every connection sends
+// its text to the database once, and after that only the values: the database does not read
+// the text again, which is a third of the work for a query that finds one row. Its text must
+// be one of a few, because the database keeps every one of them for every connection.
+func (s *Store) often(ctx context.Context, query string) (*sql.Stmt, error) {
+	s.mu.Lock()
+	statement := s.statements[query]
+	s.mu.Unlock()
+	if statement != nil {
+		return statement, nil
+	}
+	statement, err := s.db.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if other := s.statements[query]; other != nil {
+		// Somebody else was first.
+		statement.Close()
+		return other, nil
+	}
+	s.statements[query] = statement
+	return statement, nil
+}
+
+// find runs a query; often tells whether it is one for often.
+func (s *Store) find(ctx context.Context, often bool, query string, args ...any) (*sql.Rows, error) {
+	if !often {
+		return s.db.QueryContext(ctx, query, args...)
+	}
+	statement, err := s.often(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	return statement.QueryContext(ctx, args...)
 }
 
 // Check tells whether the store can accept a message now.

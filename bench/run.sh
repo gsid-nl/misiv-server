@@ -10,6 +10,8 @@
 #
 # MariaDB gets 1 GB to keep tables in, as a server would have; its default of 128 MB is for a
 # small computer. The others have all free memory for that: the files that Linux keeps there.
+# The server connects to it over a Unix socket, as after installing the package. With
+# BENCH_TCP=1 that is TCP, as with a database on another machine, only without the network.
 #
 # With BENCH_SEND=1 it measures sending instead: from a mail program that logs in, until the
 # message is at a server that throws it away (bench/sink). That needs the source of LessorMQ,
@@ -57,11 +59,14 @@ if [ "$WHAT" != misiv ]; then
   ADDR=127.0.0.1:2526
   delivered() { docker exec misiv-bench sh -c 'find /srv/mail -path "*/new/*" -type f | wc -l'; }
 else
-  docker run -d --name misiv-bench "${LIMITS[@]}" --network host -e MARIADB_ROOT_PASSWORD=bench -e MARIADB_DATABASE=misiv \
+  mkdir -m 777 "$TMP/mysqld"
+  docker run -d --name misiv-bench "${LIMITS[@]}" --network host -v "$TMP/mysqld:/run/mysqld" -e MARIADB_ROOT_PASSWORD=bench -e MARIADB_DATABASE=misiv \
     "${BENCH_MARIADB:-mariadb:11.8}" --port=33063 --bind-address=127.0.0.1 ${BENCH_MARIADB_ARGS---innodb-buffer-pool-size=1G} >/dev/null
   wait_for docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -e 'SELECT 1'
   ADDR=127.0.0.1:2526
-  export MISIV_DATABASE_URL=mysql://root:bench@127.0.0.1:33063/misiv MISIV_DATA_DIR=$TMP/data MISIV_HOSTNAME=mx.example.com
+  SOCKET="?socket=$TMP/mysqld/mysqld.sock"
+  [ -z "${BENCH_TCP:-}" ] || SOCKET=
+  export MISIV_DATABASE_URL=mysql://root:bench@127.0.0.1:33063/misiv$SOCKET MISIV_DATA_DIR=$TMP/data MISIV_HOSTNAME=mx.example.com
   export MISIV_SMTP_LISTEN=$ADDR MISIV_JMAP_LISTEN=127.0.0.1:8098 MISIV_ADMIN_LISTEN=127.0.0.1:8097 MISIV_HTTP_LISTEN=127.0.0.1:8099 MISIV_LOG_LEVEL=${BENCH_LOG_LEVEL:-info}
   export MISIV_SMTP_MAX_CONNECTIONS_PER_IP=1000
   export MISIV_IMAP_LISTEN=127.0.0.1:2143 MISIV_IMAP_TLS_LISTEN= MISIV_IMAP_MAX_CONNECTIONS_PER_IP=20000

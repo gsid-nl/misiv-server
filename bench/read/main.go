@@ -118,7 +118,7 @@ func main() {
 		fmt.Printf("%-44s %.0f/s\n", fmt.Sprintf("%s, %d clients:", name, clients), float64(clients*times)/time.Since(began).Seconds())
 	}
 	parallel("open the inbox", 8, 50, func(c client, _ int) { c.list(0) })
-	parallel("read a message", 8, 500, func(c client, _ int) { c.read(rand.IntN(*count)) })
+	parallel("read a message", 8, 5000, func(c client, _ int) { c.read(rand.IntN(*count)) })
 }
 
 type jmap struct {

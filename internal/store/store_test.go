@@ -882,3 +882,49 @@ func TestDeliverWhileMovingAndRemoving(t *testing.T) {
 		t.Error("nothing was removed or moved, so this tested only half")
 	}
 }
+
+// TestOften asks the same prepared queries from many goroutines, over connections that the
+// pool closes all the time.
+func TestOften(t *testing.T) {
+	f := newFixture(t)
+	f.db.SetMaxOpenConns(4)
+	f.db.SetMaxIdleConns(1)
+	id := f.add(f.account, f.put("Subject: one\r\n\r\nhello\r\n"), f.inbox)
+	now, err := f.State(f.ctx, f.account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 50 {
+				if state, err := f.State(f.ctx, f.account); err != nil || state != now {
+					t.Errorf("state: %v, %v, want %v", state, err, now)
+					return
+				}
+				list, err := f.MailboxMessages(f.ctx, f.account, f.inbox, uidset.Of(uidset.Range{First: 1, Last: 1}), false, WithContent, 10)
+				if err != nil || len(list) != 1 || list[0].ID != id {
+					t.Errorf("messages: %+v, %v", list, err)
+					return
+				}
+				emails, err := f.Emails(f.ctx, f.account, []uint64{id}, true)
+				if err != nil || len(emails) != 1 || !slices.Equal(emails[id].Mailboxes, []uint64{f.inbox}) {
+					t.Errorf("emails: %+v, %v", emails, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if len(f.statements) != 4 {
+		t.Errorf("%d prepared statements, want 4", len(f.statements))
+	}
+	// Another account, and one that is not there, with the same statements.
+	if _, err := f.State(f.ctx, f.account+1000); !errors.Is(err, ErrNotFound) {
+		t.Errorf("state of no account: %v", err)
+	}
+	other := f.addAccount("bob@example.com", 0)
+	if list, err := f.MailboxMessages(f.ctx, other, f.inbox, uidset.Of(uidset.Range{First: 1, Last: 1}), false, WithContent, 10); err != nil || len(list) != 0 {
+		t.Errorf("messages of somebody else: %+v, %v", list, err)
+	}
+}
