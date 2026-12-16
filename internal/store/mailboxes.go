@@ -59,8 +59,11 @@ type Mailbox struct {
 // NewMailbox is a mailbox to make.
 type NewMailbox struct {
 	Parent uint64
-	Name   string
-	Role   string
+	// Path has the names of mailboxes to make as well: the first one in Parent, every other one
+	// in the one before it, and this mailbox in the last.
+	Path []string
+	Name string
+	Role string
 	// SortOrder and NotSubscribed are as in Mailbox.
 	SortOrder     uint32
 	NotSubscribed bool
@@ -80,12 +83,20 @@ const MaxMailboxDepth = 20
 func (s *Store) AddMailbox(ctx context.Context, account uint64, m NewMailbox) (uint64, error) {
 	var id uint64
 	err := s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
-		err := checkParent(ctx, tx, account, 0, m.Parent)
-		if err != nil {
+		id = m.Parent
+		add := func(m NewMailbox) (err error) {
+			m.Parent = id
+			if err = checkParent(ctx, tx, account, 0, m.Parent); err == nil {
+				id, err = s.addMailbox(ctx, tx, account, modseq, m)
+			}
 			return err
 		}
-		id, err = s.addMailbox(ctx, tx, account, modseq, m)
-		return err
+		for _, name := range m.Path {
+			if err := add(NewMailbox{Name: name}); err != nil {
+				return err
+			}
+		}
+		return add(m)
 	})
 	return id, err
 }

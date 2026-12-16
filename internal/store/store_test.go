@@ -227,6 +227,35 @@ func TestMailboxes(t *testing.T) {
 	}
 }
 
+// TestMailboxPath makes mailboxes in each other in one change, or none of them.
+func TestMailboxPath(t *testing.T) {
+	f := newFixture(t)
+	_, before := f.usage(f.account)
+	id, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Path: []string{"a", "b"}, Name: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, after := f.usage(f.account); after != before+1 {
+		t.Errorf("%d changes", after-before)
+	}
+	if _, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Path: slices.Repeat([]string{"deep"}, MaxMailboxDepth+1), Name: "er"}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("too deep: %v", err)
+	}
+	list, err := f.Mailboxes(f.ctx, f.account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var path []string
+	for _, m := range slices.Backward(list) {
+		if m.ID == id {
+			path, id = append(path, m.Name), m.Parent
+		}
+	}
+	if !slices.Equal(path, []string{"c", "b", "a"}) || id != 0 || len(list) != len(defaultMailboxes)+3 {
+		t.Errorf("made %q in %d, of %d mailboxes", path, id, len(list))
+	}
+}
+
 func TestAddMessage(t *testing.T) {
 	f := newFixture(t)
 	archive := f.mailbox(f.account, RoleArchive)

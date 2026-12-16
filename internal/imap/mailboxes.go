@@ -303,18 +303,9 @@ func (c *conn) makePath(ctx context.Context, t tree, path, role string) (uint64,
 			break
 		}
 	}
-	for i, name := range names {
-		m := store.NewMailbox{Parent: parent, Name: name}
-		if i == len(names)-1 {
-			m.Role = role
-		}
-		id, err := c.Store.AddMailbox(ctx, c.user.Account, m)
-		if err != nil {
-			return 0, failure(err)
-		}
-		parent = id
-	}
-	return parent, nil
+	last := len(names) - 1
+	id, err := c.Store.AddMailbox(ctx, c.user.Account, store.NewMailbox{Parent: parent, Path: names[:last], Name: names[last], Role: role})
+	return id, failure(err)
 }
 
 func (c *conn) create(ctx context.Context, p *parser, _ string) (string, error) {
