@@ -68,7 +68,7 @@ func goodbye(code, text string) error { return &farewell{code, text} }
 type conn struct {
 	*server
 	raw net.Conn
-	// conn is raw, or the encryption on top of it.
+	// conn is raw, or the encryption and the compression on top of it.
 	conn      net.Conn
 	encrypted bool
 	ip        netip.Addr
@@ -448,6 +448,11 @@ func (c *conn) command(ctx context.Context, line string) error {
 			return err
 		}
 		return c.encrypt(ctx)
+	case "COMPRESS":
+		if err := c.flush(); err != nil {
+			return err
+		}
+		c.beginCompression()
 	}
 	return c.flushIfFull()
 }
@@ -484,6 +489,7 @@ func init() {
 		"LOGIN":        {beforeLogin, (*conn).login},
 		"AUTHENTICATE": {beforeLogin, (*conn).authenticate},
 		"ENABLE":       {afterLogin, (*conn).enable},
+		"COMPRESS":     {afterLogin, (*conn).compress},
 		"SELECT":       {afterLogin, (*conn).selectMailbox},
 		"EXAMINE":      {afterLogin, (*conn).examine},
 		"CREATE":       {afterLogin, (*conn).create},
