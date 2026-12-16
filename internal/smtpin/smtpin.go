@@ -11,8 +11,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/emersion/go-smtp"
-
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
@@ -50,5 +48,9 @@ func Serve(ctx context.Context, listener net.Listener, o Options) error {
 	return smtpserver.Serve(ctx, listener, smtpserver.Options{
 		Hostname: o.Hostname, MaxMessageBytes: o.MaxMessageBytes, MaxRecipients: maxRecipients, TLS: o.TLS, Log: o.Log,
 		MaxConnections: o.MaxConnections, MaxConnectionsPerIP: o.MaxConnectionsPerIP,
-	}, func(c *smtp.Conn) (smtp.Session, error) { return newSession(ctx, c, &o) })
+	}, func(c *smtpserver.Conn) smtpserver.Session {
+		return &session{
+			Options: &o, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP().AsSlice(), log: o.Log.With("ip", c.IP().String()),
+		}
+	})
 }

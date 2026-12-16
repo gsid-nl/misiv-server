@@ -239,12 +239,11 @@ func TestRefuseRecipient(t *testing.T) {
 	c.do("RSET", "250")
 	c.do("MAIL FROM:<> SIZE=100", "250")
 	c.do("RCPT TO:<full@example.com>", "452 4.2.2")
-	c.do("DATA", "502")
+	c.do("DATA", "554 5.5.1")
 	for range maxRefused - 4 {
 		c.do("RCPT TO:<bob@example.com>", "550 5.1.1")
 	}
 	c.do("RCPT TO:<bob@example.com>", "421 4.7.0")
-	c.do("RCPT TO:<ada@example.com>", "421 4.7.0")
 	if _, err := c.ReadLine(); !errors.Is(err, io.EOF) {
 		t.Errorf("the connection is not closed: %v", err)
 	}
@@ -382,7 +381,7 @@ func TestStop(t *testing.T) {
 	}
 	io.WriteString(c.raw, hello+".\r\n")
 	c.expect("250")
-	c.do("QUIT", "221")
+	c.expect("421 4.3.2")
 	select {
 	case err := <-f.stopped:
 		if err != nil {

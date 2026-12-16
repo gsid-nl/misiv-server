@@ -309,7 +309,7 @@ func TestParameters(t *testing.T) {
 	c.expect("250")
 	d := f.deliveries(1)[0]
 	if d.Flags != store.SMTPUTF8|store.EightBit|store.HeaderOnly || d.EnvelopeID != "abc+1" ||
-		d.Recipients[0].Notify != store.NotifySuccess|store.NotifyDelay || d.Recipients[0].Original != "RFC822;b@example.org" || d.Recipients[1].Notify != 0 {
+		d.Recipients[0].Notify != store.NotifySuccess|store.NotifyDelay || d.Recipients[0].Original != "rfc822;b@example.org" || d.Recipients[1].Notify != 0 {
 		t.Errorf("got %+v", d)
 	}
 	if !strings.Contains(d.Header, "with UTF8SMTPSA;") {

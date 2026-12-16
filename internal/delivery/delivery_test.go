@@ -17,14 +17,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
-
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
+	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -134,55 +133,76 @@ type received struct {
 
 type session struct {
 	r    *remote
-	conn *smtp.Conn
+	conn *smtpserver.Conn
 	received
 	count int
 }
 
 func (s *session) Reset() { s.received = received{} }
-func (s *session) Logout() error {
-	s.r.open.Add(-1)
-	return nil
-}
 
-func (s *session) Mail(from string, _ *smtp.MailOptions) error {
+func (s *session) Mail(from string, _ smtpserver.MailOptions) error {
 	s.from = from
 	return nil
 }
 
-func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
+func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	switch local, _, _ := strings.Cut(to, "@"); local {
 	case "unknown":
-		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "No such user here"}
+		return smtpserver.Reply(550, 5, 1, 1, "No such user here")
 	case "later":
-		return &smtp.SMTPError{Code: 450, EnhancedCode: smtp.EnhancedCode{4, 7, 1}, Message: "Try again later"}
+		return smtpserver.Reply(450, 4, 7, 1, "Try again later")
 	}
 	s.to = append(s.to, to)
 	return nil
 }
 
-func (s *session) Data(r io.Reader) error {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return err
+func (s *session) Data(content *smtpserver.Content) (string, error) {
+	var b strings.Builder
+	if err := content.CopyTo(&b); err != nil {
+		return "", err
 	}
 	if s.r.hold != nil {
 		<-s.r.hold
 	}
-	s.content = string(b)
+	s.content = b.String()
 	s.r.mu.Lock()
 	s.r.messages = append(s.r.messages, s.received)
 	s.r.mu.Unlock()
 	if s.count++; s.count == s.r.each {
-		time.AfterFunc(20*time.Millisecond, func() { s.conn.Close() })
+		s.conn.HangUp()
 	}
-	return nil
+	return "1", nil
 }
 
-type quiet struct{}
+// counted is a connection that tells when it closes.
+type counted struct {
+	net.Conn
+	closed func()
+}
 
-func (quiet) Printf(string, ...any) {}
-func (quiet) Println(...any)        {}
+func (c counted) Close() error {
+	c.closed()
+	return c.Conn.Close()
+}
+
+type counting struct {
+	net.Listener
+	r *remote
+}
+
+func (l counting) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.r.connections.Add(1)
+	for open := l.r.open.Add(1); ; {
+		if most := l.r.most.Load(); open <= most || l.r.most.CompareAndSwap(most, open) {
+			break
+		}
+	}
+	return counted{conn, sync.OnceFunc(func() { l.r.open.Add(-1) })}, nil
+}
 
 func newRemote(t *testing.T) *remote {
 	t.Helper()
@@ -191,18 +211,12 @@ func newRemote(t *testing.T) *remote {
 		t.Fatal(err)
 	}
 	r := &remote{address: listener.Addr().String()}
-	s := smtp.NewServer(smtp.BackendFunc(func(c *smtp.Conn) (smtp.Session, error) {
-		r.connections.Add(1)
-		for open := r.open.Add(1); ; {
-			if most := r.most.Load(); open <= most || r.most.CompareAndSwap(most, open) {
-				break
-			}
-		}
-		return &session{r: r, conn: c}, nil
-	}))
-	s.ErrorLog, s.Domain = quiet{}, "mx.example.org"
-	go s.Serve(listener)
-	t.Cleanup(func() { s.Close() })
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	go smtpserver.Serve(ctx, counting{listener, r}, smtpserver.Options{
+		Hostname: "mx.example.org", MaxMessageBytes: 1 << 30, MaxRecipients: 1000, Log: slog.New(slog.DiscardHandler),
+		MaxConnections: 1000, MaxConnectionsPerIP: 1000,
+	}, func(c *smtpserver.Conn) smtpserver.Session { return &session{r: r, conn: c} })
 	return r
 }
 

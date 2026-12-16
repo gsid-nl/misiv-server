@@ -615,8 +615,7 @@ func (p *newPart) write(ctx context.Context, w *bufio.Writer, open func(context.
 		// The standard allows no other encoding for a message.
 		writeField(w, field2("Content-Transfer-Encoding", "8bit"))
 		w.WriteString("\r\n")
-		_, err = io.Copy(w, message.NewNormalizer(blob))
-		return err
+		return message.Normalize(w, blob)
 	}
 	writeField(w, field2("Content-Transfer-Encoding", "base64"))
 	w.WriteString("\r\n")

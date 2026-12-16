@@ -745,7 +745,7 @@ func (c *call) readMessage(ctx context.Context, blobID string) (*blob.Spool, mes
 	}
 	defer file.Close()
 	spool := c.h.Spooler.New(c.h.MaxUploadBytes)
-	if _, err := io.Copy(spool, message.NewNormalizer(file)); err != nil {
+	if err := message.Normalize(spool, file); err != nil {
 		spool.Close()
 		return nil, nil, err
 	}

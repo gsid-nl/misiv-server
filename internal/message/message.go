@@ -112,92 +112,118 @@ func (h Header) Author() (string, error) {
 	return "", ErrAuthor
 }
 
-// NewNormalizer reads r with every line ending in CRLF: a bare LF becomes CRLF and a bare
-// CR a space. What is stored and sent on then has one reading, so nobody can hide a second
-// message in the first (SMTP smuggling).
-func NewNormalizer(r io.Reader) io.Reader {
-	return &normalizer{r: bufio.NewReaderSize(r, 32<<10)}
+// Normalizer passes a message on with every line ending in CRLF: a bare LF becomes CRLF and
+// a bare CR a space. What is stored and sent on then has one reading, so nobody can hide a
+// second message in the first (SMTP smuggling).
+type Normalizer struct {
+	w   io.Writer
+	out []byte
+	// cr: the last byte was a CR, and what comes after it decides what it becomes.
+	cr bool
 }
 
-type normalizer struct {
-	r  *bufio.Reader
-	lf bool // an LF is due, after the CR that was put before it
-}
+// normalizerBuffer is how much is written at once, at least.
+const normalizerBuffer = 16 << 10
 
-func (n *normalizer) Read(p []byte) (int, error) {
-	count := 0
-	for count < len(p) {
-		if n.lf {
-			p[count] = '\n'
-			count++
-			n.lf = false
-			continue
-		}
-		if n.r.Buffered() == 0 {
-			// Return what there is instead of waiting for more.
-			if count > 0 {
-				return count, nil
-			}
-			if _, err := n.r.Peek(1); err != nil {
-				return 0, err
-			}
-		}
-		// Most messages have nothing to change, and most of any message has not.
-		text, _ := n.r.Peek(min(n.r.Buffered(), len(p)-count))
-		if normal := normalLines(text); normal > 0 {
-			count += copy(p[count:], text[:normal])
-			n.r.Discard(normal)
-			continue
-		}
-		if i := bytes.IndexByte(text, '\r'); i >= 0 {
-			text = text[:i]
-		}
-		if i := bytes.IndexByte(text, '\n'); i >= 0 {
-			text = text[:i]
-		}
-		if len(text) > 0 {
-			count += copy(p[count:], text)
-			n.r.Discard(len(text))
-			continue
-		}
-		c, _ := n.r.ReadByte()
-		if c == '\n' {
-			c, n.lf = '\r', true
-		} else {
-			next, err := n.r.Peek(1)
-			if err != nil && !errors.Is(err, io.EOF) {
-				return count, err
-			}
-			if len(next) == 1 && next[0] == '\n' {
-				n.r.Discard(1)
-				n.lf = true
-			} else {
-				c = ' '
-			}
-		}
-		p[count] = c
-		count++
+// NewNormalizer makes a normalizer that writes to w. Call Flush after the last byte.
+func NewNormalizer(w io.Writer) *Normalizer { return &Normalizer{w: w} }
+
+// Normalize copies a whole message.
+func Normalize(w io.Writer, r io.Reader) error {
+	n := NewNormalizer(w)
+	if _, err := io.Copy(n, r); err != nil {
+		return err
 	}
-	return count, nil
+	return n.Flush()
 }
 
-// normalLines gives the length of the whole lines at the start of text, when CR and LF are
-// only together in all of them, and otherwise 0.
-func normalLines(text []byte) int {
-	length, lines := 0, 0
-	for {
-		i := bytes.IndexByte(text[length:], '\n')
-		if i < 0 {
+// Write takes the next part of the message. A line can go on in the part after it.
+func (n *Normalizer) Write(p []byte) (int, error) {
+	text := p
+	if n.cr && len(text) > 0 {
+		n.cr = false
+		if text[0] == '\n' {
+			n.out, text = append(n.out, "\r\n"...), text[1:]
+		} else {
+			n.out = append(n.out, ' ')
+		}
+	}
+	// Most messages have nothing to change, so what is right goes on in one piece:
+	// text[start:at].
+	start := 0
+	for at := 0; at < len(text); {
+		from, line := at, text[at:]
+		end := bytes.IndexByte(line, '\n')
+		if end >= 0 {
+			line = line[:end]
+		}
+		cr := bytes.IndexByte(line, '\r')
+		at += len(line)
+		if end >= 0 {
+			at++
+			if cr >= 0 && cr == len(line)-1 {
+				continue
+			}
+		} else if cr < 0 {
 			break
 		}
-		if i == 0 || text[length+i-1] != '\r' {
-			return 0
+		if err := n.put(text[start:from]); err != nil {
+			return 0, err
 		}
-		length += i + 1
-		lines++
+		n.repair(line, end >= 0)
+		start = at
 	}
-	if bytes.Count(text[:length], []byte{'\r'}) != lines {
-		return 0
+	if err := n.put(text[start:]); err != nil {
+		return 0, err
 	}
-	return length
+	return len(p), nil
+}
+
+// repair adds a line that is not as it should be. It comes without its LF, if it has one.
+func (n *Normalizer) repair(line []byte, ended bool) {
+	if i := len(line) - 1; i >= 0 && line[i] == '\r' {
+		line = line[:i]
+		n.cr = !ended
+	}
+	from := len(n.out)
+	n.out = append(n.out, line...)
+	for i, c := range n.out[from:] {
+		if c == '\r' {
+			n.out[from+i] = ' '
+		}
+	}
+	if ended {
+		n.out = append(n.out, "\r\n"...)
+	}
+}
+
+// put passes text on: at once when there is much of it, and otherwise together with more.
+func (n *Normalizer) put(text []byte) error {
+	if len(n.out) == 0 && len(text) >= normalizerBuffer {
+		_, err := n.w.Write(text)
+		return err
+	}
+	n.out = append(n.out, text...)
+	if len(n.out) < normalizerBuffer {
+		return nil
+	}
+	return n.write()
+}
+
+func (n *Normalizer) write() error {
+	_, err := n.w.Write(n.out)
+	n.out = n.out[:0]
+	return err
+}
+
+// Flush passes on what is left, at the end of the message.
+func (n *Normalizer) Flush() error {
+	if n.cr {
+		n.cr = false
+		n.out = append(n.out, ' ')
+	}
+	if len(n.out) == 0 {
+		return nil
+	}
+	return n.write()
 }

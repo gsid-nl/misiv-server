@@ -88,25 +88,25 @@ func TestNormalizer(t *testing.T) {
 		"a\n.\nMAIL FROM:<x@y>\r\n":       "a\r\n.\r\nMAIL FROM:<x@y>\r\n",
 		"a\rb\r\r\nc\r":                   "a b \r\nc ",
 		"\n\n\r\n":                        "\r\n\r\n\r\n",
-		strings.Repeat("x", 10000) + "\n": strings.Repeat("x", 10000) + "\r\n",
+		strings.Repeat("x", 50000) + "\n": strings.Repeat("x", 50000) + "\r\n",
 	} {
 		for name, r := range map[string]io.Reader{
 			"whole": strings.NewReader(in), "by byte": iotest.OneByteReader(strings.NewReader(in)),
 		} {
-			got, err := io.ReadAll(NewNormalizer(r))
-			if err != nil || string(got) != want {
-				t.Errorf("%.40q, %s: got %.40q, %v", in, name, got, err)
+			var got bytes.Buffer
+			if err := Normalize(&got, r); err != nil || got.String() != want {
+				t.Errorf("%.40q, %s: got %.40q, %v", in, name, got.String(), err)
 			}
 		}
 	}
 	broken := errors.New("connection reset")
 	r := io.MultiReader(strings.NewReader("half\r"), iotest.ErrReader(broken))
-	if _, err := io.ReadAll(NewNormalizer(r)); !errors.Is(err, broken) {
+	if err := Normalize(io.Discard, r); !errors.Is(err, broken) {
 		t.Errorf("a connection that breaks: %v", err)
 	}
 }
 
-// Read takes whole lines at once where it can. The result is what it is byte by byte.
+// Write takes many lines at once where it can. The result is what it is byte by byte.
 func TestNormalizerAgainstSimple(t *testing.T) {
 	random := rand.New(rand.NewPCG(1, 2))
 	for range 100_000 {
@@ -128,25 +128,20 @@ func TestNormalizerAgainstSimple(t *testing.T) {
 				want = append(want, c)
 			}
 		}
-		var r io.Reader = bytes.NewReader(in)
-		if random.IntN(2) == 0 {
-			r = iotest.HalfReader(r)
-		}
-		n := NewNormalizer(r)
-		var got []byte
-		for {
-			p := make([]byte, 1+random.IntN(20))
-			count, err := n.Read(p)
-			got = append(got, p[:count]...)
-			if err == io.EOF {
-				break
+		var got bytes.Buffer
+		n := NewNormalizer(&got)
+		for rest := in; len(rest) > 0; {
+			part := rest[:1+random.IntN(len(rest))]
+			if count, err := n.Write(part); err != nil || count != len(part) {
+				t.Fatal(count, err)
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			rest = rest[len(part):]
 		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("%q: got %q, want %q", in, got, want)
+		if err := n.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Bytes(), want) {
+			t.Fatalf("%q: got %q, want %q", in, got.Bytes(), want)
 		}
 	}
 }

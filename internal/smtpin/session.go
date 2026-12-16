@@ -16,8 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/emersion/go-smtp"
-
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
@@ -42,13 +40,12 @@ type recipient struct {
 	account uint64
 }
 
-// session is one connection, or the part of it after STARTTLS.
+// session is one connection.
 type session struct {
 	*Options
 	ctx  context.Context
-	conn *smtp.Conn
+	conn *smtpserver.Conn
 	ip   net.IP
-	tls  *tls.ConnectionState
 	log  *slog.Logger
 
 	refused int
@@ -60,37 +57,14 @@ type session struct {
 	recipients []recipient
 }
 
-func newSession(ctx context.Context, c *smtp.Conn, o *Options) (*session, error) {
-	s := &session{Options: o, ctx: context.WithoutCancel(ctx), conn: c}
-	if tcp, ok := c.Conn().RemoteAddr().(*net.TCPAddr); ok {
-		s.ip = tcp.IP
-	} else {
-		return nil, smtpserver.ErrTemporary
-	}
-	if state, ok := c.TLSConnectionState(); ok {
-		s.tls = &state
-	}
-	s.log = o.Log.With("ip", s.ip.String())
-	return s, nil
-}
-
 func (s *session) Reset() { s.from, s.size, s.utf8, s.recipients = "", 0, false, nil }
 
-func (s *session) Logout() error { return nil }
-
-func (s *session) Mail(from string, o *smtp.MailOptions) error {
-	s.Reset()
-	s.from = from
-	if o != nil {
-		s.size, s.utf8 = o.Size, o.UTF8
-	}
+func (s *session) Mail(from string, o smtpserver.MailOptions) error {
+	s.from, s.size, s.utf8 = from, o.Size, o.UTF8
 	return nil
 }
 
-func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
-	if s.refused >= maxRefused {
-		return errTooMany
-	}
+func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	ctx, cancel := context.WithTimeout(s.ctx, handleTimeout)
 	defer cancel()
 	account, err := s.find(ctx, to)
@@ -107,8 +81,6 @@ func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
 		s.refused++
 	}
 	if s.refused >= maxRefused {
-		// Close after the answer is out.
-		time.AfterFunc(2*time.Second, func() { s.conn.Close() })
 		return errTooMany
 	}
 	return err
@@ -137,15 +109,15 @@ func (s *session) find(ctx context.Context, to string) (uint64, error) {
 
 // Data takes the content. Only when it returns nil the server has answered for the message,
 // so everything is on the disk and in the database by then.
-func (s *session) Data(r io.Reader) error {
+func (s *session) Data(content *smtpserver.Content) (string, error) {
 	id := strings.ToLower(rand.Text()[:16])
 	to := make([]string, len(s.recipients))
 	for i, r := range s.recipients {
 		to[i] = r.address
 	}
-	log := s.log.With("id", id, "helo", s.conn.Hostname(), "from", s.from, "to", to)
+	log := s.log.With("id", id, "helo", s.conn.Helo(), "from", s.from, "to", to)
 
-	result, size, err := s.receive(r, id)
+	result, size, err := s.receive(content, id)
 	log = log.With("size", size)
 	if result != nil {
 		log = log.With("spf", result.SPF.Result, "dkim", dkimResults(result.DKIM), "dmarc", result.DMARC.Result, "arc", result.ARC.Result)
@@ -153,21 +125,21 @@ func (s *session) Data(r io.Reader) error {
 			log = log.With("arc_reason", result.ARC.Reason)
 		}
 	}
-	var answer *smtp.SMTPError
+	var answer *smtpserver.Answer
 	switch {
 	case err == nil:
 		log.Info("message received", "junk", result.DMARC.Action == mailauth.Quarantine)
-		return nil
+		return id, nil
 	case errors.As(err, &answer):
-		log.Info("message refused", "reason", answer.Message)
-		return answer
+		log.Info("message refused", "reason", answer.Text)
+		return "", answer
 	}
 	if smtpserver.BrokeOff(err) {
 		log.Info("the connection broke off in a message", "error", err)
 	} else {
 		log.Error("receiving a message failed", "error", err)
 	}
-	return smtpserver.ErrTemporary
+	return "", smtpserver.ErrTemporary
 }
 
 func dkimResults(list []mailauth.DKIM) []string {
@@ -178,11 +150,11 @@ func dkimResults(list []mailauth.DKIM) []string {
 	return results
 }
 
-func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, error) {
-	// A bare LF becomes two bytes, so the size can double; go-smtp watches the limit.
+func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Result, int64, error) {
+	// A bare LF becomes two bytes, so the size can double; the server watches the limit.
 	incoming := s.Spooler.New(2 * s.MaxMessageBytes)
 	defer incoming.Close()
-	if err := smtpserver.ReadContent(incoming, r); err != nil {
+	if err := content.CopyTo(incoming); err != nil {
 		return nil, incoming.Size(), err
 	}
 	size := incoming.Size()
@@ -205,7 +177,7 @@ func (s *session) receive(r io.Reader, id string) (*mailauth.Result, int64, erro
 		return nil, size, smtpserver.ErrAuthor
 	}
 	result, err := s.Checker.Check(ctx, mailauth.Message{
-		IP: s.ip, Helo: s.conn.Hostname(), MailFrom: s.from, Author: author,
+		IP: s.ip, Helo: s.conn.Helo(), MailFrom: s.from, Author: author,
 		Header: header, Content: incoming.Reader(), BodyStart: bodyStart,
 	})
 	if err != nil {
@@ -282,9 +254,9 @@ func (s *session) receivedField(id string, at time.Time) string {
 		protocol = "UTF8SMTP"
 	}
 	security := ""
-	if s.tls != nil {
+	if state := s.conn.TLS(); state != nil {
 		protocol += "S"
-		security = fmt.Sprintf("\r\n\t(%s %s)", tls.VersionName(s.tls.Version), tls.CipherSuiteName(s.tls.CipherSuite))
+		security = fmt.Sprintf("\r\n\t(%s %s)", tls.VersionName(state.Version), tls.CipherSuiteName(state.CipherSuite))
 	}
 	recipient := ""
 	// With more than one it would tell them about each other.
@@ -292,7 +264,7 @@ func (s *session) receivedField(id string, at time.Time) string {
 		recipient = "\r\n\tfor <" + s.recipients[0].address + ">"
 	}
 	return fmt.Sprintf("Received: from %s ([%s])%s\r\n\tby %s with %s id %s%s;\r\n\t%s\r\n",
-		cleanHelo(s.conn.Hostname()), ip, security, s.Hostname, protocol, id, recipient, at.Format("Mon, 02 Jan 2006 15:04:05 -0700"))
+		cleanHelo(s.conn.Helo()), ip, security, s.Hostname, protocol, id, recipient, at.Format("Mon, 02 Jan 2006 15:04:05 -0700"))
 }
 
 // cleanHelo keeps the name a server gave to what a name can have, so it cannot write

@@ -21,9 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-sasl"
-	"github.com/emersion/go-smtp"
-
+	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -103,46 +101,35 @@ func certificate(t *testing.T, name string, by *authority, age time.Duration) (*
 	return &authority{parsed, key}, chain
 }
 
-type backend struct{ smtp.Session }
+type session struct{ smtpserver.Session }
 
-func (backend) AuthMechanisms() []string { return []string{"PLAIN"} }
-
-func (backend) Auth(string) (sasl.Server, error) {
-	return sasl.NewPlainServer(func(_, user, password string) error {
-		if user != "u" || password != "p" {
-			return smtp.ErrAuthFailed
-		}
-		return nil
-	}), nil
+func (session) Login(user, password string) error {
+	if user != "u" || password != "p" {
+		return smtpserver.Reply(535, 5, 7, 8, "Wrong password")
+	}
+	return nil
 }
 
-func (backend) Reset()        {}
-func (backend) Logout() error { return nil }
+func (session) Reset() {}
 
-func (backend) Mail(string, *smtp.MailOptions) error { return nil }
+func (session) Mail(string, smtpserver.MailOptions) error { return nil }
 
-// mailServer is a server for one connection after the other; certificate can be nil.
+// mailServer starts a server; certificate can be nil.
 func mailServer(t *testing.T, certificate *tls.Certificate) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := smtp.NewServer(smtp.BackendFunc(func(*smtp.Conn) (smtp.Session, error) { return backend{}, nil }))
-	s.ErrorLog = quiet{}
-	s.Domain = "test"
+	o := smtpserver.Options{Hostname: "test", Log: slog.New(slog.DiscardHandler), MaxConnections: 100, MaxConnectionsPerIP: 100}
 	if certificate != nil {
-		s.TLSConfig = &tls.Config{Certificates: []tls.Certificate{*certificate}}
+		o.TLS = &tls.Config{Certificates: []tls.Certificate{*certificate}}
 	}
-	go s.Serve(listener)
-	t.Cleanup(func() { s.Close() })
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	go smtpserver.Serve(ctx, listener, o, func(*smtpserver.Conn) smtpserver.Session { return session{} })
 	return listener.Addr().String()
 }
-
-type quiet struct{}
-
-func (quiet) Printf(string, ...any) {}
-func (quiet) Println(...any)        {}
 
 // dial sends each address to one of the servers; all others do not answer.
 func dial(servers map[string]string) func(context.Context, string, string) (net.Conn, error) {
