@@ -89,6 +89,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_SENDMAIL_ACCOUNT` | | the account for the mail of the machine itself: it gets the mail for `root` and the other users, and programs that use the command `sendmail` send in its name. `sendmail` is this program under that name, as the package installs it; they meet at `/run/misiv-server/sendmail.sock`. Without this setting they cannot send |
 | `MISIV_RECIPIENTS_PER_HOUR` | `1000` | how many recipients one account can send to in an hour, for when somebody steals a password; `0` is no limit |
 | `MISIV_RELAY` | | a server that all outgoing mail goes through: `smtp://user:password@host:587`, or `smtps://`. Empty: straight to the servers of the recipients |
+| `MISIV_OUTGOING_ADDRESS` | | the address of this machine that mail for others comes from, for a machine with more than one: the name that DNS has for it must be that of the server. An IPv4 and an IPv6 address can both be there, with a comma between them; without one of a kind nothing goes over that. Empty: the system decides |
 | `MISIV_DELIVERIES_AT_ONCE` | `500` | how many deliveries are in hand at one time |
 | `MISIV_CONNECTIONS_PER_DESTINATION` | `20` | how many connections one other mail server gets at one time |
 | `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |

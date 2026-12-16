@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -63,6 +64,9 @@ type Config struct {
 	// Relay is the server all mail for others goes to: smtp://user:password@host:587, or
 	// smtps. Empty is to the servers of the recipients.
 	Relay string
+	// OutgoingAddresses are those of this server that mail for others comes from. Without any the
+	// system decides.
+	OutgoingAddresses []netip.Addr
 	// DeliveriesAtOnce is how many deliveries are in hand at one time, and
 	// ConnectionsPerDestination how many connections one other mail server gets.
 	DeliveriesAtOnce, ConnectionsPerDestination int
@@ -114,6 +118,7 @@ const (
 	lessorMQURL            = "MISIV_LESSORMQ_URL"
 	lessorMQKey            = "MISIV_LESSORMQ_KEY"
 	relay                  = "MISIV_RELAY"
+	outgoingAddress        = "MISIV_OUTGOING_ADDRESS"
 	deliveriesAtOnce       = "MISIV_DELIVERIES_AT_ONCE"
 	perDestination         = "MISIV_CONNECTIONS_PER_DESTINATION"
 	jmapListen             = "MISIV_JMAP_LISTEN"
@@ -152,6 +157,7 @@ var defaults = map[string]string{
 	lessorMQURL:            "",
 	lessorMQKey:            "",
 	relay:                  "",
+	outgoingAddress:        "",
 	deliveriesAtOnce:       "500",
 	perDestination:         "20",
 	jmapListen:             ":443",
@@ -286,6 +292,16 @@ func parse(values map[string]string) (Config, error) {
 	}
 	if (c.TLSCertificate == "") != (c.TLSKey == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", tlsCertificate, tlsKey)
+	}
+	for s := range strings.SplitSeq(values[outgoingAddress], ",") {
+		if s = strings.TrimSpace(s); s == "" {
+			continue
+		}
+		ip, err := netip.ParseAddr(s)
+		if err != nil || ip.IsUnspecified() || ip.Zone() != "" {
+			return c, fmt.Errorf("%s: %q is not an IP address", outgoingAddress, s)
+		}
+		c.OutgoingAddresses = append(c.OutgoingAddresses, ip.Unmap())
 	}
 	if c.ACME, err = directory(values[acme]); err != nil {
 		return c, err

@@ -40,6 +40,8 @@ type Connector struct {
 	Relay *Relay
 
 	sts sts
+	// from are the addresses of this server to connect from. Without any the system decides.
+	from []netip.Addr
 	// For tests.
 	dial  func(ctx context.Context, network, address string) (net.Conn, error)
 	roots *x509.CertPool
@@ -60,6 +62,41 @@ func New(hostname string, dns DNS, policies Policies, log *slog.Logger) *Connect
 		Hostname: hostname, DNS: dns, Log: log, dial: (&net.Dialer{Timeout: connectTimeout}).DialContext,
 		sts: sts{dns: dns, known: policies, fetch: fetchPolicy},
 	}
+}
+
+// SendFrom has all connections come from one of these addresses of this server. Others look whether
+// the name that DNS has for the address is the name of the server. For servers that only have
+// addresses of a kind that is not in the list there is no way out.
+func (c *Connector) SendFrom(addresses []netip.Addr) error {
+	for _, ip := range addresses {
+		// Better now than with every message.
+		listener, err := net.Listen("tcp", netip.AddrPortFrom(ip, 0).String())
+		if err != nil {
+			return fmt.Errorf("%s is not an address of this server: %w", ip, err)
+		}
+		listener.Close()
+	}
+	c.from = addresses
+	c.dial = func(ctx context.Context, network, address string) (conn net.Conn, err error) {
+		err = errors.New("this server has no address to send from")
+		for _, ip := range c.from {
+			kind := network + "6"
+			if ip.Is4() {
+				kind = network + "4"
+			}
+			dialer := net.Dialer{Timeout: connectTimeout, LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 0))}
+			if conn, err = dialer.DialContext(ctx, kind, address); err == nil {
+				break
+			}
+		}
+		return conn, err
+	}
+	return nil
+}
+
+// reaches tells whether this server has an address of the same kind.
+func (c *Connector) reaches(ip netip.Addr) bool {
+	return len(c.from) == 0 || slices.ContainsFunc(c.from, func(own netip.Addr) bool { return own.Is4() == ip.Is4() })
 }
 
 // Connection is a connection that is ready for messages.
@@ -199,6 +236,10 @@ func (c *Connector) host(ctx context.Context, host string, secure, verified bool
 	for _, ip := range addresses {
 		if !allowed(ip) {
 			last = fail(temporary("4.4.4", "The address %s of the mail server %s is not on the internet", ip, host))
+			continue
+		}
+		if !c.reaches(ip) {
+			last = fail(temporary("4.4.4", "This server cannot send from an address of the same kind as %s of the mail server %s", ip, host))
 			continue
 		}
 		if *tries++; *tries > maxTries {

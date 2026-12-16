@@ -5,6 +5,7 @@ package config
 
 import (
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +35,7 @@ MISIV_BLOCKLISTS=zen.spamhaus.org
 MISIV_DOMAIN_BLOCKLISTS=dbl.spamhaus.org,multi.surbl.org
 MISIV_HOSTNAME=mail.example.com
 MISIV_ACME=letsencrypt
+MISIV_OUTGOING_ADDRESS=192.0.2.5, 2001:db8::5
 `)
 	t.Setenv("MISIV_LOG_LEVEL", "debug")
 	c, err := Load(path)
@@ -51,6 +53,9 @@ MISIV_ACME=letsencrypt
 	}
 	if !slices.Equal(c.Blocklists, []string{"zen.spamhaus.org"}) || c.JunkBlocklists != nil || !slices.Equal(c.DomainBlocklists, []string{"dbl.spamhaus.org", "multi.surbl.org"}) {
 		t.Errorf("blocklists: %q, %q and %q", c.Blocklists, c.JunkBlocklists, c.DomainBlocklists)
+	}
+	if !slices.Equal(c.OutgoingAddresses, []netip.Addr{netip.MustParseAddr("192.0.2.5"), netip.MustParseAddr("2001:db8::5")}) {
+		t.Errorf("outgoing addresses: %v", c.OutgoingAddresses)
 	}
 	if c.ACME != certs.LetsEncrypt {
 		t.Errorf("authority: %q", c.ACME)
@@ -79,6 +84,8 @@ func TestLoadRefuses(t *testing.T) {
 		"authority":       {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=yes", "not letsencrypt or an https address"},
 		"message size":    {db + "MISIV_MAX_MESSAGE_MB=0", "not a number from 1 to 1024"},
 		"blocklist":       {db + "MISIV_JUNK_BLOCKLISTS=bl.example.com,no", "MISIV_JUNK_BLOCKLISTS"},
+		"a name":          {db + "MISIV_OUTGOING_ADDRESS=192.0.2.5,mail.example.com", "\"mail.example.com\" is not an IP address"},
+		"any address":     {db + "MISIV_OUTGOING_ADDRESS=0.0.0.0", "not an IP address"},
 		"log level":       {db + "MISIV_LOG_LEVEL=loud", "not debug, info, warn or error"},
 	} {
 		t.Run(name, func(t *testing.T) {

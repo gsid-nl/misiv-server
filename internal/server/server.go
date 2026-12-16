@@ -294,6 +294,11 @@ func startDelivery(s *Server) (func(context.Context) error, error) {
 			return nil, fmt.Errorf("MISIV_RELAY: %w", err)
 		}
 	}
+	if len(s.config.OutgoingAddresses) > 0 {
+		if err := connector.SendFrom(s.config.OutgoingAddresses); err != nil {
+			return nil, fmt.Errorf("MISIV_OUTGOING_ADDRESS: %w", err)
+		}
+	}
 	return func(ctx context.Context) error {
 		return delivery.Run(ctx, delivery.Options{
 			Hostname: s.config.Hostname, Store: s.Store, Queue: s.queue, Connector: connector, OneDestination: connector.Relay != nil, Direct: s.direct,

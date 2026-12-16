@@ -322,3 +322,34 @@ func TestRelay(t *testing.T) {
 		}
 	}
 }
+
+func TestSendFrom(t *testing.T) {
+	c := New("mx.example.com", fakeDNS{"example.org": {ips: []string{"2001:db8::1"}}}, memory{}, slog.New(slog.DiscardHandler))
+	if err := c.SendFrom([]netip.Addr{netip.MustParseAddr("192.0.2.5")}); err == nil || !strings.Contains(err.Error(), "192.0.2.5 is not an address of this server") {
+		t.Errorf("an address of somebody else: %v", err)
+	}
+	// All of 127.0.0.0/8 is this machine.
+	if err := c.SendFrom([]netip.Addr{netip.MustParseAddr("127.0.0.5")}); err != nil {
+		t.Skip(err)
+	}
+	if _, err := c.Connect(t.Context(), "example.org"); err == nil || !strings.Contains(err.Error(), "cannot send from an address of the same kind") {
+		t.Errorf("over IPv6: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	// The relay has a name, and its address can be of any kind.
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		conn, err := c.dial(t.Context(), "tcp", net.JoinHostPort(host, port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if got := conn.LocalAddr().(*net.TCPAddr).IP.String(); got != "127.0.0.5" {
+			t.Errorf("to %s it comes from %s", host, got)
+		}
+	}
+}
