@@ -76,7 +76,7 @@ var typeNames = []struct {
 	name string
 }{
 	{store.KindMessage, "Email"}, {store.KindMailbox, "Mailbox"}, {store.KindThread, "Thread"}, {store.KindDelivery, "EmailDelivery"},
-	{store.KindIdentity, "Identity"}, {store.KindSubmission, "EmailSubmission"},
+	{store.KindIdentity, "Identity"}, {store.KindSubmission, "EmailSubmission"}, {store.KindVacation, "VacationResponse"},
 }
 
 // changedTypes gives the names of kinds, as far as somebody wants to hear about them.

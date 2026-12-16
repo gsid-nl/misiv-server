@@ -20,6 +20,7 @@ const (
 	mailCapability = "urn:ietf:params:jmap:mail"
 	// submissionCapability is only there on a server that sends.
 	submissionCapability = "urn:ietf:params:jmap:submission"
+	vacationCapability   = "urn:ietf:params:jmap:vacationresponse"
 	// openpgpCapability is of this server: people can publish the OpenPGP keys of their addresses.
 	openpgpCapability = "https://misiv.dev/jmap/openpgp"
 	// vapidCapability has the key that push messages are signed with (RFC 9749).
@@ -43,7 +44,7 @@ func (h *Handler) has(capability string) bool {
 	switch capability {
 	case coreCapability, mailCapability, vapidCapability, openpgpCapability:
 		return true
-	case submissionCapability:
+	case submissionCapability, vacationCapability:
 		return h.Outbox != nil
 	}
 	return false
@@ -118,11 +119,13 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 		"eventSourceUrl":  base + "/jmap/events?types={types}&closeafter={closeafter}&ping={ping}",
 	}
 	if h.Outbox != nil {
-		session["capabilities"].(object)[submissionCapability] = object{}
-		session["accounts"].(object)[account].(object)["accountCapabilities"].(object)[submissionCapability] = object{
-			"maxDelayedSend": maxDelayedSend, "submissionExtensions": submissionExtensions,
+		ofAccount := session["accounts"].(object)[account].(object)["accountCapabilities"].(object)
+		ofAccount[submissionCapability] = object{"maxDelayedSend": maxDelayedSend, "submissionExtensions": submissionExtensions}
+		ofAccount[vacationCapability] = object{}
+		for _, capability := range []string{submissionCapability, vacationCapability} {
+			session["capabilities"].(object)[capability] = object{}
+			session["primaryAccounts"].(object)[capability] = account
 		}
-		session["primaryAccounts"].(object)[submissionCapability] = account
 	}
 	text, _ := json.Marshal(session) // it only has strings and numbers
 	sum := sha256.Sum256(text)

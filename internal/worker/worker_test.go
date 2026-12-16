@@ -55,7 +55,7 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopped := make(chan error, 1)
-	go func() { stopped <- Run(ctx, s, other, slog.New(slog.DiscardHandler)) }()
+	go func() { stopped <- Run(ctx, Options{Store: s, Filter: other, Log: slog.New(slog.DiscardHandler)}) }()
 
 	message := spooler.New(1 << 20)
 	defer message.Close()

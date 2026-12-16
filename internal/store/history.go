@@ -70,6 +70,8 @@ const (
 	// KindIdentity is as whom an account sends, and KindSubmission what it sent.
 	KindIdentity   Kind = "identity"
 	KindSubmission Kind = "submission"
+	// KindVacation is the answer of who is away. There is one, so it has no Changes.
+	KindVacation Kind = "vacation"
 	// KindDelivery changes when there is a new message. It has no Changes.
 	KindDelivery Kind = "delivery"
 
@@ -160,7 +162,7 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 	if now, err = s.State(ctx, account); err != nil || now.ModSeq <= since.ModSeq {
 		return now, nil, err
 	}
-	var message, mailbox, thread, delivery, identity, submission bool
+	var message, mailbox, thread, delivery, identity, submission, vacation bool
 	err = s.db.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ?),
 		EXISTS (SELECT 1 FROM mailboxes WHERE account_id = a.id AND GREATEST(modseq, counts_modseq) > ?)
@@ -170,13 +172,14 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 		EXISTS (SELECT 1 FROM identities WHERE account_id = a.id AND modseq > ?)
 			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'identity'),
 		EXISTS (SELECT 1 FROM submissions WHERE account_id = a.id AND modseq > ?)
-			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'submission')
-		FROM accounts a WHERE a.id = ?`, append(slices.Repeat([]any{since.ModSeq}, 10), account)...).
-		Scan(&message, &mailbox, &thread, &delivery, &identity, &submission)
+			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'submission'),
+		EXISTS (SELECT 1 FROM vacations WHERE account_id = a.id AND modseq > ?)
+		FROM accounts a WHERE a.id = ?`, append(slices.Repeat([]any{since.ModSeq}, 11), account)...).
+		Scan(&message, &mailbox, &thread, &delivery, &identity, &submission, &vacation)
 	for _, k := range []struct {
 		kind    Kind
 		changed bool
-	}{{KindMessage, message || thread}, {KindMailbox, mailbox}, {KindThread, thread || delivery}, {KindDelivery, delivery}, {KindIdentity, identity}, {KindSubmission, submission}} {
+	}{{KindMessage, message || thread}, {KindMailbox, mailbox}, {KindThread, thread || delivery}, {KindDelivery, delivery}, {KindIdentity, identity}, {KindSubmission, submission}, {KindVacation, vacation}} {
 		if k.changed {
 			kinds = append(kinds, k.kind)
 		}

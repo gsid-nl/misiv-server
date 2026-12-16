@@ -161,6 +161,11 @@ wherever the other server can, and insists on it, with a certificate that is rig
 server's domain asks for that with DANE or MTA-STS. DANE needs a resolver that checks DNSSEC. With
 JMAP a message can also wait up to 30 days, and be taken back until it goes.
 
+Somebody who is away can have an answer sent to who writes to them, from one date to another
+(`VacationResponse` in JMAP). The same person gets it once in 7 days. A message gets no answer when
+it has none of the addresses of the account in To or Cc, is spam, or comes from a list, a program or
+somebody who uses the name of another, and an answer never gets an answer.
+
 Spam is recognised in three ways, while the sender is still on the line:
 
 - Blocklists in DNS know the servers that send it. None is asked until you set `MISIV_BLOCKLISTS`,

@@ -5,17 +5,14 @@ package jmap
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"mime"
-	"mime/quotedprintable"
 	"slices"
 	"strings"
 	"time"
@@ -408,7 +405,7 @@ func (p headerProperty) parse(raw json.RawMessage) (string, error) {
 				return "", err
 			}
 			if g.Name != nil {
-				value = formatPhrase(*g.Name) + ": " + value + ";"
+				value = message.FormatPhrase(*g.Name) + ": " + value + ";"
 			}
 			all = append(all, value)
 		}
@@ -439,7 +436,7 @@ func (p headerProperty) parse(raw json.RawMessage) (string, error) {
 	}
 	switch p.form {
 	case "asText":
-		return " " + formatText(text), nil
+		return " " + message.FormatText(text), nil
 	case "asDate":
 		at, err := time.Parse(time.RFC3339, text)
 		if err != nil || at.Year() < 1900 || at.Year() > 9999 {
@@ -469,7 +466,7 @@ func formatAddresses(list []emailAddress) (string, error) {
 		}
 		out[i] = a.Email
 		if a.Name != nil && strings.TrimSpace(*a.Name) != "" {
-			out[i] = formatPhrase(*a.Name) + " <" + a.Email + ">"
+			out[i] = message.FormatPhrase(*a.Name) + " <" + a.Email + ">"
 		}
 	}
 	return strings.Join(out, ", "), nil
@@ -486,93 +483,13 @@ func formatMessageIDs(ids []string) (string, error) {
 	return strings.Join(out, " "), nil
 }
 
-func isPlain(s string) bool {
-	return !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r > '~' }) && !strings.Contains(s, "=?")
-}
-
-// formatPhrase writes a name: as it is, in quotes, or in encoded words.
-func formatPhrase(s string) string {
-	s = strings.TrimSpace(s)
-	if !isPlain(s) || len(s) > 500 {
-		return encodeWords(s)
-	}
-	if strings.ContainsAny(s, `()<>[]:;@\,."`) {
-		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
-	}
-	return s
-}
-
-// formatText writes a text such as a subject.
-func formatText(s string) string {
-	long := slices.ContainsFunc(strings.Split(s, " "), func(word string) bool { return len(word) > 500 })
-	if isPlain(s) && !long {
-		return s
-	}
-	return encodeWords(s)
-}
-
-// encodeWords writes a text as encoded words (RFC 2047). They can have 75 characters; with a
-// few less the name of the field fits on the line too.
-func encodeWords(s string) string {
-	const start, most = "=?utf-8?q?", 64 - len("=?utf-8?q??=")
-	var words []string
-	var word strings.Builder
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			r = ' '
-		}
-		var piece string
-		switch {
-		case r == ' ':
-			piece = "_"
-		case r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("!*+-/", r)):
-			piece = string(r)
-		default:
-			for _, b := range []byte(string(r)) {
-				piece += fmt.Sprintf("=%02X", b)
-			}
-		}
-		if word.Len()+len(piece) > most {
-			words = append(words, start+word.String()+"?=")
-			word.Reset()
-		}
-		word.WriteString(piece)
-	}
-	return strings.Join(append(words, start+word.String()+"?="), " ")
-}
-
-// writeField writes a field, folded where it has a space so lines stay short. A value that
-// has line breaks is written as it is.
-func writeField(w *bufio.Writer, f field) {
-	w.WriteString(f.name + ":")
-	if strings.Contains(f.value, "\r\n") {
-		w.WriteString(f.value + "\r\n")
-		return
-	}
-	length, empty := len(f.name)+1, true
-	for i, word := range strings.Split(f.value, " ") {
-		if i > 0 {
-			if !empty && word != "" && length+1+len(word) > 76 {
-				w.WriteString("\r\n")
-				length = 0
-			}
-			w.WriteByte(' ')
-			length++
-		}
-		w.WriteString(word)
-		length += len(word)
-		empty = empty && word == ""
-	}
-	w.WriteString("\r\n")
-}
-
 // write makes the message.
 func (e *newEmail) write(ctx context.Context, to io.Writer, open func(context.Context, blobRef) (*content, error)) error {
 	w := bufio.NewWriterSize(to, 64<<10)
 	for _, f := range e.fields {
-		writeField(w, f)
+		message.WriteField(w, f.name, f.value)
 	}
-	writeField(w, field{"MIME-Version", " 1.0"})
+	message.WriteField(w, "MIME-Version", " 1.0")
 	if err := e.body.write(ctx, w, open); err != nil {
 		return err
 	}
@@ -584,9 +501,9 @@ func (p *newPart) write(ctx context.Context, w *bufio.Writer, open func(context.
 	if p.parts != nil {
 		params = map[string]string{"boundary": "misiv-" + strings.ToLower(rand.Text())}
 	}
-	writeField(w, field2("Content-Type", mime.FormatMediaType(p.mediaType, params)))
+	message.WriteField(w, "Content-Type", " "+mime.FormatMediaType(p.mediaType, params))
 	for _, f := range p.fields {
-		writeField(w, f)
+		message.WriteField(w, f.name, f.value)
 	}
 	if p.parts != nil {
 		w.WriteString("\r\n")
@@ -601,7 +518,7 @@ func (p *newPart) write(ctx context.Context, w *bufio.Writer, open func(context.
 		return err
 	}
 	if p.blob == nil {
-		return writeText(w, p.text)
+		return message.WriteText(w, p.text)
 	}
 	blob, err := open(ctx, *p.blob)
 	if err != nil {
@@ -613,72 +530,11 @@ func (p *newPart) write(ctx context.Context, w *bufio.Writer, open func(context.
 	defer blob.Close()
 	if p.mediaType == "message/rfc822" {
 		// The standard allows no other encoding for a message.
-		writeField(w, field2("Content-Transfer-Encoding", "8bit"))
+		message.WriteField(w, "Content-Transfer-Encoding", " 8bit")
 		w.WriteString("\r\n")
 		return message.Normalize(w, blob)
 	}
-	writeField(w, field2("Content-Transfer-Encoding", "base64"))
+	message.WriteField(w, "Content-Transfer-Encoding", " base64")
 	w.WriteString("\r\n")
-	return writeBase64(w, blob)
-}
-
-// writeText writes a text in the encoding that is the easiest to read.
-func writeText(w *bufio.Writer, text string) error {
-	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
-	plain, others := true, 0
-	for line := range strings.Lines(text) {
-		plain = plain && len(line) < 900 && !strings.HasPrefix(line, "From ")
-	}
-	for i := range len(text) {
-		if c := text[i]; c >= 128 || c < ' ' && c != '\n' && c != '\t' {
-			others++
-		}
-	}
-	text = strings.ReplaceAll(text, "\n", "\r\n")
-	switch {
-	case plain && others == 0:
-		writeField(w, field2("Content-Transfer-Encoding", "7bit"))
-		w.WriteString("\r\n")
-		_, err := w.WriteString(text)
-		return err
-	case others > len(text)/4:
-		writeField(w, field2("Content-Transfer-Encoding", "base64"))
-		w.WriteString("\r\n")
-		return writeBase64(w, strings.NewReader(text))
-	}
-	writeField(w, field2("Content-Transfer-Encoding", "quoted-printable"))
-	var encoded strings.Builder
-	encoded.WriteString("\r\n")
-	q := quotedprintable.NewWriter(&encoded)
-	if _, err := q.Write([]byte(text)); err != nil {
-		return err
-	}
-	if err := q.Close(); err != nil {
-		return err
-	}
-	// Some servers put a > before a line that starts with From, which breaks the signature.
-	_, err := w.WriteString(strings.ReplaceAll(encoded.String(), "\r\nFrom ", "\r\n=46rom "))
-	return err
-}
-
-func writeBase64(w *bufio.Writer, r io.Reader) error {
-	in := bufio.NewReaderSize(r, 64<<10)
-	raw := make([]byte, 57)
-	line := bytes.Repeat([]byte("\r\n"), 39) // 76 characters and a line break
-	for {
-		n, err := io.ReadFull(in, raw)
-		if n == len(raw) {
-			base64.StdEncoding.Encode(line, raw)
-			line[76], line[77] = '\r', '\n'
-			if _, err := w.Write(line); err != nil {
-				return err
-			}
-			continue
-		}
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return err
-		}
-		_, err = w.WriteString(base64.StdEncoding.EncodeToString(raw[:n]))
-		return err
-	}
+	return message.WriteBase64(w, blob)
 }

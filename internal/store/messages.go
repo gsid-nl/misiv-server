@@ -338,6 +338,12 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 				return fmt.Errorf("account %d: %w", account, err)
 			}
 		}
+		if role == RoleInbox {
+			away := slices.DeleteFunc(slices.Clone(to.Away), func(account uint64) bool { return roleOf(account) != RoleInbox })
+			if err := addMessagesWhileAway(ctx, tx, away, message.ref.ID); err != nil {
+				return err
+			}
+		}
 		for _, f := range forwards {
 			_, more, err := s.addOutgoingRows(ctx, tx, f, message.ref)
 			if err != nil {

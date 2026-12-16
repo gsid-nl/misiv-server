@@ -61,6 +61,9 @@ func init() {
 		"EmailSubmission/query":        {submissionCapability, submissionQuery},
 		"EmailSubmission/queryChanges": {submissionCapability, noQueryChanges},
 		"EmailSubmission/set":          {submissionCapability, submissionSet},
+
+		"VacationResponse/get": {vacationCapability, vacationGet},
+		"VacationResponse/set": {vacationCapability, vacationSet},
 	}
 }
 

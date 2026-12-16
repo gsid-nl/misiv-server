@@ -286,6 +286,27 @@ func TestDMARC(t *testing.T) {
 	}
 }
 
+// Who is away answers what comes from the sender it has, and not what somebody else wrote in the
+// name of that one.
+func TestAway(t *testing.T) {
+	f := newFixture(t, nil)
+	if err := f.store.SetVacation(context.Background(), f.ada, store.Vacation{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	c := f.connect()
+	for i, test := range []struct {
+		spf  string
+		want int
+	}{{"v=spf1 ip4:127.0.0.1 -all", 1}, {"v=spf1 -all", 1}, {"v=spf1 ~all", 1}, {"v=spf1 ?all", 2}, {"", 3}} {
+		f.dns["example.org"] = []string{test.spf}
+		c.send(hello, "250", "ada@example.com", "grace@example.com")
+		var n int
+		if err := f.db.QueryRow("SELECT COUNT(*) FROM vacation_messages WHERE account_id = ?", f.ada).Scan(&n); err != nil || n != test.want {
+			t.Errorf("%d: with %q there are %d messages to answer, want %d: %v", i, test.spf, n, test.want, err)
+		}
+	}
+}
+
 // Programs do not agree on what ends a message when its lines end in a bare LF. A second
 // message hidden behind such an end must stay text of the first (SMTP smuggling).
 func TestSmuggling(t *testing.T) {

@@ -369,9 +369,9 @@ func (p *parser) leaf(part *Part) delimiter {
 }
 
 func (c *Content) readHeader(h Header) {
-	c.MessageID = h.messageIDs("Message-ID")
-	c.InReplyTo = h.messageIDs("In-Reply-To")
-	c.References = h.messageIDs("References")
+	c.MessageID = h.MessageIDs("Message-ID")
+	c.InReplyTo = h.MessageIDs("In-Reply-To")
+	c.References = h.MessageIDs("References")
 	if f, ok := h.last("Subject"); ok {
 		subject := DecodeWords(f.Value())
 		c.Subject = &subject
@@ -423,7 +423,7 @@ func (p *Part) readHeader(h Header, fallback string) {
 		value, _ := parseParams(f.Value())
 		p.Encoding = strings.ToLower(value)
 	}
-	if ids := h.messageIDs("Content-ID"); len(ids) > 0 {
+	if ids := h.MessageIDs("Content-ID"); len(ids) > 0 {
 		p.ID = ids[0]
 	}
 	if f, ok := h.last("Content-Description"); ok {
@@ -454,7 +454,8 @@ func (h Header) last(name string) (Field, bool) {
 	return Field{}, false
 }
 
-func (h Header) messageIDs(name string) []string {
+// MessageIDs gives the IDs in the last field with a name, without < and >.
+func (h Header) MessageIDs(name string) []string {
 	f, ok := h.last(name)
 	if !ok {
 		return nil

@@ -30,6 +30,8 @@ type Route struct {
 	Accounts []uint64
 	// Filtered are those of them whose own spam filter looks at it.
 	Filtered []uint64
+	// Away are those of them that can have an answer for who writes to them.
+	Away     []uint64
 	Forwards []Forward
 	// Skipped says which destinations get nothing, and why. Others do get it.
 	Skipped []error
@@ -53,6 +55,11 @@ func (r *Route) Add(other Route) {
 	for _, account := range other.Filtered {
 		if !slices.Contains(r.Filtered, account) {
 			r.Filtered = append(r.Filtered, account)
+		}
+	}
+	for _, account := range other.Away {
+		if !slices.Contains(r.Away, account) {
+			r.Away = append(r.Away, account)
 		}
 	}
 	for _, f := range other.Forwards {
@@ -135,6 +142,9 @@ func (r *router) add(ctx context.Context, a address.Address) error {
 			if found.filters {
 				r.route.Filtered = append(r.route.Filtered, account)
 			}
+			if found.away {
+				r.route.Away = append(r.route.Away, account)
+			}
 		}
 	}
 	for _, f := range found.forwards {
@@ -175,7 +185,9 @@ type found struct {
 	used, quota sql.NullInt64
 	keep        bool
 	// filters: the account has a spam filter that learned enough.
-	filters  bool
+	filters bool
+	// away: it has an answer for who writes to it.
+	away     bool
 	forwards []destination
 }
 
@@ -196,12 +208,12 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 	var local sql.NullString
 	var forwards bool
 	var f found
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
 		LEFT JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).
-		Scan(&domain, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters)
+		Scan(&domain, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away)
 	if errors.Is(err, sql.ErrNoRows) {
 		return found{}, ErrNoDomain
 	}

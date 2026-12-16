@@ -259,7 +259,7 @@ func TestImportAndParse(t *testing.T) {
 	inner := strings.ReplaceAll(fullMessage, "\n", "\r\n")
 	var encoded bytes.Buffer
 	w := bufio.NewWriter(&encoded)
-	writeBase64(w, strings.NewReader(inner))
+	message.WriteBase64(w, strings.NewReader(inner))
 	w.Flush()
 	f.deliver("Subject: forwarded\nContent-Type: multipart/mixed; boundary=f\n\n--f\nContent-Type: message/rfc822\n\n" + fullMessage +
 		"\n--f\nContent-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\n" + strings.ReplaceAll(encoded.String(), "\r\n", "\n") + "\n--f--\n")
@@ -321,7 +321,7 @@ func TestHeaderRoundTrip(t *testing.T) {
 			}
 			var b bytes.Buffer
 			w := bufio.NewWriter(&b)
-			writeField(w, fields[0])
+			message.WriteField(w, fields[0].name, fields[0].value)
 			w.Flush()
 			for line := range strings.Lines(b.String()) {
 				if len(line) > 600 || strings.TrimSpace(line) == "" && text != "" {

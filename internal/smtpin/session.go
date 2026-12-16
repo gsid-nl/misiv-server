@@ -243,6 +243,9 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if err := s.keepSpam(&route); err != nil {
 		return &result, size, err
 	}
+	if forgedSender(result) {
+		route.Away = nil
+	}
 	role := store.RoleInbox
 	if len(s.junk) > 0 {
 		role = store.RoleJunk
@@ -303,14 +306,19 @@ func (s *session) forward(ctx context.Context, list []store.Forward, incoming *b
 		return nil, err
 	}
 	notify := store.NotifyFailure
-	if result.SPF.Result == spf.Fail || result.SPF.Result == spf.SoftFail {
-		// Somebody else wrote this in the name of the sender, who must not get the bounces.
+	if forgedSender(result) {
 		notify = 0
 	}
 	return s.Outbox.Forward(ctx, outbox.Incoming{
 		Header: header, Body: body, Offset: int64(len(s.returnPath())), Sender: s.from, Flags: flags, Notify: notify,
 		Checked: true, Results: result.Results(), Chain: result.ARC,
 	}, list)
+}
+
+// forgedSender tells whether somebody else wrote a message in the name of the sender, who must get
+// no bounces of it, and no answers to it.
+func forgedSender(result mailauth.Result) bool {
+	return result.SPF.Result == spf.Fail || result.SPF.Result == spf.SoftFail
 }
 
 // returnPath is the first line of a message as it is stored.

@@ -16,6 +16,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/group"
+	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -39,10 +40,22 @@ const (
 	tellFor = 24 * time.Hour
 )
 
+// Options are what Run needs.
+type Options struct {
+	Store *store.Store
+	// Filter is a spam filter besides this server, which hears what people say is spam, or nil.
+	Filter *filter.Client
+	// Outbox and Spooler are for the answers of people who are away. Without an Outbox there are
+	// none.
+	Outbox  *outbox.Outbox
+	Spooler *blob.Spooler
+	Log     *slog.Logger
+}
+
 // Run works until the context is done. A job that fails or crashes is logged and tried again later:
-// the server goes on receiving mail without it. other is a spam filter besides this server,
-// which hears what people say is spam, or nil.
-func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Logger) error {
+// the server goes on receiving mail without it.
+func Run(ctx context.Context, o Options) error {
+	s, other, log := o.Store, o.Filter, o.Log
 	var jobs errgroup.Group
 	jobs.Go(func() error {
 		// A message that is only here to be sent is gone within seconds. It is not worth a file,
@@ -87,12 +100,21 @@ func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Lo
 	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			_, err := s.RemoveOldOutgoing(ctx, time.Now().Add(-keepOutgoing))
-			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx))
+			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldAnswers(ctx))
 		}, func(err error) {
 			log.Error("removing what is known of old outgoing mail failed", "error", err)
 		})
 		return nil
 	})
+	if o.Outbox != nil {
+		jobs.Go(func() error {
+			a := answerer{s, o.Outbox, o.Spooler, log}
+			repeat(ctx, answerPause, time.Minute, func() error { return a.run(ctx) }, func(err error) {
+				log.Error("answering for somebody who is away failed", "error", err)
+			})
+			return nil
+		})
+	}
 	jobs.Go(func() error {
 		// All of them in a bit more than a day. A server that restarts often gets to every part
 		// as well, because it starts with another one.

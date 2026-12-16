@@ -182,7 +182,9 @@ func startWorker(s *Server) (func(context.Context) error, error) {
 	pusher := jmap.Pusher{Store: s.Store, Client: webpush.New(options), Log: s.log.With("role", "worker")}
 	return func(ctx context.Context) error {
 		group, ctx := errgroup.WithContext(ctx)
-		group.Go(func() error { return worker.Run(ctx, s.Store, other, s.log) })
+		group.Go(func() error {
+			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Log: s.log})
+		})
 		group.Go(func() error { return pusher.Run(ctx) })
 		return group.Wait()
 	}, nil
