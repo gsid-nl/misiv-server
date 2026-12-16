@@ -53,6 +53,7 @@ type session struct {
 	log  *slog.Logger
 
 	refused int
+	sender  sender
 
 	// The message that is coming in.
 	from       string
@@ -61,10 +62,16 @@ type session struct {
 	recipients []recipient
 	// forwarded says which address forwards it to where, for the log.
 	forwarded []string
+	// junk is why it is spam, for everybody: none is that it is not. verdict is what the other
+	// filter said, and junkHere the recipients whose own filter takes it for spam.
+	junk     []string
+	verdict  string
+	junkHere []string
 }
 
 func (s *session) Reset() {
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
+	s.junk, s.verdict, s.junkHere = nil, "", nil
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -75,7 +82,11 @@ func (s *session) Mail(from string, o smtpserver.MailOptions) error {
 func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	ctx, cancel := context.WithTimeout(s.ctx, handleTimeout)
 	defer cancel()
-	route, err := s.find(ctx, to)
+	var route store.Route
+	err := s.blocked()
+	if err == nil {
+		route, err = s.find(ctx, to)
+	}
 	if err == nil {
 		s.recipients = append(s.recipients, recipient{address: to, route: route})
 		return nil
@@ -143,13 +154,22 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 			log = log.With("arc_reason", result.ARC.Reason)
 		}
 	}
+	if s.verdict != "" {
+		log = log.With("filter", s.verdict)
+	}
 	var answer *smtpserver.Answer
 	switch {
 	case err == nil:
 		if len(s.forwarded) > 0 {
 			log = log.With("forwarded", s.forwarded)
 		}
-		log.Info("message received", "junk", result.DMARC.Action == mailauth.Quarantine)
+		if len(s.junk) > 0 {
+			log = log.With("junk", s.junk)
+		}
+		if len(s.junkHere) > 0 {
+			log = log.With("own_filter", s.junkHere)
+		}
+		log.Info("message received")
 		return id, nil
 	case errors.As(err, &answer):
 		log.Info("message refused", "reason", answer.Text)
@@ -211,13 +231,20 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if err != nil {
 		return nil, size, err
 	}
-	role := store.RoleInbox
 	switch result.DMARC.Action {
 	case mailauth.Reject:
 		return &result, size, errDMARC
 	case mailauth.Defer:
 		return &result, size, errDMARCLater
-	case mailauth.Quarantine:
+	}
+	if err := s.judge(ctx, id, incoming, result); err != nil {
+		return &result, size, err
+	}
+	if err := s.keepSpam(&route); err != nil {
+		return &result, size, err
+	}
+	role := store.RoleInbox
+	if len(s.junk) > 0 {
 		role = store.RoleJunk
 	}
 
@@ -232,9 +259,18 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	}); err != nil {
 		return &result, size, err
 	}
-	due, err := s.Store.Deliver(ctx, route.Accounts, role, stored, received, forwards)
-	if len(due) > 0 {
-		s.Outbox.Publish(due)
+	arrival, err := s.Store.Deliver(ctx, route, role, stored, received, forwards)
+	if len(arrival.Due) > 0 {
+		s.Outbox.Publish(arrival.Due)
+	}
+	s.junkHere = s.junkFor(arrival.Junk)
+	for _, f := range route.Forwards {
+		if _, junk := arrival.Junk[f.Account]; junk {
+			continue
+		}
+		for _, to := range f.To {
+			s.forwarded = append(s.forwarded, f.Address.String()+" to "+to.String())
+		}
 	}
 	return &result, size, err
 }
@@ -260,11 +296,6 @@ func (s *session) route(header message.Header) (store.Route, error) {
 func (s *session) forward(ctx context.Context, list []store.Forward, incoming *blob.Spool, header message.Header, bodyStart int64, result mailauth.Result) ([]store.NewOutgoing, error) {
 	if len(list) == 0 {
 		return nil, nil
-	}
-	for _, f := range list {
-		for _, to := range f.To {
-			s.forwarded = append(s.forwarded, f.Address.String()+" to "+to.String())
-		}
 	}
 	body := func() io.Reader { return io.NewSectionReader(incoming.Reader(), bodyStart, incoming.Size()-bodyStart) }
 	flags, err := outbox.Contents(header, body(), s.utf8)

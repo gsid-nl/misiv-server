@@ -9,9 +9,12 @@ import (
 	"crypto/tls"
 	"log/slog"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/blocklist"
+	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
@@ -39,6 +42,11 @@ type Options struct {
 	Store   *store.Store
 	Spooler *blob.Spooler
 	Checker *mailauth.Checker
+	// Listed asks blocklists about the address of a server. It is nil without any.
+	Listed func(context.Context, netip.Addr) []blocklist.Listing
+	// Filter is another program that looks at every message, or nil. Then DNS is needed as well.
+	Filter *filter.Client
+	DNS    mailauth.Resolver
 	// Outbox takes what addresses here forward to other servers. It is nil on a server that
 	// does not send mail.
 	Outbox *outbox.Outbox
@@ -53,8 +61,10 @@ func Serve(ctx context.Context, listener net.Listener, o Options) error {
 		Hostname: o.Hostname, MaxMessageBytes: o.MaxMessageBytes, MaxRecipients: maxRecipients, TLS: o.TLS, Log: o.Log,
 		MaxConnections: o.MaxConnections, MaxConnectionsPerIP: o.MaxConnectionsPerIP,
 	}, func(c *smtpserver.Conn) smtpserver.Session {
-		return &session{
+		s := &session{
 			Options: &o, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP(), log: o.Log.With("ip", c.IP().String()),
 		}
+		s.look()
+		return s
 	})
 }

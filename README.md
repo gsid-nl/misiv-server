@@ -5,7 +5,8 @@ An open source mail server: SMTP, IMAP and JMAP in one Go program.
 Status: early development. It receives mail for its own domains and stores it, after checking
 SPF, DKIM, DMARC and ARC. Mail programs read and file it over IMAP, and send through it (SMTP on
 ports 465 and 587). A JMAP client can do all of that too. Both see at once what is new. Addresses
-can forward their mail to other servers. It has no spam filter yet.
+can forward their mail to other servers. Every account has a spam filter that learns from what
+is moved to Junk.
 
 ## Why
 
@@ -79,6 +80,9 @@ go run ./cmd/misiv-server serve
 | `MISIV_CONNECTIONS_PER_DESTINATION` | `20` | how many connections one other mail server gets at one time |
 | `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |
 | `MISIV_TRUSTED_ARC_SEALERS` | | domains of forwarders to believe, such as `google.com`, separated by commas: a message that fails DMARC because they forwarded it is accepted when they say it passed before (ARC) |
+| `MISIV_BLOCKLISTS` | | blocklists in DNS, such as `zen.spamhaus.org`, separated by commas: mail from a server on one of them is refused |
+| `MISIV_JUNK_BLOCKLISTS` | | the same, but the mail is accepted and goes to Junk |
+| `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
 | `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `submission`, `jmap`, `imap`, `delivery`, `worker`) |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
@@ -117,6 +121,25 @@ then every two hours; after five days, or at a refusal, the sender gets a report
 wherever the other server can, and insists on it, with a certificate that is right, when that
 server's domain asks for that with DANE or MTA-STS. DANE needs a resolver that checks DNSSEC. With
 JMAP a message can also wait up to 30 days, and be taken back until it goes.
+
+Spam is recognised in three ways, while the sender is still on the line:
+
+- Blocklists in DNS know the servers that send it. None is asked until you set `MISIV_BLOCKLISTS`,
+  because most lists have rules for who may use them. Spamhaus, for one, only answers when the
+  server has a DNS resolver of its own, and asks money of larger users.
+- Every account has a filter of its own, which learns when somebody moves a message to Junk or
+  back, in any mail program. People do not tell it what is right, so it takes mail that was read
+  and stayed where it was as examples of that. It starts to work once ten messages were moved to
+  Junk, and what it takes for spam goes there too. `go run ./bench/spam` measures it on a collection
+  of mail. Of the one of SpamAssassin it finds 91% of the spam once it has seen 700 spam and 1400
+  other messages, and takes 0.16% of the other mail for spam.
+- Another program can look at every message, and say that it is spam or has to be refused. It has
+  to speak the protocol of [rspamd](https://docs.rspamd.com/developers/protocol), so rspamd itself
+  fits: give it the address of its controller, which also learns from what people move. When it does
+  not answer, mail comes in without it.
+
+Spam is not forwarded to other servers, because they would blame this one for it. Who keeps a copy
+finds it in Junk, and for an address that only forwards it is refused.
 
 An address can send its mail on to others, here or at another server, with or without a copy in
 its own mailbox. An address that nobody has here can do that too:

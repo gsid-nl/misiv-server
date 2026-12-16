@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -23,9 +24,17 @@ const keepOutgoing = 30 * 24 * time.Hour
 // movePause is how long a new message stays in the database at least.
 const movePause = 3 * time.Second
 
+const (
+	// learnPause is how long it takes at most before a filter learns from what somebody moved.
+	learnPause = 2 * time.Second
+	// tellFor is how long another filter can be away without missing anything.
+	tellFor = 24 * time.Hour
+)
+
 // Run works until the context is done. A job that fails is logged and tried again later:
-// the server goes on receiving mail without it.
-func Run(ctx context.Context, s *store.Store, log *slog.Logger) error {
+// the server goes on receiving mail without it. other is a spam filter besides this server,
+// which hears what people say is spam, or nil.
+func Run(ctx context.Context, s *store.Store, other *filter.Client, log *slog.Logger) error {
 	var group errgroup.Group
 	group.Go(func() error {
 		// A message that is only here to be sent is gone within seconds. It is not worth a file,
@@ -83,12 +92,49 @@ func Run(ctx context.Context, s *store.Store, log *slog.Logger) error {
 		return nil
 	})
 	group.Go(func() error {
+		repeat(ctx, learnPause, time.Minute, func() error {
+			for {
+				if learned, err := s.Learn(ctx, other != nil); err != nil || !learned {
+					return err
+				}
+			}
+		}, func(err error) {
+			log.Error("learning what is spam failed", "error", err)
+		})
+		return nil
+	})
+	if other != nil {
+		group.Go(func() error {
+			repeat(ctx, learnPause, time.Minute, func() error {
+				for {
+					if told, err := s.TellLesson(ctx, func(l store.Lesson) error { return teach(ctx, other, l, log) }); err != nil || !told {
+						return err
+					}
+				}
+			}, func(err error) {
+				log.Warn("the other spam filter cannot be told what is spam, it is tried again", "error", err)
+			})
+			return nil
+		})
+	}
+	group.Go(func() error {
 		if err := readOldMessages(ctx, s, log); err != nil && ctx.Err() == nil {
 			log.Error("reading older messages again for the search failed, until the next start they are not found by everything", "error", err)
 		}
 		return nil
 	})
 	return group.Wait()
+}
+
+// teach tells another filter that a message is spam, or that it is not. After a day it is too
+// late: what people said next would wait for it forever.
+func teach(ctx context.Context, other *filter.Client, l store.Lesson, log *slog.Logger) error {
+	err := other.Learn(ctx, l.Account, l.Spam, l.Content, l.Size)
+	if err == nil || !errors.Is(err, filter.ErrNotLearned) && time.Since(l.At) < tellFor {
+		return err
+	}
+	log.Warn("the other spam filter did not learn from a message", "spam", l.Spam, "account", l.Account, "blob", l.Blob.String(), "error", err)
+	return nil
 }
 
 // repeat runs a job now and then with a pause after each run, a longer one after an error.

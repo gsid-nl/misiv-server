@@ -1,0 +1,160 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package smtpin
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/blocklist"
+	"github.com/gsid-nl/misiv-server/internal/filter"
+	"github.com/gsid-nl/misiv-server/internal/group"
+	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/smtpserver"
+	"github.com/gsid-nl/misiv-server/internal/store"
+)
+
+// The answers for what is spam.
+var (
+	errSpam        = smtpserver.Reply(550, 5, 7, 1, "The message is refused as spam")
+	errSpamLater   = smtpserver.Reply(451, 4, 7, 1, "The message is not accepted now, try again later")
+	errSpamForward = smtpserver.Reply(550, 5, 7, 1, "The message looks like spam, and this address sends its mail on to another server")
+)
+
+// sender is what is found out about the server that connects, while it still says hello.
+type sender struct {
+	looking group.Group
+	// listings are the blocklists that it is on.
+	listings []blocklist.Listing
+	// name is its name in DNS, or unknown when it has none that leads back to it.
+	name string
+}
+
+// look starts to find that out.
+func (s *session) look() {
+	if s.Listed != nil {
+		s.sender.looking.Go(func() { s.sender.listings = s.Listed(s.ctx, s.ip) })
+	}
+	if s.Filter != nil {
+		s.sender.looking.Go(func() { s.sender.name = nameOf(s.ctx, s.DNS, s.ip) })
+	}
+}
+
+// nameTimeout is for the name of the server, which is only for the other filter.
+const nameTimeout = 5 * time.Second
+
+func nameOf(ctx context.Context, dns mailauth.Resolver, ip netip.Addr) string {
+	ctx, cancel := context.WithTimeout(ctx, nameTimeout)
+	defer cancel()
+	names, _ := dns.LookupAddr(ctx, ip.String())
+	// Anybody can give their addresses the name of somebody else.
+	for _, name := range names[:min(len(names), 5)] {
+		addresses, _ := dns.LookupNetIP(ctx, "ip", name)
+		if slices.ContainsFunc(addresses, func(a netip.Addr) bool { return a.Unmap() == ip }) {
+			return strings.TrimSuffix(name, ".")
+		}
+	}
+	return "unknown"
+}
+
+// blocked gives the answer for a server that is on a list of which the mail is refused.
+func (s *session) blocked() error {
+	s.sender.looking.Wait()
+	for _, l := range s.sender.listings {
+		if l.Refuse {
+			text := fmt.Sprintf("%s is on the blocklist %s", s.ip, l.List)
+			if l.Reason != "" {
+				text += ": " + l.Reason
+			}
+			return smtpserver.Reply(550, 5, 7, 1, text)
+		}
+	}
+	return nil
+}
+
+// judge finds out whether a message is spam for everybody, and says why in s.junk. Or it gives
+// the answer that refuses it.
+func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, result mailauth.Result) error {
+	if result.DMARC.Action == mailauth.Quarantine {
+		s.junk = append(s.junk, "DMARC")
+	}
+	s.sender.looking.Wait()
+	for _, l := range s.sender.listings {
+		s.junk = append(s.junk, "blocklist "+l.List)
+	}
+	if s.Filter == nil {
+		return nil
+	}
+	m := filter.Message{
+		ID: id, IP: s.ip, Name: s.sender.name, Helo: cleanHelo(s.conn.Helo()), From: s.from, Results: s.Hostname + "; " + result.Results(),
+		Content: incoming.Reader(), Size: incoming.Size(),
+	}
+	for _, r := range s.recipients {
+		m.To = append(m.To, r.address)
+	}
+	if state := s.conn.TLS(); state != nil {
+		m.TLS = tls.VersionName(state.Version)
+	}
+	verdict, err := s.Filter.Check(ctx, m)
+	if err != nil {
+		// Mail has to come in, also when the filter is away.
+		s.log.Warn("the spam filter gives no answer, so this message goes on without it", "id", id, "error", err)
+		return nil
+	}
+	s.verdict = verdict.Reason
+	say := func(answer *smtpserver.Answer) error {
+		if verdict.Answer == "" {
+			return answer
+		}
+		said := *answer
+		said.Text = verdict.Answer
+		return &said
+	}
+	switch verdict.Action {
+	case filter.Reject:
+		return say(errSpam)
+	case filter.Defer:
+		return say(errSpamLater)
+	case filter.Junk:
+		s.junk = append(s.junk, "filter")
+	}
+	return nil
+}
+
+// keepSpam takes the forwards out of the route of a message that is spam: the other server
+// would blame this one for it. Whoever has a copy here finds it in Junk. For an address that
+// only forwards it is refused, so the sender knows.
+func (s *session) keepSpam(route *store.Route) error {
+	if len(s.junk) == 0 || len(route.Forwards) == 0 {
+		return nil
+	}
+	if slices.ContainsFunc(route.Forwards, func(f store.Forward) bool { return f.Account == 0 }) {
+		return errSpamForward
+	}
+	route.Forwards = nil
+	return nil
+}
+
+// junkFor names the recipients whose own filter took the message for spam, for the log.
+func (s *session) junkFor(junk map[uint64]float64) []string {
+	var list []string
+	for _, account := range slices.Sorted(maps.Keys(junk)) {
+		to := ""
+		for _, r := range s.recipients {
+			if slices.Contains(r.route.Accounts, account) {
+				to = r.address
+				break
+			}
+		}
+		list = append(list, fmt.Sprintf("%s (%.3f)", to, junk[account]))
+	}
+	return list
+}

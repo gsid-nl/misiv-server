@@ -22,11 +22,13 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/blocklist"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/delivery"
+	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/imap"
 	"github.com/gsid-nl/misiv-server/internal/jmap"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
@@ -72,7 +74,8 @@ var roles = []role{
 	{name: "imap", start: startIMAP},
 	{name: "delivery", start: startDelivery, sends: true},
 	{name: "worker", start: func(s *Server) (func(context.Context) error, error) {
-		return func(ctx context.Context) error { return worker.Run(ctx, s.Store, s.log) }, nil
+		other, err := s.filter()
+		return func(ctx context.Context) error { return worker.Run(ctx, s.Store, other, s.log) }, err
 	}},
 }
 
@@ -92,9 +95,16 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	options := smtpin.Options{
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler,
 		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"), Outbox: s.outbox,
+		DNS:            net.DefaultResolver,
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
+	if lists := blocklist.New(net.DefaultResolver, s.config.Blocklists, s.config.JunkBlocklists, options.Log); len(s.config.Blocklists)+len(s.config.JunkBlocklists) > 0 {
+		options.Listed = lists.Look
+	}
 	var err error
+	if options.Filter, err = s.filter(); err != nil {
+		return nil, err
+	}
 	if s.config.TLSCertificate == "" {
 		s.log.Warn("MISIV_TLS_CERTIFICATE is not set: mail comes in without encryption")
 	} else if options.TLS, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
@@ -105,6 +115,18 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 		return nil, err
 	}
 	return func(ctx context.Context) error { return smtpin.Serve(ctx, listener, options) }, nil
+}
+
+// filter gives the spam filter besides this server, or nil.
+func (s *Server) filter() (*filter.Client, error) {
+	if s.config.FilterURL == "" {
+		return nil, nil
+	}
+	c, err := filter.New(s.config.FilterURL, s.config.FilterPassword)
+	if err != nil {
+		err = fmt.Errorf("MISIV_FILTER_URL: %w", err)
+	}
+	return c, err
 }
 
 func loopback(listener net.Listener) bool {

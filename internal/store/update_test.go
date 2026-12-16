@@ -61,7 +61,7 @@ func (f *fixture) check() {
 
 func (f *fixture) deliver(content string) Message {
 	f.t.Helper()
-	if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, f.spool(strings.ReplaceAll(content, "\n", "\r\n")), f.clock, nil); err != nil {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool(strings.ReplaceAll(content, "\n", "\r\n")), f.clock, nil); err != nil {
 		f.t.Fatal(err)
 	}
 	list := f.list(f.account, f.inbox)
@@ -94,7 +94,7 @@ func TestThreads(t *testing.T) {
 	}
 	// Another account has threads of its own.
 	other := f.addAccount("grace@example.com", 0)
-	if _, err := f.Deliver(f.ctx, []uint64{other}, RoleInbox, f.spool("Subject: Lunch\r\nMessage-ID: <a4>\r\nReferences: <a1>\r\n\r\n"), f.clock, nil); err != nil {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{other}}, RoleInbox, f.spool("Subject: Lunch\r\nMessage-ID: <a4>\r\nReferences: <a1>\r\n\r\n"), f.clock, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := f.Threads(f.ctx, other, []uint64{a1.Thread}); err != nil || len(got[a1.Thread]) > 1 {

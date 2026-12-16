@@ -28,6 +28,8 @@ var ErrLoop = errors.New("the address forwards its mail to itself")
 type Route struct {
 	// Accounts are those that get it in their mailbox, each of them once.
 	Accounts []uint64
+	// Filtered are those of them whose own spam filter looks at it.
+	Filtered []uint64
 	Forwards []Forward
 	// Skipped says which destinations get nothing, and why. Others do get it.
 	Skipped []error
@@ -36,6 +38,8 @@ type Route struct {
 // Forward is an address here that sends its mail on to other servers.
 type Forward struct {
 	Address address.Address
+	// Account is the one that gets it as well, or 0 when the address only forwards.
+	Account uint64
 	To      []address.Address
 }
 
@@ -46,19 +50,24 @@ func (r *Route) Add(other Route) {
 			r.Accounts = append(r.Accounts, account)
 		}
 	}
+	for _, account := range other.Filtered {
+		if !slices.Contains(r.Filtered, account) {
+			r.Filtered = append(r.Filtered, account)
+		}
+	}
 	for _, f := range other.Forwards {
 		for _, to := range f.To {
-			r.forward(f.Address, to)
+			r.forward(f.Address, f.Account, to)
 		}
 	}
 	r.Skipped = append(r.Skipped, other.Skipped...)
 }
 
-func (r *Route) forward(from, to address.Address) {
+func (r *Route) forward(from address.Address, account uint64, to address.Address) {
 	i := slices.IndexFunc(r.Forwards, func(f Forward) bool { return f.Address == from })
 	if i < 0 {
 		i = len(r.Forwards)
-		r.Forwards = append(r.Forwards, Forward{Address: from})
+		r.Forwards = append(r.Forwards, Forward{Address: from, Account: account})
 	}
 	if f := &r.Forwards[i]; !slices.Contains(f.To, to) {
 		// Never in an array that another route has too.
@@ -83,7 +92,7 @@ func (s *Store) Route(ctx context.Context, a address.Address, size int64, bounce
 	if bounce && errors.Is(err, ErrNotFound) {
 		var sender address.Address
 		if sender, err = s.bouncesTo(ctx, a); err == nil {
-			err = r.send(ctx, a, sender)
+			err = r.send(ctx, a, 0, sender)
 		}
 	}
 	if err != nil {
@@ -117,17 +126,21 @@ func (r *router) add(ctx context.Context, a address.Address) error {
 	}
 	r.seen[found.address] = true
 	a = found.address
+	var account uint64
 	if found.account != 0 && (found.keep || len(found.forwards) == 0) {
 		if found.full(r.size) {
 			r.route.Skipped = append(r.route.Skipped, fmt.Errorf("%s: %w", a, ErrOverQuota))
-		} else if !slices.Contains(r.route.Accounts, found.account) {
-			r.route.Accounts = append(r.route.Accounts, found.account)
+		} else if account = found.account; !slices.Contains(r.route.Accounts, account) {
+			r.route.Accounts = append(r.route.Accounts, account)
+			if found.filters {
+				r.route.Filtered = append(r.route.Filtered, account)
+			}
 		}
 	}
 	for _, f := range found.forwards {
 		if !f.here {
-			r.route.forward(a, f.to)
-		} else if err := r.send(ctx, a, f.to); err != nil {
+			r.route.forward(a, account, f.to)
+		} else if err := r.send(ctx, a, account, f.to); err != nil {
 			return err
 		}
 	}
@@ -135,7 +148,7 @@ func (r *router) add(ctx context.Context, a address.Address) error {
 }
 
 // send adds a destination that an address forwards to, which may be one of this server.
-func (r *router) send(ctx context.Context, from, to address.Address) error {
+func (r *router) send(ctx context.Context, from address.Address, account uint64, to address.Address) error {
 	local, err := address.Parse(to.String())
 	if err == nil {
 		err = r.add(ctx, local)
@@ -144,7 +157,7 @@ func (r *router) send(ctx context.Context, from, to address.Address) error {
 	}
 	switch {
 	case errors.Is(err, ErrNoDomain):
-		r.route.forward(from, to)
+		r.route.forward(from, account, to)
 	case errors.Is(err, ErrNotFound):
 		r.route.Skipped = append(r.route.Skipped, fmt.Errorf("%s forwards to %s: %w", from, to, err))
 	default:
@@ -161,7 +174,9 @@ type found struct {
 	account     uint64
 	used, quota sql.NullInt64
 	keep        bool
-	forwards    []destination
+	// filters: the account has a spam filter that learned enough.
+	filters  bool
+	forwards []destination
 }
 
 type destination struct {
@@ -181,12 +196,12 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 	var local sql.NullString
 	var forwards bool
 	var f found
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
 		LEFT JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).
-		Scan(&domain, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota)
+		Scan(&domain, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters)
 	if errors.Is(err, sql.ErrNoRows) {
 		return found{}, ErrNoDomain
 	}

@@ -34,7 +34,7 @@ func TestQuery(t *testing.T) {
 		}))
 		ids = append(ids, added.ID)
 	}
-	if _, err := f.Deliver(f.ctx, []uint64{f.addAccount("grace@example.com", 0)}, RoleInbox, f.spool("Subject: t0\r\n\r\n"), start, nil); err != nil {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.addAccount("grace@example.com", 0)}}, RoleInbox, f.spool("Subject: t0\r\n\r\n"), start, nil); err != nil {
 		t.Fatal(err)
 	}
 	yes, no := true, false

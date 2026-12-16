@@ -79,7 +79,7 @@ func TestRoute(t *testing.T) {
 	f := newFixture(t)
 	f.addAccount("ada+shop@example.com", 10)
 	full := f.addAccount("full@example.com", 5)
-	if _, err := f.Deliver(f.ctx, []uint64{full}, RoleInbox, f.spool("too much"), f.clock, nil); err != nil {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{full}}, RoleInbox, f.spool("too much"), f.clock, nil); err != nil {
 		t.Fatal(err)
 	}
 	f.addAccount("grace@example.com", 0)
@@ -233,7 +233,8 @@ func TestDeliverAndForward(t *testing.T) {
 	for _, accounts := range [][]uint64{{f.account}, nil} {
 		f.clock = f.clock.Add(time.Hour)
 		spool := f.spool(content + fmt.Sprint(len(accounts)))
-		due, err := f.Deliver(f.ctx, accounts, RoleInbox, spool, f.clock, []NewOutgoing{forwarded("eve@example.net", NotifyFailure), forwarded("", 0)})
+		arrival, err := f.Deliver(f.ctx, Route{Accounts: accounts}, RoleInbox, spool, f.clock, []NewOutgoing{forwarded("eve@example.net", NotifyFailure), forwarded("", 0)})
+		due := arrival.Due
 		if err != nil || len(due) != 2 {
 			t.Fatalf("%v, %v", due, err)
 		}
@@ -274,7 +275,7 @@ func TestDeliverAndForward(t *testing.T) {
 	before := len(f.list(f.account, f.inbox))
 	broken := forwarded("eve@example.net", 0)
 	broken.Sender = strings.Repeat("x", 400)
-	if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, f.spool(content), f.clock, []NewOutgoing{broken}); err == nil || len(f.list(f.account, f.inbox)) != before {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool(content), f.clock, []NewOutgoing{broken}); err == nil || len(f.list(f.account, f.inbox)) != before {
 		t.Errorf("a forward that fails: %v", err)
 	}
 }
@@ -286,11 +287,11 @@ func TestBounceOfForwarded(t *testing.T) {
 	}
 	mailFrom := func(o NewOutgoing) string {
 		t.Helper()
-		due, err := f.Deliver(f.ctx, nil, RoleInbox, f.spool("PATH.x"), f.clock, []NewOutgoing{o})
+		arrival, err := f.Deliver(f.ctx, Route{}, RoleInbox, f.spool("PATH.x"), f.clock, []NewOutgoing{o})
 		if err != nil {
 			t.Fatal(err)
 		}
-		d := f.deliveries(due[0].Delivery)[0]
+		d := f.deliveries(arrival.Due[0].Delivery)[0]
 		f.finish(all(d, Delivered, "250 ok"))
 		return d.MailFrom
 	}

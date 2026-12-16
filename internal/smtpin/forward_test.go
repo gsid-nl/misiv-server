@@ -32,12 +32,15 @@ func (q due) Add(_ context.Context, list []store.Due) error {
 }
 
 // forwarding is a server where sales@example.com and ada@example.com forward their mail.
-func forwarding(t *testing.T) (*fixture, due) {
+func forwarding(t *testing.T, change ...func(*Options)) (*fixture, due) {
 	t.Helper()
 	q := make(due, 100)
 	f := newFixture(t, func(o *Options) {
 		o.Outbox = outbox.New(outbox.Options{Hostname: o.Hostname, Store: o.Store, Queue: q, Spooler: o.Spooler, Log: slog.New(slog.DiscardHandler)})
 		t.Cleanup(o.Outbox.Close)
+		for _, change := range change {
+			change(o)
+		}
 	})
 	keys, err := arc.GenerateKeys("example.com", time.Now())
 	if err != nil {

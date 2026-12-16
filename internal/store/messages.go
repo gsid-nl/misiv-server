@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/bayes"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/message"
 )
@@ -137,6 +138,8 @@ type incoming struct {
 	details []byte
 	texts   []any
 	refs    [][]byte
+	// parsed is what details was made from.
+	parsed *message.Content
 }
 
 func (s *Store) read(content *blob.Spool) (*incoming, error) {
@@ -149,7 +152,7 @@ func (s *Store) read(content *blob.Spool) (*incoming, error) {
 		return nil, err
 	}
 	details, err := json.Marshal(c)
-	return &incoming{ref: ref, content: content, details: details, texts: textValues(c), refs: threadRefs(c)}, err
+	return &incoming{ref: ref, content: content, details: details, texts: textValues(c), refs: threadRefs(c), parsed: c}, err
 }
 
 func (s *Store) readBlob(ctx context.Context, ref blob.Ref) (*incoming, error) {
@@ -211,10 +214,19 @@ func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint
 	return id, uid, addThreadRefs(ctx, tx, account, thread, m.refs)
 }
 
+// Arrival is what Deliver did.
+type Arrival struct {
+	// Due are the deliveries of what is sent on, for the queue.
+	Due []Due
+	// Junk are the accounts whose own filter takes the message for spam, with how sure it is
+	// (from 0 to 1). It is in their Junk, and is not forwarded for them.
+	Junk map[uint64]float64
+}
+
 // Deliver puts a message that came in for several accounts in all of them, or in none: the
 // sender gets one answer for the whole message, and sends it again to everybody when that
 // is an error. It goes to the mailbox with the role, or to the inbox when an account has no
-// mailbox with that role.
+// mailbox with that role. What goes to the inbox is first shown to the filter of the account.
 //
 // forwards are messages to send on, with the same bytes; their Content and Blob are not used.
 // They are stored together with the message, and their deliveries are for the queue, as those
@@ -222,12 +234,14 @@ func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint
 //
 // The quota is not looked at. Route did when the recipient was accepted, and by now the
 // message cannot be refused for one of them.
-func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing) (due []Due, err error) {
+func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing) (Arrival, error) {
 	// Always in the same order, so two deliveries never wait for each other.
-	accounts = slices.Clone(accounts)
+	accounts := slices.Clone(to.Accounts)
 	slices.Sort(accounts)
 	accounts = slices.Compact(accounts)
 	var message *incoming
+	var err error
+	var out Arrival
 	addBlob := s.addBlob
 	if len(accounts) > 0 {
 		message, err = s.read(content)
@@ -237,10 +251,25 @@ func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, con
 		message.ref, err = content.Ref()
 	}
 	if err != nil {
-		return nil, err
+		return Arrival{}, err
+	}
+	if role == RoleInbox {
+		scores, err := s.scores(ctx, to.Filtered, message)
+		if err != nil {
+			return Arrival{}, err
+		}
+		for account, score := range scores {
+			if score >= bayes.Spam {
+				if out.Junk == nil {
+					out.Junk = map[uint64]float64{}
+				}
+				out.Junk[account] = score
+			}
+		}
+		forwards = withoutJunk(forwards, to.Forwards, out.Junk)
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		due = nil
+		out.Due = nil
 		stored, err := addBlob(ctx, tx, message)
 		if err != nil {
 			return fmt.Errorf("blob %s: %w", message.ref.ID, err)
@@ -255,6 +284,10 @@ func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, con
 				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?", message.ref.Size, account)
 			if err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
+			}
+			role := role
+			if _, junk := out.Junk[account]; junk {
+				role = RoleJunk
 			}
 			var mailbox, thread uint64
 			expression, args := threadExpression(account, message.refs)
@@ -271,17 +304,30 @@ func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, con
 			if err != nil {
 				return fmt.Errorf("forwarding for %s: %w", f.ForwardedFor, err)
 			}
-			due = append(due, more...)
+			out.Due = append(out.Due, more...)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return Arrival{}, err
 	}
 	for _, account := range accounts {
 		s.hub.Changed(account)
 	}
-	return due, nil
+	return out, nil
+}
+
+// withoutJunk leaves out what would be sent on for an account that takes it for spam.
+func withoutJunk(forwards []NewOutgoing, from []Forward, junk map[uint64]float64) []NewOutgoing {
+	if len(junk) == 0 {
+		return forwards
+	}
+	return slices.DeleteFunc(slices.Clone(forwards), func(o NewOutgoing) bool {
+		return slices.ContainsFunc(from, func(f Forward) bool {
+			_, is := junk[f.Account]
+			return is && f.Address.String() == o.ForwardedFor
+		})
+	})
 }
 
 // FlagChange says which flags and keywords to add and which to remove.

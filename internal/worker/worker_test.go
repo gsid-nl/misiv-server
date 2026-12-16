@@ -7,18 +7,33 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
-// A message that comes in while the worker runs gets to the disk, and Run stops when asked.
+// A message that comes in while the worker runs gets to the disk, another filter hears that it is
+// spam when somebody moves it to Junk, and Run stops when asked.
 func TestRun(t *testing.T) {
+	heard := make(chan string, 10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		heard <- r.URL.Path + " " + r.Header.Get("Deliver-To") + " " + string(b)
+	}))
+	defer server.Close()
+	other, err := filter.New(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	disk, err := blob.NewDisk(t.TempDir())
@@ -39,12 +54,12 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopped := make(chan error, 1)
-	go func() { stopped <- Run(ctx, s, slog.New(slog.DiscardHandler)) }()
+	go func() { stopped <- Run(ctx, s, other, slog.New(slog.DiscardHandler)) }()
 
 	message := spooler.New(1 << 20)
 	defer message.Close()
 	io.WriteString(message, "hello")
-	if _, err := s.Deliver(ctx, []uint64{account}, store.RoleInbox, message, time.Now(), nil); err != nil {
+	if _, err := s.Deliver(ctx, store.Route{Accounts: []uint64{account}}, store.RoleInbox, message, time.Now(), nil); err != nil {
 		t.Fatal(err)
 	}
 	ref, err := message.Ref()
@@ -60,8 +75,48 @@ func TestRun(t *testing.T) {
 			t.Fatal("the message is not on the disk")
 		}
 	}
+	id := func(role string) uint64 {
+		mailbox, err := s.MailboxByRole(ctx, account, role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mailbox
+	}
+	if _, err := s.CopyMessages(ctx, account, id(store.RoleInbox), store.AllUIDs, id(store.RoleJunk), true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-heard:
+		if got != "/learnspam ada@example.com hello" {
+			t.Errorf("the other filter heard %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the other filter did not hear of it")
+	}
 	stop()
 	if err := <-stopped; err != nil {
 		t.Error(err)
+	}
+}
+
+// Another filter that is away hears of it later, but not for ever.
+func TestTeach(t *testing.T) {
+	code := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }))
+	defer server.Close()
+	other, err := filter.New(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		code  int
+		ago   time.Duration
+		again bool
+	}{{200, 0, false}, {503, time.Hour, true}, {503, 25 * time.Hour, false}, {400, 0, false}} {
+		code = test.code
+		l := store.Lesson{Account: "ada@example.com", Content: strings.NewReader("hello"), Size: 5, At: time.Now().Add(-test.ago)}
+		if err := teach(t.Context(), other, l, slog.New(slog.DiscardHandler)); (err != nil) != test.again {
+			t.Errorf("%d after %v: %v", test.code, test.ago, err)
+		}
 	}
 }

@@ -342,6 +342,9 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 		return false, err
 	}
 	totals.addThreads(threadsBefore, threadsAfter)
+	if err := s.learnFromMoves(ctx, tx, account, old, updates, slices.AppendSeq(slices.Collect(maps.Keys(removed)), maps.Keys(added))); err != nil {
+		return false, err
+	}
 	return true, totals.apply(ctx, tx, modseq)
 }
 

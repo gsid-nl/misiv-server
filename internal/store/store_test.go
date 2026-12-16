@@ -577,13 +577,13 @@ func TestDeliver(t *testing.T) {
 	signal, stop := f.hub.Subscribe(grace)
 	defer stop()
 	// One of the accounts does not exist: nobody gets it, so the sender can send it again.
-	if _, err := f.Deliver(f.ctx, []uint64{f.account, grace, 999999}, RoleInbox, message, f.clock, nil); !errors.Is(err, ErrNotFound) {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.account, grace, 999999}}, RoleInbox, message, f.clock, nil); !errors.Is(err, ErrNotFound) {
 		t.Errorf("got %v", err)
 	}
 	if used, _ := f.usage(f.account); used != 0 || len(f.list(f.account, f.inbox)) != 0 || len(signal) != 0 {
 		t.Error("a delivery that failed left something")
 	}
-	if _, err := f.Deliver(f.ctx, []uint64{grace, f.account, grace}, RoleJunk, message, f.clock, nil); err != nil {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{grace, f.account, grace}}, RoleJunk, message, f.clock, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, account := range []uint64{f.account, grace} {
@@ -598,7 +598,7 @@ func TestDeliver(t *testing.T) {
 	if _, err := f.db.Exec("UPDATE mailboxes SET role = NULL WHERE account_id = ? AND role = 'junk'", f.account); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleJunk, message, f.clock, nil); err != nil || len(f.list(f.account, f.inbox)) != 1 {
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.account}}, RoleJunk, message, f.clock, nil); err != nil || len(f.list(f.account, f.inbox)) != 1 {
 		t.Errorf("without a junk mailbox: %v", err)
 	}
 }
@@ -617,7 +617,7 @@ func TestDeliverConcurrently(t *testing.T) {
 			for n := range 10 {
 				to := slices.Clone(accounts[(i+n)%6:][:6])
 				slices.Reverse(to)
-				if _, err := f.Deliver(f.ctx, to, RoleInbox, f.spool(fmt.Sprintf("message %d from %d", n, i)), f.clock, nil); err != nil {
+				if _, err := f.Deliver(f.ctx, Route{Accounts: to}, RoleInbox, f.spool(fmt.Sprintf("message %d from %d", n, i)), f.clock, nil); err != nil {
 					t.Error(err)
 				}
 			}
@@ -640,7 +640,7 @@ func TestMovePendingBlobs(t *testing.T) {
 	small, large := "small", strings.Repeat("large", 100_000)
 	deliver := func(body string) MailboxMessage {
 		t.Helper()
-		if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, f.spool(body), f.clock, nil); err != nil {
+		if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool(body), f.clock, nil); err != nil {
 			t.Fatal(err)
 		}
 		list := f.list(f.account, f.inbox)
@@ -837,7 +837,7 @@ func TestDeliverWhileMovingAndRemoving(t *testing.T) {
 			spool := f.spool(body)
 			wg.Go(func() {
 				time.Sleep(time.Duration(round) * 100 * time.Microsecond)
-				if _, err := f.Deliver(f.ctx, []uint64{f.account}, RoleInbox, spool, f.clock, nil); err != nil {
+				if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.account}}, RoleInbox, spool, f.clock, nil); err != nil {
 					t.Error("delivering:", err)
 				}
 			})

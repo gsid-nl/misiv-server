@@ -33,8 +33,19 @@ func (Records) LookupMX(_ context.Context, name string) ([]*net.MX, error) {
 	return nil, notFound(name)
 }
 
-func (Records) LookupNetIP(_ context.Context, _, name string) ([]netip.Addr, error) {
-	return nil, notFound(name)
+// LookupNetIP gives the records that are an address.
+func (r Records) LookupNetIP(ctx context.Context, _, name string) ([]netip.Addr, error) {
+	records, err := r.LookupTXT(ctx, name)
+	var list []netip.Addr
+	for _, record := range records {
+		if ip, err := netip.ParseAddr(record); err == nil {
+			list = append(list, ip)
+		}
+	}
+	if err == nil && len(list) == 0 {
+		err = notFound(name)
+	}
+	return list, err
 }
 
 func (Records) LookupAddr(_ context.Context, addr string) ([]string, error) {

@@ -99,9 +99,11 @@ func (d *deliverer) deliverTo(route store.Route, w *item, notify store.Notify) e
 	if err != nil {
 		return err
 	}
-	due, err := d.Store.Deliver(d.ctx, route.Accounts, store.RoleInbox, spool, time.Now(), forwards)
-	if len(due) > 0 {
-		d.Outbox.Publish(due)
+	// Somebody who logged in here sent it, or it is a report of this server: that is no spam.
+	route.Filtered = nil
+	arrival, err := d.Store.Deliver(d.ctx, route, store.RoleInbox, spool, time.Now(), forwards)
+	if len(arrival.Due) > 0 {
+		d.Outbox.Publish(arrival.Due)
 	}
 	return err
 }

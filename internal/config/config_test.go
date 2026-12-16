@@ -28,6 +28,7 @@ MISIV_DATABASE_URL = "mysql://misiv:a#b=c@127.0.0.1/misiv"
 MISIV_ROLES = smtp-in, imap,imap
 MISIV_LOG_LEVEL=warn
 MISIV_TRUSTED_ARC_SEALERS=Google.com, example.org
+MISIV_BLOCKLISTS=zen.spamhaus.org
 `)
 	t.Setenv("MISIV_LOG_LEVEL", "debug")
 	c, err := Load(path)
@@ -42,6 +43,9 @@ MISIV_TRUSTED_ARC_SEALERS=Google.com, example.org
 	}
 	if !slices.Equal(c.TrustedARCSealers, []string{"google.com", "example.org"}) {
 		t.Errorf("trusted sealers: %q", c.TrustedARCSealers)
+	}
+	if !slices.Equal(c.Blocklists, []string{"zen.spamhaus.org"}) || c.JunkBlocklists != nil {
+		t.Errorf("blocklists: %q and %q", c.Blocklists, c.JunkBlocklists)
 	}
 	if c.LogLevel != slog.LevelDebug {
 		t.Errorf("the environment does not override the file: %v", c.LogLevel)
@@ -63,6 +67,7 @@ func TestLoadRefuses(t *testing.T) {
 		"hostname":        {db + "MISIV_HOSTNAME=mail", "MISIV_HOSTNAME"},
 		"no key":          {db + "MISIV_TLS_CERTIFICATE=/etc/ssl/mail.pem", "set both or none"},
 		"message size":    {db + "MISIV_MAX_MESSAGE_MB=0", "not a number from 1 to 1024"},
+		"blocklist":       {db + "MISIV_JUNK_BLOCKLISTS=bl.example.com,no", "MISIV_JUNK_BLOCKLISTS"},
 		"log level":       {db + "MISIV_LOG_LEVEL=loud", "not debug, info, warn or error"},
 	} {
 		t.Run(name, func(t *testing.T) {

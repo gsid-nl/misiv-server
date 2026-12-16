@@ -1,0 +1,135 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package smtpin
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blocklist"
+	"github.com/gsid-nl/misiv-server/internal/filter"
+	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testdns"
+)
+
+func listed(list ...blocklist.Listing) func(*Options) {
+	return func(o *Options) {
+		o.Listed = func(context.Context, netip.Addr) []blocklist.Listing { return list }
+	}
+}
+
+func TestBlocklist(t *testing.T) {
+	f := newFixture(t, listed(blocklist.Listing{List: "junk.example"}, blocklist.Listing{List: "bl.example", Reason: "https://bl.example/127.0.0.1", Refuse: true}))
+	c := f.connect()
+	c.do("MAIL FROM:<ada@example.org>", "250")
+	c.do("RCPT TO:<ada@example.com>", "550 5.7.1 127.0.0.1 is on the blocklist bl.example: https://bl.example/127.0.0.1")
+	c.do("DATA", "554 5.5.1")
+}
+
+func TestJunkBlocklist(t *testing.T) {
+	f, q := forwarding(t, listed(blocklist.Listing{List: "junk.example"}))
+	c := f.connect()
+	c.send(hello, "250", "grace@example.com")
+	if in, junk := f.messages(f.grace, store.RoleInbox), f.messages(f.grace, store.RoleJunk); len(in) != 0 || len(junk) != 1 {
+		t.Errorf("%d in the inbox, %d in junk", len(in), len(junk))
+	}
+	// Spam does not go on to another server. Who keeps a copy has that, and otherwise the sender
+	// hears of it.
+	c.send(hello, "550 5.7.1 The message looks like spam", "sales@example.com")
+	c.send(hello, "550 5.7.1 The message looks like spam", "sales@example.com", "grace@example.com")
+	a, err := address.Parse("ada@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.KeepForwarded(t.Context(), a, true); err != nil {
+		t.Fatal(err)
+	}
+	c.send(hello, "250", "ada@example.com", "grace@example.com")
+	if a, g := f.messages(f.ada, store.RoleJunk), f.messages(f.grace, store.RoleJunk); len(a) != 1 || len(g) != 2 {
+		t.Errorf("ada has %d and grace %d in junk", len(a), len(g))
+	}
+	if len(q) != 0 {
+		t.Errorf("%d are forwarded", len(q))
+	}
+}
+
+func TestOtherFilter(t *testing.T) {
+	var reply string
+	var asked *http.Request
+	var content string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		asked, content = r, string(b)
+		if reply == "" {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		io.WriteString(w, reply)
+	}))
+	defer server.Close()
+	var log strings.Builder
+	f := newFixture(t, func(o *Options) {
+		var err error
+		if o.Filter, err = filter.New(server.URL, ""); err != nil {
+			t.Fatal(err)
+		}
+		o.DNS = testdns.Records{}
+		o.Log = slog.New(slog.NewTextHandler(&log, nil))
+	})
+	c := f.connect()
+	for _, test := range []struct{ reply, want string }{
+		{`{"action": "no action", "score": 1}`, "250"},
+		{`{"action": "add header", "score": 9, "symbols": {"BAYES": {"score": 9}}}`, "250"},
+		{`{"action": "soft reject", "messages": {"smtp_message": "Come back later"}}`, "451 4.7.1 Come back later"},
+		{`{"action": "soft reject"}`, "451 4.7.1 The message is not accepted now"},
+		{`{"action": "reject"}`, "550 5.7.1 The message is refused as spam"},
+		{"", "250"},
+	} {
+		reply = test.reply
+		c.send(hello, test.want, "ada@example.com")
+	}
+	if in, junk := f.messages(f.ada, store.RoleInbox), f.messages(f.ada, store.RoleJunk); len(in) != 2 || len(junk) != 1 {
+		t.Errorf("%d in the inbox, %d in junk", len(in), len(junk))
+	}
+	if h := asked.Header; content != hello || h.Get("Ip") != "127.0.0.1" || h.Get("Hostname") != "unknown" || h.Get("Helo") != "mail.example.org" ||
+		h.Get("From") != "ada@example.org" || !slices.Equal(h.Values("Rcpt"), []string{"ada@example.com"}) || !strings.HasPrefix(h.Get("Authentication-Results"), "mx.example.com; spf=none") {
+		t.Errorf("it was asked %v %q", h, content)
+	}
+	f.stop()
+	<-f.stopped
+	for _, want := range []string{`filter="score 9.0: BAYES"`, "junk=[filter]", "gives no answer"} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("the log does not say %s", want)
+		}
+	}
+}
+
+// withNames is a DNS that also has the names of addresses.
+type withNames struct {
+	testdns.Records
+	names map[string][]string
+}
+
+func (w withNames) LookupAddr(_ context.Context, addr string) ([]string, error) {
+	return w.names[addr], nil
+}
+
+func TestNameOf(t *testing.T) {
+	dns := withNames{
+		testdns.Records{"mail.example.org": {"192.0.2.1"}, "bank.example": {"192.0.2.9"}, "two.example": {"2001:db8::1", "192.0.2.2"}},
+		map[string][]string{"192.0.2.1": {"mail.example.org."}, "192.0.2.2": {"bank.example.", "two.example."}, "192.0.2.4": {"bank.example."}},
+	}
+	for ip, want := range map[string]string{"192.0.2.1": "mail.example.org", "192.0.2.2": "two.example", "192.0.2.3": "unknown", "192.0.2.4": "unknown"} {
+		if got := nameOf(t.Context(), dns, netip.MustParseAddr(ip)); got != want {
+			t.Errorf("%s is %s, want %s", ip, got, want)
+		}
+	}
+}

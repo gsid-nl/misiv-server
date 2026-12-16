@@ -66,6 +66,11 @@ type Config struct {
 	JMAPListen string
 	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS.
 	TLSCertificate, TLSKey string
+	// Blocklists are lists in DNS. Mail from a server on one of them is refused, and from one on
+	// JunkBlocklists it is spam.
+	Blocklists, JunkBlocklists []string
+	// FilterURL is another spam filter, which speaks the protocol of rspamd. Empty is none.
+	FilterURL, FilterPassword string
 	// MaxMessageBytes is the size of the largest message that is accepted.
 	MaxMessageBytes int64
 	// TrustedARCSealers are domains whose servers are believed when they forward a message
@@ -104,6 +109,10 @@ const (
 	tlsKey                 = "MISIV_TLS_KEY"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
 	trustedARCSealers      = "MISIV_TRUSTED_ARC_SEALERS"
+	blocklists             = "MISIV_BLOCKLISTS"
+	junkBlocklists         = "MISIV_JUNK_BLOCKLISTS"
+	filterURL              = "MISIV_FILTER_URL"
+	filterPassword         = "MISIV_FILTER_PASSWORD"
 	roles                  = "MISIV_ROLES"
 	logLevel               = "MISIV_LOG_LEVEL"
 )
@@ -134,6 +143,10 @@ var defaults = map[string]string{
 	tlsKey:                 "",
 	maxMessageMB:           "50",
 	trustedARCSealers:      "",
+	blocklists:             "",
+	junkBlocklists:         "",
+	filterURL:              "",
+	filterPassword:         "",
 	roles:                  "all",
 	logLevel:               "info",
 }
@@ -215,6 +228,8 @@ func parse(values map[string]string) (Config, error) {
 		LessorMQURL:         values[lessorMQURL],
 		LessorMQKey:         values[lessorMQKey],
 		Relay:               values[relay],
+		FilterURL:           values[filterURL],
+		FilterPassword:      values[filterPassword],
 
 		TLSCertificate: values[tlsCertificate],
 		TLSKey:         values[tlsKey],
@@ -263,15 +278,10 @@ func parse(values map[string]string) (Config, error) {
 	if err := c.LogLevel.UnmarshalText([]byte(values[logLevel])); err != nil {
 		return c, fmt.Errorf("%s: %q is not debug, info, warn or error", logLevel, values[logLevel])
 	}
-	for name := range strings.SplitSeq(values[trustedARCSealers], ",") {
-		if name = strings.TrimSpace(name); name == "" {
-			continue
+	for name, list := range map[string]*[]string{trustedARCSealers: &c.TrustedARCSealers, blocklists: &c.Blocklists, junkBlocklists: &c.JunkBlocklists} {
+		if *list, err = domains(values[name]); err != nil {
+			return c, fmt.Errorf("%s: %w", name, err)
 		}
-		domain, err := address.Domain(name)
-		if err != nil {
-			return c, fmt.Errorf("%s: %w", trustedARCSealers, err)
-		}
-		c.TrustedARCSealers = append(c.TrustedARCSealers, domain)
 	}
 	if list := strings.TrimSpace(values[roles]); list != "all" {
 		for _, role := range strings.Split(list, ",") {
@@ -285,4 +295,20 @@ func parse(values map[string]string) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// domains reads domain names with commas between them.
+func domains(s string) ([]string, error) {
+	var list []string
+	for name := range strings.SplitSeq(s, ",") {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		domain, err := address.Domain(name)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, domain)
+	}
+	return list, nil
 }
