@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/bayes"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/group"
@@ -31,6 +32,17 @@ const (
 	forgetAfter = 180 * 24 * time.Hour
 	// giveUpAfter is how long a message is tried that cannot be read.
 	giveUpAfter = 24 * time.Hour
+
+	// everybody is the account of the filter that learns from all of them.
+	everybody = 0
+	// people is how many it has to learn from before it is used. With fewer it finds less spam, and it
+	// takes the mail of somebody else for spam: from one, up to a quarter of it.
+	people = 5
+	// mostShared is how many messages of a kind it remembers. After that they count for half, so what
+	// is new counts more and the words that nobody uses any more go.
+	mostShared = 5000
+	// sharedFor is how long it stays known whether it learned enough.
+	sharedFor = time.Minute
 )
 
 // learnFromMoves remembers which messages came in Junk or left it, for the worker. changed are the
@@ -93,6 +105,10 @@ type lesson struct {
 	created       time.Time
 	// crash is why nothing could be learned from it, or nil.
 	crash *group.Crash
+	// words and author are what is in it, once it is read.
+	read   bool
+	words  []uint64
+	author address.Address
 }
 
 // nextLesson gives the first one and locks it, so the next worker waits: they go in the order in
@@ -153,88 +169,160 @@ func (s *Store) Learn(ctx context.Context, tell bool) (learned bool, err error) 
 	return true, s.addExamples(ctx, l.account, total)
 }
 
-// learn counts the words of a message, and gives the totals after that.
+// learn has the filter of an account learn from a message, and the one of everybody. It gives the
+// totals of the first after that.
 func (s *Store) learn(ctx context.Context, tx *sql.Tx, l *lesson) (total bayes.Counts, err error) {
+	total, learned, err := s.count(ctx, tx, l.account, l)
+	if err != nil || !learned {
+		return total, err
+	}
+	if !l.example {
+		if err := trust(ctx, tx, l.account, l.author, !l.spam); err != nil {
+			return total, err
+		}
+	}
+	return total, s.learnForEverybody(ctx, tx, l)
+}
+
+// learnForEverybody has the filter of everybody learn from a message of one of them. At most one in
+// people-1 of what it knows is from the same account, and so it has enough only with more of them.
+func (s *Store) learnForEverybody(ctx context.Context, tx *sql.Tx, l *lesson) error {
+	kind, fewest := "ham", uint32(bayes.FewestHam)
+	if l.spam {
+		kind, fewest = "spam", bayes.FewestSpam
+	}
+	var given, all uint32
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT "+kind+" FROM spam_shares WHERE account_id = ?), 0), COALESCE((SELECT "+kind+" FROM spam_words WHERE account_id = ? AND word = 0), 0)",
+		l.account, everybody).Scan(&given, &all); err != nil {
+		return err
+	}
+	if given >= max(all, fewest*(people-1)/people)/(people-1) {
+		return nil
+	}
+	if _, learned, err := s.count(ctx, tx, everybody, l); err != nil || !learned {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO spam_shares (account_id, "+kind+") VALUES (?, 1) ON DUPLICATE KEY UPDATE "+kind+" = "+kind+" + 1", l.account); err != nil {
+		return err
+	}
+	if all+1 < mostShared {
+		return nil
+	}
+	for _, query := range []string{
+		"UPDATE spam_words SET " + kind + " = " + kind + " DIV 2 WHERE account_id = ? AND " + kind + " > 0",
+		"DELETE FROM spam_words WHERE account_id = ? AND spam = 0 AND ham = 0",
+		// What is not exact any more cannot be taken back exactly either.
+		"DELETE FROM spam_learned WHERE account_id = ?",
+	} {
+		if _, err := tx.ExecContext(ctx, query, everybody); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, "UPDATE spam_shares SET "+kind+" = "+kind+" DIV 2")
+	return err
+}
+
+// count counts the words of a message for one filter, and gives its totals after that. learned is
+// false when there was nothing to learn.
+func (s *Store) count(ctx context.Context, tx *sql.Tx, account uint64, l *lesson) (total bayes.Counts, learned bool, err error) {
 	totals := func() (bayes.Counts, error) {
 		var c bayes.Counts
-		err := tx.QueryRowContext(ctx, "SELECT spam, ham FROM spam_words WHERE account_id = ? AND word = 0", l.account).Scan(&c.Spam, &c.Ham)
+		err := tx.QueryRowContext(ctx, "SELECT spam, ham FROM spam_words WHERE account_id = ? AND word = 0", account).Scan(&c.Spam, &c.Ham)
 		if errors.Is(err, sql.ErrNoRows) {
 			err = nil
 		}
 		return c, err
 	}
 	var before sql.NullBool
-	err = tx.QueryRowContext(ctx, "SELECT is_spam FROM spam_learned WHERE account_id = ? AND blob_hash = ?", l.account, l.hash[:]).Scan(&before)
+	err = tx.QueryRowContext(ctx, "SELECT is_spam FROM spam_learned WHERE account_id = ? AND blob_hash = ?", account, l.hash[:]).Scan(&before)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return total, err
+		return total, false, err
 	}
 	// An example is only that as long as nobody says something else of it.
 	if before.Valid && (before.Bool == l.spam || l.example) {
-		return totals()
+		total, err = totals()
+		return total, false, err
 	}
-	words, err := s.words(ctx, l.hash)
-	if crash := (*group.Crash)(nil); errors.As(err, &crash) {
-		// It would do so again.
-		l.crash = crash
-		return totals()
+	if err := s.readLesson(ctx, l); err != nil {
+		return total, false, err
 	}
-	// It was removed in the meantime, or it cannot be read. The others wait for this one, but not
-	// for ever.
-	if errors.Is(err, blob.ErrNotFound) || err != nil && s.now().Sub(l.created) > giveUpAfter {
-		return totals()
+	if !l.read {
+		total, err = totals()
+		return total, false, err
 	}
-	if err != nil {
-		return total, err
-	}
-	words = append(words, 0)
-	slices.Sort(words)
-	for part := range slices.Chunk(words, chunk) {
+	for part := range slices.Chunk(l.words, chunk) {
 		if before.Valid {
 			column := "ham"
 			if before.Bool {
 				column = "spam"
 			}
 			if _, err := tx.ExecContext(ctx, "UPDATE spam_words SET "+column+" = "+column+" - 1 WHERE account_id = ? AND word IN ("+marks(len(part), "?")+") AND "+column+" > 0",
-				append([]any{l.account}, values(part)...)...); err != nil {
-				return total, err
+				append([]any{account}, values(part)...)...); err != nil {
+				return total, false, err
 			}
 		}
 		var args []any
 		for _, word := range part {
-			args = append(args, l.account, word, l.spam, !l.spam, s.now())
+			args = append(args, account, word, l.spam, !l.spam, s.now())
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO spam_words (account_id, word, spam, ham, learned_on) VALUES "+marks(len(part), "(?, ?, ?, ?, ?)")+
 			" ON DUPLICATE KEY UPDATE spam = spam + VALUES(spam), ham = ham + VALUES(ham), learned_on = VALUES(learned_on)", args...); err != nil {
-			return total, err
+			return total, false, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO spam_learned (account_id, blob_hash, is_spam) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE is_spam = VALUES(is_spam)",
-		l.account, l.hash[:], l.spam); err != nil {
-		return total, err
+		account, l.hash[:], l.spam); err != nil {
+		return total, false, err
 	}
-	if total, err = totals(); err != nil || (total.Spam+total.Ham)%forgetEvery != 0 {
-		return total, err
+	// The one of everybody forgets in its own way.
+	if total, err = totals(); err != nil || account == everybody || (total.Spam+total.Ham)%forgetEvery != 0 {
+		return total, true, err
 	}
-	_, err = tx.ExecContext(ctx, "DELETE FROM spam_words WHERE account_id = ? AND word <> 0 AND spam + ham <= 1 AND learned_on < ?", l.account, s.now().Add(-forgetAfter))
-	return total, err
+	_, err = tx.ExecContext(ctx, "DELETE FROM spam_words WHERE account_id = ? AND word <> 0 AND spam + ham <= 1 AND learned_on < ?", account, s.now().Add(-forgetAfter))
+	return total, true, err
 }
 
-// words gives what the filter looks at in a message that is stored.
-func (s *Store) words(ctx context.Context, hash blob.ID) ([]uint64, error) {
-	file, err := s.OpenKnownBlob(ctx, hash)
-	if err != nil {
-		return nil, err
+// readLesson reads what the filters look at in the message of a lesson, with 0 for the totals. When
+// that can never be done, read stays false.
+func (s *Store) readLesson(ctx context.Context, l *lesson) error {
+	if l.read {
+		return nil
 	}
-	defer file.Close()
-	var words []uint64
-	err = group.Try(func() error {
-		m, err := message.Parse(io.NewSectionReader(file, 0, 1<<62))
-		if err == nil {
-			words, err = bayes.Words(m, file)
-		}
+	file, err := s.OpenKnownBlob(ctx, l.hash)
+	if err == nil {
+		defer file.Close()
+		err = group.Try(func() error {
+			m, err := message.Parse(io.NewSectionReader(file, 0, 1<<62))
+			if err != nil {
+				return err
+			}
+			if l.words, err = bayes.Words(m, file); err != nil {
+				return err
+			}
+			if len(m.From) == 1 {
+				// Without an address there is nobody to trust.
+				l.author, _ = address.ParseRemote(m.From[0].Email)
+			}
+			return nil
+		})
+	}
+	if crash := (*group.Crash)(nil); errors.As(err, &crash) {
+		// It would do so again.
+		l.crash = crash
+		return nil
+	}
+	// It was removed in the meantime, or it cannot be read. The others wait for this one, but not
+	// for ever.
+	if errors.Is(err, blob.ErrNotFound) || err != nil && s.now().Sub(l.created) > giveUpAfter {
+		return nil
+	}
+	if err != nil {
 		return err
-	})
-	return words, err
+	}
+	l.words = append(l.words, 0)
+	slices.Sort(l.words)
+	l.read = true
+	return nil
 }
 
 // addExamples adds mail that is no spam to the lessons of an account that learned spam. People
@@ -321,8 +409,37 @@ func (s *Store) TellLesson(ctx context.Context, tell func(Lesson) error) (told b
 	return told && err == nil, err
 }
 
-// scores gives how sure the filters of accounts are that a message is spam.
-func (s *Store) scores(ctx context.Context, accounts []uint64, m *incoming) (map[uint64]float64, error) {
+// sharedFilter tells whether the filter of everybody learned enough. That is asked for every message,
+// so it looks once in a while.
+func (s *Store) sharedFilter(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	shared, until := s.shared, s.sharedUntil
+	s.mu.Unlock()
+	if s.now().Before(until) {
+		return shared, nil
+	}
+	var total bayes.Counts
+	if err := s.db.QueryRowContext(ctx, "SELECT spam, ham FROM spam_words WHERE account_id = ? AND word = 0", everybody).Scan(&total.Spam, &total.Ham); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shared, s.sharedUntil = total.EnoughOfOthers(), s.now().Add(sharedFor)
+	return s.shared, nil
+}
+
+// judge gives which of the accounts that a message is for take it for spam, with how sure that is.
+func (s *Store) judge(ctx context.Context, to Route, accounts []uint64, m *incoming) (junk map[uint64]float64, err error) {
+	if to.Trusted || len(accounts) == 0 {
+		return nil, nil
+	}
+	shared, err := s.sharedFilter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !shared {
+		accounts = to.Taught
+	}
 	if len(accounts) == 0 {
 		return nil, nil
 	}
@@ -330,32 +447,71 @@ func (s *Store) scores(ctx context.Context, accounts []uint64, m *incoming) (map
 	if err != nil {
 		return nil, err
 	}
-	scores := map[uint64]float64{}
 	words = append(words, 0)
 	for _, account := range accounts {
-		var total bayes.Counts
-		known := make([]bayes.Counts, 0, len(words))
-		rows, err := s.db.QueryContext(ctx, "SELECT word, spam, ham FROM spam_words WHERE account_id = ? AND word IN ("+marks(len(words), "?")+")",
-			append([]any{account}, values(words)...)...)
+		spam, score, err := s.score(ctx, account, shared, words)
 		if err != nil {
 			return nil, err
 		}
-		if err := scanAll(rows, func() error {
-			var word uint64
-			var c bayes.Counts
-			err := rows.Scan(&word, &c.Spam, &c.Ham)
-			if word == 0 {
-				total = c
-			} else {
-				known = append(known, c)
-			}
-			return err
-		}); err != nil {
-			return nil, err
+		if !spam {
+			continue
 		}
-		if total.Enough() {
-			scores[account] = bayes.Score(total, known)
+		if to.Author.Domain != "" {
+			if known, err := s.trusts(ctx, account, to.Author); err != nil {
+				return nil, err
+			} else if known {
+				continue
+			}
+		}
+		if junk == nil {
+			junk = map[uint64]float64{}
+		}
+		junk[account] = score
+	}
+	return junk, nil
+}
+
+// score tells whether a message with these words is spam for an account, and how sure that is.
+func (s *Store) score(ctx context.Context, account uint64, shared bool, words []uint64) (spam bool, score float64, err error) {
+	filters := []any{account}
+	if shared {
+		filters = append(filters, everybody)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT account_id = ?, word, spam, ham FROM spam_words WHERE account_id IN ("+marks(len(filters), "?")+") AND word IN ("+marks(len(words), "?")+")",
+		slices.Concat([]any{account}, filters, values(words))...)
+	if err != nil {
+		return false, 0, err
+	}
+	counts := make(map[uint64]bayes.Seen, len(words))
+	if err := scanAll(rows, func() error {
+		var own bool
+		var word uint64
+		var c bayes.Counts
+		err := rows.Scan(&own, &word, &c.Spam, &c.Ham)
+		seen := counts[word]
+		if own {
+			seen.Own = c
+		} else {
+			seen.Others = c
+		}
+		counts[word] = seen
+		return err
+	}); err != nil {
+		return false, 0, err
+	}
+	total, limit := counts[0], bayes.Spam
+	if !total.Own.Enough() {
+		if !total.Others.EnoughOfOthers() {
+			return false, 0, nil
+		}
+		limit = bayes.Sure
+	}
+	known := make([]bayes.Seen, 0, len(counts))
+	for _, word := range words {
+		if seen, ok := counts[word]; ok && word != 0 {
+			known = append(known, seen)
 		}
 	}
-	return scores, nil
+	score = bayes.Score(total, known)
+	return score >= limit, score, nil
 }

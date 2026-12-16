@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gsid-nl/misiv-server/internal/bayes"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/message"
 )
@@ -286,27 +285,8 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 		return Arrival{}, err
 	}
 	if role == RoleInbox {
-		scores, err := s.scores(ctx, to.Filtered, message)
-		if err != nil {
+		if out.Junk, err = s.judge(ctx, to, accounts, message); err != nil {
 			return Arrival{}, err
-		}
-		for account, score := range scores {
-			if score < bayes.Spam {
-				continue
-			}
-			if to.Author.Domain != "" {
-				known, err := s.wroteTo(ctx, account, to.Author)
-				if err != nil {
-					return Arrival{}, err
-				}
-				if known {
-					continue
-				}
-			}
-			if out.Junk == nil {
-				out.Junk = map[uint64]float64{}
-			}
-			out.Junk[account] = score
 		}
 		forwards = withoutJunk(forwards, to.Forwards, out.Junk)
 	}

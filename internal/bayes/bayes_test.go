@@ -101,8 +101,47 @@ func TestScore(t *testing.T) {
 		{"a very long one", total, list(5000, Counts{Spam: 50}), 0.99, 1},
 		{"more than there can be", total, list(50, Counts{Spam: 500, Ham: 1}), 0.95, 1},
 	} {
+		var own, others []Seen
+		for _, w := range test.words {
+			own, others = append(own, Seen{Own: w}), append(others, Seen{Others: w})
+		}
+		if got := Score(Seen{Own: test.total}, own); got < test.least || got > test.most {
+			t.Errorf("%s: %f", test.name, got)
+		}
+		if got := Score(Seen{Others: test.total}, others); got < test.least || got > test.most {
+			t.Errorf("%s, for others: %f", test.name, got)
+		}
+	}
+
+	// What somebody says goes before what others do, when they say it often enough.
+	everybody := Seen{Counts{Spam: 50, Ham: 100}, Counts{Spam: 5000, Ham: 5000}}
+	mail := func(n int, w Seen) []Seen { return slices.Repeat([]Seen{w}, n) }
+	for _, test := range []struct {
+		name        string
+		total       Seen
+		words       []Seen
+		least, most float64
+	}{
+		{"spam for others, once not", everybody, mail(20, Seen{Counts{Ham: 1}, Counts{Spam: 1000}}), 0.95, 1},
+		{"spam for others, often not", everybody, mail(20, Seen{Counts{Ham: 20}, Counts{Spam: 1000}}), 0, 0.05},
+		{"spam for others, always as well", everybody, mail(20, Seen{Counts{Spam: 20}, Counts{Spam: 1000}}), 0.99, 1},
+		{"for others it is not", everybody, mail(20, Seen{Counts{Spam: 20}, Counts{Ham: 1000}}), 0.95, 1},
+		{"others hardly know it", everybody, mail(20, Seen{Counts{Ham: 5}, Counts{Spam: 1}}), 0, 0.05},
+		{"nothing said yet", Seen{Counts{Ham: 1}, everybody.Others}, mail(20, Seen{Counts{Ham: 1}, Counts{Spam: 1000}}), 0.99, 1},
+	} {
 		if got := Score(test.total, test.words); got < test.least || got > test.most {
 			t.Errorf("%s: %f", test.name, got)
+		}
+	}
+}
+
+func TestEnough(t *testing.T) {
+	for c, want := range map[Counts][2]bool{
+		{}: {false, false}, {10, 20}: {true, false}, {9, 500}: {false, false}, {500, 19}: {false, false},
+		{100, 200}: {true, true}, {99, 500}: {true, false}, {500, 199}: {true, false},
+	} {
+		if got := [2]bool{c.Enough(), c.EnoughOfOthers()}; got != want {
+			t.Errorf("%+v: %v", c, got)
 		}
 	}
 }

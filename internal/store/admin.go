@@ -394,7 +394,7 @@ func (s *Store) emptyAccount(ctx context.Context, tx *sql.Tx, account uint64) (m
 	}
 	// These can have many rows for each message.
 	const most = 10_000
-	for _, table := range []string{"word_segments", "spam_lessons", "spam_learned", "spam_words", "written_to", "thread_refs", "destroyed"} {
+	for _, table := range []string{"word_segments", "spam_lessons", "spam_learned", "spam_words", "spam_shares", "written_to", "thread_refs", "destroyed"} {
 		result, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id = ? LIMIT ?", account, most)
 		if err != nil {
 			return false, err

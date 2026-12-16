@@ -113,7 +113,7 @@ func (d *deliverer) deliverTo(route store.Route, w *item, notify store.Notify) e
 		return err
 	}
 	// Somebody who logged in here sent it, or it is a report of this server: that is no spam.
-	route.Filtered = nil
+	route.Trusted = true
 	arrival, err := d.Store.Deliver(d.ctx, route, store.RoleInbox, spool, time.Now(), forwards)
 	if len(arrival.Due) > 0 {
 		d.Outbox.Publish(arrival.Due)

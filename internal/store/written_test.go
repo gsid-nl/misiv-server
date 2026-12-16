@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestWroteTo(t *testing.T) {
+func TestTrusts(t *testing.T) {
 	f := newFixture(t)
 	other := f.addAccount("bob@example.com", 0)
 	var deliveries []uint64
@@ -30,11 +30,11 @@ func TestWroteTo(t *testing.T) {
 			"grace@example.org": true, "GRACE@example.org": true, "h\u00e9l\u00e8ne@example.net": true, "a@example.org": true, "grace@example.net": false,
 			"answered@example.org": false, "forwarded@example.org": false, "bounced@example.org": false, "eve@example.org": false,
 		} {
-			if wrote, err := f.wroteTo(f.ctx, f.account, to(addr)[0].Address); err != nil || wrote != want {
+			if wrote, err := f.trusts(f.ctx, f.account, to(addr)[0].Address); err != nil || wrote != want {
 				t.Errorf("%s: wrote to %s: %v, %v", when, addr, wrote, err)
 			}
 		}
-		if wrote, err := f.wroteTo(f.ctx, other, to("eve@example.org")[0].Address); err != nil || !wrote {
+		if wrote, err := f.trusts(f.ctx, other, to("eve@example.org")[0].Address); err != nil || !wrote {
 			t.Errorf("%s: another account: %v, %v", when, wrote, err)
 		}
 	}

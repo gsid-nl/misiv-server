@@ -49,6 +49,9 @@ type Store struct {
 	secrets map[string][]byte
 	// statements are those of often, by their text.
 	statements map[string]*sql.Stmt
+	// shared is what sharedFilter found, until sharedUntil.
+	shared      bool
+	sharedUntil time.Time
 }
 
 // New makes a store. Every change is signalled on hub after it is committed.

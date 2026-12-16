@@ -28,10 +28,13 @@ var ErrLoop = errors.New("the address forwards its mail to itself")
 type Route struct {
 	// Accounts are those that get it in their mailbox, each of them once.
 	Accounts []uint64
-	// Filtered are those of them whose own spam filter looks at it.
-	Filtered []uint64
-	// Author is who certainly wrote it, or nobody when that is not sure. The filter of an account that
-	// wrote to them before does not take it for spam.
+	// Taught are those of them who taught their spam filter enough. For the others it is the one that
+	// learned from everybody.
+	Taught []uint64
+	// Trusted: somebody who logged in here wrote it, or this server did. No filter looks at it.
+	Trusted bool
+	// Author is who certainly wrote it, or nobody when that is not sure. No filter takes it for spam for an
+	// account that wrote to them before.
 	Author address.Address
 	// Away are those of them that can have an answer for who writes to them.
 	Away     []uint64
@@ -55,9 +58,9 @@ func (r *Route) Add(other Route) {
 			r.Accounts = append(r.Accounts, account)
 		}
 	}
-	for _, account := range other.Filtered {
-		if !slices.Contains(r.Filtered, account) {
-			r.Filtered = append(r.Filtered, account)
+	for _, account := range other.Taught {
+		if !slices.Contains(r.Taught, account) {
+			r.Taught = append(r.Taught, account)
 		}
 	}
 	for _, account := range other.Away {
@@ -144,7 +147,7 @@ func (r *router) add(ctx context.Context, a address.Address) error {
 		} else if account = found.account; !slices.Contains(r.route.Accounts, account) {
 			r.route.Accounts = append(r.route.Accounts, account)
 			if found.filters {
-				r.route.Filtered = append(r.route.Filtered, account)
+				r.route.Taught = append(r.route.Taught, account)
 			}
 			if found.away {
 				r.route.Away = append(r.route.Away, account)

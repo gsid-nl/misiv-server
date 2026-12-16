@@ -6,6 +6,12 @@
 // such as those of https://spamassassin.apache.org/old/publiccorpus/:
 //
 //	go run ./bench/spam -spam dir,dir -ham dir,dir
+//
+// Or it measures what the filter of everybody does for each of some people, when it learned from the
+// others. Every one has a directory, with spam and ham in it, such as those of
+// https://www2.aueb.gr/users/ion/data/enron-spam/:
+//
+//	go run ./bench/spam -people enron1,enron2,enron3,enron4,enron5,enron6
 package main
 
 import (
@@ -16,6 +22,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,8 +35,17 @@ func main() {
 	hamDirs := flag.String("ham", "", "directories with other mail, separated by commas")
 	text := flag.Bool("text", false, "leave the header out, except for the subject and the type")
 	show := flag.Int("show", 0, "how many wrong ones to show of the last round")
+	people := flag.String("people", "", "directories of people, separated by commas")
 	flag.Parse()
-	spam, ham := read(*spamDirs, *text), read(*hamDirs, *text)
+	if *people != "" {
+		shared(strings.Split(*people, ","))
+		return
+	}
+	have := whole
+	if *text {
+		have = withoutHeader
+	}
+	spam, ham := read(*spamDirs, have), read(*hamDirs, have)
 	fmt.Printf("%d spam, %d other\n", len(spam), len(ham))
 	for _, size := range [][2]int{{10, 100}, {25, 100}, {50, 100}, {100, 200}, {250, 500}, {700, 1400}} {
 		const rounds = 5
@@ -39,29 +55,9 @@ func main() {
 			for _, list := range [][]mail{spam, ham} {
 				random.Shuffle(len(list), func(i, j int) { list[i], list[j] = list[j], list[i] })
 			}
-			total := bayes.Counts{Spam: uint32(size[0]), Ham: uint32(size[1])}
-			known := map[uint64]bayes.Counts{}
-			for _, m := range spam[:size[0]] {
-				for _, w := range m.words {
-					c := known[w]
-					c.Spam++
-					known[w] = c
-				}
-			}
-			for _, m := range ham[:size[1]] {
-				for _, w := range m.words {
-					c := known[w]
-					c.Ham++
-					known[w] = c
-				}
-			}
-			score := func(m mail) float64 {
-				counts := make([]bayes.Counts, len(m.words))
-				for i, w := range m.words {
-					counts[i] = known[w]
-				}
-				return bayes.Score(total, counts)
-			}
+			f := learnt{}
+			f.learn(spam[:size[0]], ham[:size[1]])
+			score := func(m mail) float64 { return score(m, f, learnt{}) }
 			for _, m := range spam[size[0]:] {
 				ofSpam++
 				if s := score(m); s < bayes.Spam {
@@ -87,12 +83,86 @@ func main() {
 	}
 }
 
+// shared has the filter learn as much from each of the others, and then judge what somebody gets who
+// taught their own more and more.
+func shared(dirs []string) {
+	var spam, ham [][]mail
+	for _, dir := range dirs {
+		spam, ham = append(spam, read(filepath.Join(dir, "spam"), onlySubject)), append(ham, read(filepath.Join(dir, "ham"), onlySubject))
+	}
+	for _, size := range [][4]int{
+		{1000, 2000, 0, 0}, {0, 0, 10, 50}, {1000, 2000, 10, 50}, {0, 0, 50, 100}, {1000, 2000, 50, 100}, {0, 0, 200, 400}, {1000, 2000, 200, 400},
+	} {
+		var found, wrong, ofSpam, ofHam int
+		for person := range dirs {
+			random := rand.New(rand.NewPCG(1, uint64(person)))
+			for _, list := range slices.Concat(spam, ham) {
+				random.Shuffle(len(list), func(i, j int) { list[i], list[j] = list[j], list[i] })
+			}
+			own, others := learnt{}, learnt{}
+			for other := range dirs {
+				if n := len(dirs) - 1; other != person {
+					others.learn(spam[other][:size[0]/n], ham[other][:size[1]/n])
+				}
+			}
+			own.learn(spam[person][:size[2]], ham[person][:size[3]])
+			limit := bayes.Spam
+			if !own[0].Enough() {
+				limit = bayes.Sure
+			}
+			for _, m := range spam[person][size[2]:] {
+				ofSpam++
+				if score(m, own, others) >= limit {
+					found++
+				}
+			}
+			for _, m := range ham[person][size[3]:] {
+				ofHam++
+				if score(m, own, others) >= limit {
+					wrong++
+				}
+			}
+		}
+		fmt.Printf("learned from %4d spam and %4d other of others, and %3d and %3d of their own: %5.1f%% of the spam found, %.2f%% of the other mail taken for spam\n",
+			size[0], size[1], size[2], size[3], 100*float64(found)/float64(ofSpam), 100*float64(wrong)/float64(ofHam))
+	}
+}
+
+// learnt is in how many messages every word was. 0 is for all messages.
+type learnt map[uint64]bayes.Counts
+
+func (l learnt) learn(spam, ham []mail) {
+	for _, m := range spam {
+		for _, w := range append(m.words, 0) {
+			c := l[w]
+			c.Spam++
+			l[w] = c
+		}
+	}
+	for _, m := range ham {
+		for _, w := range append(m.words, 0) {
+			c := l[w]
+			c.Ham++
+			l[w] = c
+		}
+	}
+}
+
+func score(m mail, own, others learnt) float64 {
+	seen := make([]bayes.Seen, len(m.words))
+	for i, w := range m.words {
+		seen[i] = bayes.Seen{Own: own[w], Others: others[w]}
+	}
+	return bayes.Score(bayes.Seen{Own: own[0], Others: others[0]}, seen)
+}
+
 type mail struct {
 	name  string
 	words []uint64
 }
 
-func read(dirs string, text bool) []mail {
+// read reads all messages in directories. have makes them of what is in the files.
+func read(dirs string, have func([]byte) []byte) []mail {
 	var list []mail
 	var took time.Duration
 	words := 0
@@ -116,16 +186,14 @@ func read(dirs string, text bool) []mail {
 			if err := message.Normalize(&b, bytes.NewReader(raw)); err != nil {
 				log.Fatal(err)
 			}
-			if text {
-				b = withoutHeader(b.Bytes())
-			}
+			text := have(b.Bytes())
 			start := time.Now()
-			content, err := message.Parse(bytes.NewReader(b.Bytes()))
+			content, err := message.Parse(bytes.NewReader(text))
 			if err != nil {
 				log.Fatal(err)
 			}
 			m := mail{name: filepath.Join(dir, f.Name())}
-			if m.words, err = bayes.Words(content, bytes.NewReader(b.Bytes())); err != nil {
+			if m.words, err = bayes.Words(content, bytes.NewReader(text)); err != nil {
 				log.Fatal(err)
 			}
 			took += time.Since(start)
@@ -137,12 +205,20 @@ func read(dirs string, text bool) []mail {
 	return list
 }
 
-func withoutHeader(raw []byte) (b bytes.Buffer) {
+func whole(raw []byte) []byte { return raw }
+
+// onlySubject is for files with the subject on the first line and the text right below it.
+func onlySubject(raw []byte) []byte {
+	subject, text, _ := bytes.Cut(raw, []byte("\r\n"))
+	return slices.Concat(subject, []byte("\r\n\r\n"), text)
+}
+
+func withoutHeader(raw []byte) []byte {
 	header, size, err := message.ReadHeader(bytes.NewReader(raw))
 	if err != nil {
-		b.Write(raw)
-		return b
+		return raw
 	}
+	var b bytes.Buffer
 	for _, f := range header {
 		if name := strings.ToLower(f.Name); name == "subject" || strings.HasPrefix(name, "content-") {
 			b.Write(f.Raw)
@@ -150,5 +226,5 @@ func withoutHeader(raw []byte) (b bytes.Buffer) {
 	}
 	b.WriteString("\r\n")
 	b.Write(raw[size:])
-	return b
+	return b.Bytes()
 }

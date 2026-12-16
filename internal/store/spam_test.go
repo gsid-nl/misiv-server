@@ -210,7 +210,7 @@ func TestFilter(t *testing.T) {
 	f.update(read...)
 	for i, id := range spam {
 		if i == 9 {
-			if r := route(); len(r.Filtered) != 0 {
+			if r := route(); len(r.Taught) != 0 {
 				t.Error("the filter works after 9 messages")
 			}
 		}
@@ -221,7 +221,7 @@ func TestFilter(t *testing.T) {
 		t.Errorf("learned %+v", got)
 	}
 	to := route()
-	if len(to.Filtered) != 1 || to.Filtered[0] != f.account || len(to.Accounts) != 2 {
+	if len(to.Taught) != 1 || to.Taught[0] != f.account || len(to.Accounts) != 2 {
 		t.Fatalf("the route is %+v", to)
 	}
 
