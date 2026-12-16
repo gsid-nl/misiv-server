@@ -177,46 +177,47 @@ func (f found) full(size int64) bool {
 // lookUp finds an address, or the one without what comes after the plus.
 func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 	base, _, _ := strings.Cut(a.Local, "+")
-	rows, err := s.db.QueryContext(ctx, `SELECT a.local_part, COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(a.keep_mail, 0), f.destination,
-			EXISTS (SELECT 1 FROM domains o WHERE o.name = f.destination_domain)
+	var domain uint64
+	var local sql.NullString
+	var forwards bool
+	var f found
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
 		LEFT JOIN accounts c ON c.id = a.account_id
-		LEFT JOIN forwards f ON f.domain_id = a.domain_id AND f.local_part = a.local_part
-		WHERE d.name = ? ORDER BY a.local_part = ? DESC, f.created_at, f.destination`, a.Local, base, a.Domain, a.Local)
+		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).
+		Scan(&domain, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota)
+	if errors.Is(err, sql.ErrNoRows) {
+		return found{}, ErrNoDomain
+	}
 	if err != nil {
 		return found{}, err
 	}
-	var result found
-	known := false
-	if err := scanAll(rows, func() error {
-		var one found
-		var local, to sql.NullString
-		var here bool
-		if err := rows.Scan(&local, &one.account, &one.used, &one.quota, &one.keep, &to, &here); err != nil {
-			return err
-		}
-		if known = true; !local.Valid {
-			return nil
-		}
-		if one.address = (address.Address{Local: local.String, Domain: a.Domain}); result.address == (address.Address{}) {
-			result = one
-		}
-		// When the whole address exists, its rows come first, and the others do not count.
-		if to.Valid && one.address == result.address {
-			result.forwards = append(result.forwards, destination{split(to.String), here})
-		}
-		return nil
-	}); err != nil {
-		return found{}, err
-	}
-	switch {
-	case !known:
-		return found{}, ErrNoDomain
-	case result.address == address.Address{}:
+	if !local.Valid {
 		return found{}, ErrNotFound
 	}
-	return result, nil
+	f.address = address.Address{Local: local.String, Domain: a.Domain}
+	if !forwards {
+		return f, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT f.destination, EXISTS (SELECT 1 FROM domains d WHERE d.name = f.destination_domain)
+		FROM forwards f WHERE f.domain_id = ? AND f.local_part = ? ORDER BY f.created_at, f.destination`, domain, local.String)
+	if err != nil {
+		return found{}, err
+	}
+	err = scanAll(rows, func() error {
+		var to string
+		var here bool
+		err := rows.Scan(&to, &here)
+		if err == nil {
+			f.forwards = append(f.forwards, destination{split(to), here})
+		}
+		return err
+	})
+	if err == nil && f.account == 0 && len(f.forwards) == 0 {
+		err = ErrNotFound // it was removed just now
+	}
+	return f, err
 }
 
 // split reads an address from the database.
@@ -251,8 +252,8 @@ func (s *Store) AddForward(ctx context.Context, a, to address.Address) error {
 			return fmt.Errorf("%s: %w", a, ErrLoop)
 		}
 		// This also locks the row, so the count stays right.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, created_at) VALUES (?, ?, NULL, ?)
-			ON DUPLICATE KEY UPDATE local_part = VALUES(local_part)`, domain, a.Local, s.now()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, has_forwards, created_at) VALUES (?, ?, NULL, 1, ?)
+			ON DUPLICATE KEY UPDATE has_forwards = 1`, domain, a.Local, s.now()); err != nil {
 			return err
 		}
 		var count int
@@ -294,7 +295,7 @@ func (s *Store) RemoveForward(ctx context.Context, a, to address.Address) error 
 		if n, err := result.RowsAffected(); err != nil || n == 0 {
 			return errors.Join(err, fmt.Errorf("%s to %s: %w", a, to, ErrNotFound))
 		}
-		change := "UPDATE addresses SET keep_mail = 1"
+		change := "UPDATE addresses SET keep_mail = 1, has_forwards = 0"
 		if !account.Valid {
 			change = "DELETE FROM addresses"
 		}
@@ -310,8 +311,8 @@ func (s *Store) KeepForwarded(ctx context.Context, a address.Address, keep bool)
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var account sql.NullInt64
 		var forwards bool
-		if err := tx.QueryRowContext(ctx, `SELECT a.account_id, EXISTS (SELECT 1 FROM forwards f WHERE f.domain_id = a.domain_id AND f.local_part = a.local_part)
-			FROM addresses a JOIN domains d ON d.id = a.domain_id WHERE d.name = ? AND a.local_part = ? FOR UPDATE`, a.Domain, a.Local).Scan(&account, &forwards); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT a.account_id, a.has_forwards FROM addresses a JOIN domains d ON d.id = a.domain_id
+			WHERE d.name = ? AND a.local_part = ? FOR UPDATE`, a.Domain, a.Local).Scan(&account, &forwards); err != nil {
 			return fmt.Errorf("address %s: %w", a, notFound(err))
 		}
 		if !account.Valid {
