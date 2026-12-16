@@ -197,7 +197,8 @@ Misiv server is available under the [GNU Affero General Public License, version 
 A commercial license is available from GSID for use without the AGPL's obligations, such as
 building it into a closed product.
 
-Because of the dual license, contributions need a contributor license agreement (CLA). It will
-be published here; until then, issues are welcome and pull requests have to wait.
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Because of the two licenses they
+need a [Contributor License Agreement](CLA.md), which you sign in your first pull request. You keep
+the copyright on your work, and it stays open source.
 
 Copyright 2026 GSID.

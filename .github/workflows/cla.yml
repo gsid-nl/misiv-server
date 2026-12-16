@@ -1,0 +1,22 @@
+# Looks whether who opens a pull request signed CLA.md, by adding themselves to CONTRIBUTORS.md. Who
+# reviews it looks at the authors of the commits, and at the line itself.
+name: cla
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  signed:
+    if: github.event.pull_request.user.type != 'Bot' && !contains(fromJSON('["OWNER", "MEMBER"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          grep -qiE "^\|[^|]+\| *$AUTHOR *\|" CONTRIBUTORS.md && exit
+          echo "::error::Please read CLA.md, and sign it by adding a line for $AUTHOR to CONTRIBUTORS.md in this pull request"
+          exit 1
