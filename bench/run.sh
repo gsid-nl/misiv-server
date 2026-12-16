@@ -5,7 +5,11 @@
 #   bench/run.sh misiv            or: bench/run.sh postfix, or: bench/run.sh exim
 #
 # With BENCH_READ=100000 it measures reading a mailbox of that many messages instead, over
-# JMAP or over IMAP. See bench/read.
+# JMAP and over IMAP. See bench/read. With BENCH_READ_OVER=imap it leaves JMAP out. With
+# BENCH_IDLE=1000 it measures the memory of that many connections in IDLE.
+#
+# MariaDB gets 1 GB to keep tables in, as a server would have; its default of 128 MB is for a
+# small computer. The others have all free memory for that: the files that Linux keeps there.
 #
 # With BENCH_SEND=1 it measures sending instead: from a mail program that logs in, until the
 # message is at a server that throws it away (bench/sink). That needs the source of LessorMQ,
@@ -54,12 +58,13 @@ if [ "$WHAT" != misiv ]; then
   delivered() { docker exec misiv-bench sh -c 'find /srv/mail -path "*/new/*" -type f | wc -l'; }
 else
   docker run -d --name misiv-bench "${LIMITS[@]}" --network host -e MARIADB_ROOT_PASSWORD=bench -e MARIADB_DATABASE=misiv \
-    "${BENCH_MARIADB:-mariadb:11.8}" --port=33063 --bind-address=127.0.0.1 ${BENCH_MARIADB_ARGS:-} >/dev/null
+    "${BENCH_MARIADB:-mariadb:11.8}" --port=33063 --bind-address=127.0.0.1 ${BENCH_MARIADB_ARGS---innodb-buffer-pool-size=1G} >/dev/null
   wait_for docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -e 'SELECT 1'
   ADDR=127.0.0.1:2526
   export MISIV_DATABASE_URL=mysql://root:bench@127.0.0.1:33063/misiv MISIV_DATA_DIR=$TMP/data MISIV_HOSTNAME=mx.example.com
   export MISIV_SMTP_LISTEN=$ADDR MISIV_JMAP_LISTEN=127.0.0.1:8098 MISIV_HTTP_LISTEN=127.0.0.1:8099 MISIV_LOG_LEVEL=${BENCH_LOG_LEVEL:-info}
   export MISIV_SMTP_MAX_CONNECTIONS_PER_IP=1000
+  export MISIV_IMAP_LISTEN=127.0.0.1:2143 MISIV_IMAP_TLS_LISTEN= MISIV_IMAP_MAX_CONNECTIONS_PER_IP=20000
   "$TMP/misiv-server" domain:add example.com 2>/dev/null
   seq 0 99 | xargs -P 8 -I{} sh -c "echo testtest | '$TMP/misiv-server' account:add u{}@example.com"
   if [ -n "${BENCH_SEND:-}" ]; then
@@ -101,6 +106,20 @@ measure() { # connections, messages, bytes, recipients
   ended=$(date +%s.%N)
   awk -v b="$began" -v e="$ended" -v n="$2" 'BEGIN { printf "%42s all delivered after %.2fs: %.0f/s\n", "", e - b, n / (e - b) }'
 }
+if [ -n "${BENCH_IDLE:-}" ]; then
+  go build -o "$TMP/read" ./bench/read
+  ulimit -n 65536
+  if [ "$WHAT" = misiv ]; then
+    # What logging in took is given back to Linux bit by bit.
+    "$TMP/read" -imap 127.0.0.1:2143 -idle "$BENCH_IDLE" \
+      -show "for after in 3 60 180; do sleep \$((after - \${before:-3})); before=\$after; echo \"server after \${after}s: \$(ps -o rss= -p $SERVER) KB\"; done"
+  else
+    # Memory that processes share counts once.
+    "$TMP/read" -imap 127.0.0.1:2143 -password test -idle "$BENCH_IDLE" \
+      -show "docker exec --privileged misiv-bench sh -c 'cat /proc/[0-9]*/smaps_rollup 2>/dev/null' | awk '/^Pss:/ { n += \$2 } END { print \"server: \" n \" KB\" }'"
+  fi
+  exit
+fi
 if [ -n "${BENCH_READ:-}" ]; then
   go build -o "$TMP/read" ./bench/read
   # Filling the mailbox is not what is measured, so here it does not wait for the disk, and
@@ -126,7 +145,8 @@ PERL
     sql 'SET GLOBAL innodb_flush_log_at_trx_commit = 0'
     "$TMP/load" -addr "$ADDR" -c 50 -n "$BENCH_READ" -users 1
     sql 'SET GLOBAL innodb_flush_log_at_trx_commit = 1'
-    "$TMP/read" -jmap http://127.0.0.1:8098 -n "$BENCH_READ" ${BENCH_READ_ARGS:-}
+    [ "${BENCH_READ_OVER:-jmap}" != jmap ] || "$TMP/read" -jmap http://127.0.0.1:8098 -n "$BENCH_READ" ${BENCH_READ_ARGS:-}
+    [ "${BENCH_READ_OVER:-imap}" != imap ] || "$TMP/read" -imap 127.0.0.1:2143 -n "$BENCH_READ" ${BENCH_READ_ARGS:-}
   fi
   exit
 fi

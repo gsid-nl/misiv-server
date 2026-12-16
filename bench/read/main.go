@@ -17,6 +17,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,7 +45,13 @@ func main() {
 	password := flag.String("password", "testtest", "of u0@example.com")
 	count := flag.Int("n", 100_000, "messages in the mailbox")
 	write := flag.Bool("write", true, "also change flags")
+	idle := flag.Int("idle", 0, "instead of that, hold this many connections of IMAP in IDLE, of u0 to u99")
+	show := flag.String("show", "", "a command to run while they are")
 	flag.Parse()
+	if *idle > 0 {
+		waitTogether(*imapAddr, *password, *idle, *show)
+		return
+	}
 	connect := func() client {
 		if *jmapURL != "" {
 			return newJMAP(*jmapURL, *password)
@@ -70,6 +77,15 @@ func main() {
 	step("list 50 halfway", 20, func(c client, i int) { c.list(*count/2 + 50*i) })
 	step("read a message", 200, func(c client, _ int) { c.read(rand.IntN(*count)) })
 	step("search the subjects", 10, func(c client, i int) { c.search(strconv.Itoa(*count - 1000 + i)) })
+	if c, ok := c.(*imap); ok {
+		// What a program does that keeps a copy of the mailbox.
+		some := func() string { first := 1 + rand.IntN(*count-5000); return fmt.Sprintf("%d:%d", first, first+4999) }
+		step("get the flags of all messages", 10, func(client, int) { c.do("UID FETCH 1:* (FLAGS)") })
+		step("get the headers of 5000, the first time", 1, func(client, int) { c.headers("1:5000") })
+		step("get the headers of 5000 again", 10, func(client, int) { c.headers("1:5000") })
+		step("search what is not read", 10, func(client, int) { c.do("SEARCH UNSEEN") })
+		step("search the text of 5000", 10, func(client, int) { c.do("SEARCH " + some() + " BODY nowhere") })
+	}
 	step("ask for news", 200, func(c client, _ int) { c.news() })
 	if *write {
 		step("mark one as read", 50, func(c client, i int) { c.flag(1, i%2 == 0) })
@@ -230,7 +246,9 @@ type imap struct {
 	count int
 }
 
-func newIMAP(addr, password string) *imap {
+func newIMAP(addr, password string) *imap { return newIMAPOf("u0@example.com", addr, password) }
+
+func newIMAPOf(user, addr, password string) *imap {
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
@@ -239,7 +257,7 @@ func newIMAP(addr, password string) *imap {
 	if _, err := c.r.ReadString('\n'); err != nil {
 		log.Fatal(err)
 	}
-	c.do("LOGIN u0@example.com " + password)
+	c.do("LOGIN " + user + " " + password)
 	return c
 }
 
@@ -301,4 +319,67 @@ func (c *imap) flag(n int, read bool) {
 		sign = "+"
 	}
 	c.do(fmt.Sprintf(`STORE %d:%d %sFLAGS (\Seen)`, c.count-n+1, c.count, sign))
+}
+
+func (c *imap) headers(messages string) {
+	c.do("FETCH " + messages + " (UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID REFERENCES CONTENT-TYPE)])")
+}
+
+// waitTogether opens connections that all wait in IDLE, runs a command, and then measures how
+// long it takes until they hear of a new message.
+func waitTogether(addr, password string, count int, show string) {
+	const users = 100
+	connected := make([]*imap, count)
+	began := time.Now()
+	var ready sync.WaitGroup
+	for worker := range 50 {
+		ready.Go(func() {
+			for i := worker; i < count; i += 50 {
+				c := newIMAPOf(fmt.Sprintf("u%d@example.com", i%users), addr, password)
+				c.do("SELECT INBOX")
+				if _, err := io.WriteString(c.conn, "i IDLE\r\n"); err != nil {
+					log.Fatal(err)
+				}
+				if line, err := c.r.ReadString('\n'); err != nil || line[0] != '+' {
+					log.Fatal(line, err)
+				}
+				connected[i] = c
+			}
+		})
+	}
+	ready.Wait()
+	fmt.Printf("%d connections in IDLE after %v\n", count, time.Since(began).Round(time.Millisecond))
+	if show != "" {
+		time.Sleep(3 * time.Second)
+		out, err := exec.Command("sh", "-c", show).CombinedOutput()
+		fmt.Print(string(out))
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	var heard sync.WaitGroup
+	late := make([]time.Duration, count)
+	c := newIMAPOf("u0@example.com", addr, password)
+	told := 0
+	began = time.Now()
+	for i := 0; i < count; i += users {
+		told++
+		heard.Go(func() {
+			for {
+				line, err := connected[i].r.ReadString('\n')
+				if err != nil {
+					log.Fatal(err)
+				}
+				if strings.HasSuffix(line, " EXISTS\r\n") {
+					late[i] = time.Since(began)
+					return
+				}
+			}
+		})
+	}
+	const text = "Subject: News\r\n\r\nNews\r\n"
+	c.do(fmt.Sprintf("APPEND INBOX {%d+}\r\n%s", len(text), text))
+	heard.Wait()
+	slices.Sort(late)
+	fmt.Printf("%d connections of one account heard of a new message within %v\n", told, late[count-1].Round(10*time.Microsecond))
 }
