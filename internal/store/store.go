@@ -84,10 +84,10 @@ func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, 
 	return err
 }
 
-// changed tells everybody who wants to know that a change was committed.
-func (s *Store) changed(ctx context.Context, account, modseq uint64) {
+// changed tells everybody who wants to know that changes were committed.
+func (s *Store) changed(ctx context.Context, account uint64, modseqs ...uint64) {
 	if own, ok := ctx.Value(ownKey{}).(*Own); ok {
-		own.modseqs = append(own.modseqs, modseq)
+		own.modseqs = append(own.modseqs, modseqs...)
 	}
 	s.hub.Changed(account)
 }

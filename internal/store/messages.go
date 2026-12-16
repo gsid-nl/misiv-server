@@ -67,65 +67,96 @@ type Added struct {
 
 // AddMessage puts a message in an account, with the next UID in each of its mailboxes.
 func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (Added, error) {
-	keywords, err := joinKeywords(m.Keywords)
+	added, err := s.AddMessages(ctx, account, []NewMessage{m})
 	if err != nil {
 		return Added{}, err
 	}
-	if m.Flags&^allFlags != 0 {
-		return Added{}, fmt.Errorf("flags %b: %w", m.Flags, ErrInvalid)
+	return added[0], nil
+}
+
+// AddMessages puts messages in an account, all of them or none.
+func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewMessage) ([]Added, error) {
+	type adding struct {
+		*incoming
+		keywords  string
+		mailboxes []uint64
 	}
-	mailboxes := slices.Clone(m.Mailboxes)
-	slices.Sort(mailboxes)
-	mailboxes = slices.Compact(mailboxes)
-	if len(mailboxes) == 0 {
-		return Added{}, fmt.Errorf("a message without a mailbox: %w", ErrInvalid)
-	}
-	var incoming *incoming
-	if m.Content != nil {
-		incoming, err = s.read(m.Content)
-	} else {
-		incoming, err = s.readBlob(ctx, m.Blob)
-	}
-	if err != nil {
-		return Added{}, err
-	}
-	var id, thread, modseq uint64
-	var uid uint32
-	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		stored, err := s.addBlob(ctx, tx, incoming)
+	list := make([]adding, len(messages))
+	for i, m := range messages {
+		keywords, err := joinKeywords(m.Keywords)
 		if err != nil {
-			return fmt.Errorf("blob %s: %w", incoming.ref.ID, err)
+			return nil, err
 		}
+		if m.Flags&^allFlags != 0 {
+			return nil, fmt.Errorf("flags %b: %w", m.Flags, ErrInvalid)
+		}
+		mailboxes := slices.Clone(m.Mailboxes)
+		slices.Sort(mailboxes)
+		mailboxes = slices.Compact(mailboxes)
+		if len(mailboxes) == 0 {
+			return nil, fmt.Errorf("a message without a mailbox: %w", ErrInvalid)
+		}
+		var incoming *incoming
+		if m.Content != nil {
+			incoming, err = s.read(m.Content)
+		} else {
+			incoming, err = s.readBlob(ctx, m.Blob)
+		}
+		if err != nil {
+			return nil, err
+		}
+		list[i] = adding{incoming, keywords, mailboxes}
+	}
+	added, modseqs := make([]Added, len(list)), make([]uint64, len(list))
+	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
+		var waiting []func() error
 		defer func() {
-			if failed := stored(); failed != nil && err == nil {
-				err = fmt.Errorf("blob %s: %w", incoming.ref.ID, failed)
+			for i, stored := range waiting {
+				if failed := stored(); failed != nil && err == nil {
+					err = fmt.Errorf("blob %s: %w", list[i].ref.ID, failed)
+				}
 			}
 		}()
-		size := incoming.ref.Size
-		modseq, err = next(ctx, tx, `UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ?
-			WHERE id = ? AND (quota_bytes IS NULL OR used_bytes + ? <= quota_bytes)`, size, account, size)
-		if errors.Is(err, ErrNotFound) {
-			var one int
-			if err := tx.QueryRowContext(ctx, "SELECT 1 FROM accounts WHERE id = ?", account).Scan(&one); err != nil {
-				return notFound(err)
+		// All blobs come before the account, see holdBlob.
+		for _, m := range list {
+			stored, err := s.addBlob(ctx, tx, m.incoming)
+			if err != nil {
+				return fmt.Errorf("blob %s: %w", m.ref.ID, err)
 			}
-			return ErrOverQuota
+			waiting = append(waiting, stored)
 		}
-		if err != nil {
-			return err
+		for i, m := range list {
+			size := m.ref.Size
+			modseq, err := next(ctx, tx, `UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ?
+				WHERE id = ? AND (quota_bytes IS NULL OR used_bytes + ? <= quota_bytes)`, size, account, size)
+			if errors.Is(err, ErrNotFound) {
+				var one int
+				if err := tx.QueryRowContext(ctx, "SELECT 1 FROM accounts WHERE id = ?", account).Scan(&one); err != nil {
+					return notFound(err)
+				}
+				return ErrOverQuota
+			}
+			if err != nil {
+				return err
+			}
+			var thread uint64
+			expression, args := threadExpression(account, m.refs)
+			if err := tx.QueryRowContext(ctx, "SELECT COALESCE("+expression+", ?)", append(args, modseq)...).Scan(&thread); err != nil {
+				return err
+			}
+			id, uid, err := insertMessage(ctx, tx, account, modseq, thread, m.incoming, messages[i].ReceivedAt, messages[i].Flags, m.keywords, m.mailboxes)
+			if err != nil {
+				return err
+			}
+			added[i], modseqs[i] = Added{ID: id, Thread: thread, Blob: m.ref, UID: uid}, modseq
 		}
-		expression, args := threadExpression(account, incoming.refs)
-		if err := tx.QueryRowContext(ctx, "SELECT COALESCE("+expression+", ?)", append(args, modseq)...).Scan(&thread); err != nil {
-			return err
-		}
-		id, uid, err = insertMessage(ctx, tx, account, modseq, thread, incoming, m.ReceivedAt, m.Flags, keywords, mailboxes)
-		return err
+		return nil
 	})
 	if err != nil {
-		return Added{}, err
+		return nil, err
 	}
-	s.changed(ctx, account, modseq)
-	return Added{ID: id, Thread: thread, Blob: incoming.ref, UID: uid}, nil
+	s.changed(ctx, account, modseqs...)
+	return added, nil
 }
 
 // incoming is a message that is read and not stored yet.

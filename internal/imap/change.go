@@ -248,93 +248,135 @@ func (c *conn) expunged(ctx context.Context) (string, error) {
 	return "", nil
 }
 
-// append puts a message in a mailbox.
+const (
+	// maxAppend is how many messages one APPEND can have. All of them go in together, and others
+	// wait for the account meanwhile.
+	maxAppend = 20_000
+	// keepAppend is how much of them stays in memory until they go in. The others wait in the blob
+	// store.
+	keepAppend = 4 << 20
+)
+
+// append puts one or more messages in a mailbox, all of them or none (RFC 3502).
 func (c *conn) append(ctx context.Context, p *parser, _ string) (string, error) {
 	p.space()
 	path := p.mailbox()
-	p.space()
-	var flags messageFlags
-	m := store.NewMessage{ReceivedAt: time.Now()}
-	if p.peek('(') {
-		flags = p.flags(false)
+	var n *node
+	var used, quota int64
+	var messages []store.NewMessage
+	var deleted []bool
+	var kept int64
+	defer func() {
+		for _, m := range messages {
+			if m.Content != nil {
+				m.Content.Close()
+			}
+		}
+	}()
+	for p.err == nil && (len(messages) == 0 || p.peek(' ')) {
 		p.space()
-	}
-	if p.peek('"') {
-		m.ReceivedAt = p.dateTime()
-		p.space()
-	}
-	wrapped := p.is("UTF8")
-	if wrapped {
-		p.space()
-		p.need('(')
-	}
-	binary := p.peek('~')
-	size, waits := p.announce()
-	if p.err != nil {
-		return "", p.err
-	}
-	t, err := c.tree(ctx)
-	if err != nil {
-		return "", err
-	}
-	// All that can be wrong is told before the client sends the message, when it waits.
-	n := t.find(path)
-	switch {
-	case n == nil:
-		return "", errTryCreate
-	case size == 0:
-		return "", no("", "The message is empty")
-	case size > c.MaxMessageBytes:
-		return "", errTooBig
-	}
-	if used, quota, _, err := c.Store.Usage(ctx, c.user.Account); err != nil {
-		return "", err
-	} else if quota > 0 && used+size > quota {
-		return "", failure(store.ErrOverQuota)
-	}
-	if err := store.CheckKeywords(flags.keywords); err != nil {
-		return "", failure(err)
-	}
+		var flags messageFlags
+		m := store.NewMessage{ReceivedAt: time.Now()}
+		if p.peek('(') {
+			flags = p.flags(false)
+			p.space()
+		}
+		if p.peek('"') {
+			m.ReceivedAt = p.dateTime()
+			p.space()
+		}
+		wrapped := p.is("UTF8")
+		if wrapped {
+			p.space()
+			p.need('(')
+		}
+		binary := p.peek('~')
+		size, waits := p.announce()
+		if p.err != nil {
+			return "", p.err
+		}
+		// All that can be wrong is told before the client sends the message, when it waits.
+		if n == nil {
+			t, err := c.tree(ctx)
+			if err != nil {
+				return "", err
+			}
+			if n = t.find(path); n == nil {
+				return "", errTryCreate
+			}
+			if used, quota, _, err = c.Store.Usage(ctx, c.user.Account); err != nil {
+				return "", err
+			}
+		}
+		switch used += size; {
+		case size == 0:
+			return "", no("", "The message is empty")
+		case size > c.MaxMessageBytes:
+			return "", errTooBig
+		case quota > 0 && used > quota:
+			return "", failure(store.ErrOverQuota)
+		case len(messages) == maxAppend:
+			return "", no("LIMIT", "These are too many messages for one command")
+		}
+		if err := store.CheckKeywords(flags.keywords); err != nil {
+			return "", failure(err)
+		}
+		if i := len(messages) - 1; i >= 0 {
+			last := &messages[i]
+			if kept += last.Content.Size(); kept > keepAppend {
+				kept -= last.Content.Size()
+				ref, err := c.Store.PutBlob(ctx, last.Content)
+				if err != nil {
+					return "", err
+				}
+				last.Content.Close()
+				last.Content, last.Blob = nil, ref
+			}
+		}
 
-	p.accept(waits)
-	spool := c.Spooler.New(c.MaxMessageBytes)
-	defer spool.Close()
-	failed, err := c.receive(spool, size, binary)
-	if err != nil {
-		return "", err
-	}
-	if p.rest, err = c.readLine(); err != nil {
-		return "", err
-	}
-	if wrapped {
-		p.need(')')
-	}
-	if p.err == nil && p.peek(' ') {
-		p.err = bad("APPEND takes one message")
+		p.accept(waits)
+		m.Content = c.Spooler.New(c.MaxMessageBytes)
+		m.Mailboxes, m.Flags, m.Keywords = []uint64{n.ID}, flags.flags, flags.keywords
+		messages, deleted = append(messages, m), append(deleted, flags.deleted)
+		failed, err := c.receive(m.Content, size, binary)
+		if err != nil {
+			return "", err
+		}
+		if p.rest, err = c.readLine(); err != nil {
+			return "", err
+		}
+		if wrapped {
+			p.need(')')
+		}
+		if errors.Is(failed, blob.ErrTooLarge) {
+			return "", errTooBig
+		}
+		if failed != nil {
+			return "", failed
+		}
 	}
 	if err := p.end(); err != nil {
 		return "", err
 	}
-	if errors.Is(failed, blob.ErrTooLarge) {
-		return "", errTooBig
-	}
-	if failed != nil {
-		return "", failed
-	}
-	m.Content, m.Mailboxes, m.Flags, m.Keywords = spool, []uint64{n.ID}, flags.flags, flags.keywords
-	added, err := c.Store.AddMessage(ctx, c.user.Account, m)
+	added, err := c.Store.AddMessages(ctx, c.user.Account, messages)
 	if errors.Is(err, store.ErrNotFound) {
 		return "", errTryCreate
 	}
 	if err != nil {
 		return "", failure(err)
 	}
-	if flags.deleted {
-		if _, err := c.Store.ChangeMailboxFlags(ctx, c.user.Account, n.ID, uidset.Set{{First: added.UID, Last: added.UID}}, store.MailboxFlags{AddDeleted: true}); err != nil {
+	var uids, gone uidset.Set
+	for i, a := range added {
+		if uids.Add(a.UID); deleted[i] {
+			gone.Add(a.UID)
+		}
+	}
+	if len(gone) > 0 {
+		if _, err := c.Store.ChangeMailboxFlags(ctx, c.user.Account, n.ID, gone, store.MailboxFlags{AddDeleted: true}); err != nil {
 			return "", failure(err)
 		}
 	}
-	return fmt.Sprintf("[APPENDUID %d %d] Added", n.UIDValidity, added.UID), nil
+	return fmt.Sprintf("[APPENDUID %d %s] Added", n.UIDValidity, uids), nil
 }
 
 var errBinary = no("UNKNOWN-CTE", "A line does not end with CR LF: encode what is not text as base64")

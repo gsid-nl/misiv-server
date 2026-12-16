@@ -577,6 +577,67 @@ func TestAppendLimits(t *testing.T) {
 	c.expect("NOOP", "OK")
 }
 
+func TestAppendSeveral(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.logIn()
+	other := f.logIn()
+	other.open("Drafts")
+	first := "Subject: First\r\nMessage-ID: <1@x>\r\n\r\n"
+	c.send(fmt.Sprintf("a APPEND Drafts (\\Seen) {%d}\r\n", len(first)))
+	c.read("+ Go ahead")
+	second := "Subject: Re: First\r\nReferences: <1@x>\r\n\r\n"
+	c.send(first + fmt.Sprintf(" (\\Deleted) \" 5-Mar-2026 08:09:10 +0100\" {%d}\r\n", len(second)))
+	c.read("+ Go ahead")
+	c.send(second + " UTF8 (~{6+}\r\nA: b\r\n)\r\n")
+	line := c.read("a OK [APPENDUID ")
+	if !strings.Contains(line, " 1:3] ") {
+		t.Errorf("got %q", line)
+	}
+	other.ok("NOOP")
+	other.expect("SEARCH ALL", "* SEARCH 1 2 3", "OK")
+	other.expect(`UID FETCH 2 (FLAGS INTERNALDATE)`, `* 2 FETCH (UID 2 FLAGS (\Deleted) INTERNALDATE " 5-Mar-2026 07:09:10 +0000")`, "OK")
+	other.expect("THREAD REFS UTF-8 1:2", "* THREAD (1 2)", "OK")
+
+	// All of them or none, whatever is wrong and wherever.
+	for _, test := range [][2]string{
+		{"{4+}\r\nA: b {0+}\r\n", "NO The message is empty"},
+		{"{4+}\r\nA: b {1500000+}\r\n" + strings.Repeat("x", 1500000) + " {4+}\r\nA: b", "NO [TOOBIG]"},
+		{"{1000000+}\r\n" + strings.Repeat("\n", 1000000) + " {4+}\r\nA: b", "NO [TOOBIG]"},
+		{"{4+}\r\nA: b nonsense", "BAD"},
+		{"{4+}\r\nA: b (\\Seen)", "BAD"},
+		{"{4+}\r\nA: b ", "BAD"},
+		{"{4+}\r\nA: b ~{7+}\r\nA: b\n\r\n {4+}\r\nA: b", "NO [UNKNOWN-CTE]"},
+	} {
+		c.expect("APPEND Archive "+test[0], test[1])
+	}
+	c.expect("APPEND Nowhere {4+}\r\nA: b {4+}\r\nA: b", "NO [TRYCREATE]")
+	c.open("Archive")
+	c.expect("SEARCH ALL", "* SEARCH", "OK")
+
+	// More than stays in memory, with a large one, and the same one twice.
+	var b strings.Builder
+	for i := range 40 {
+		text := fmt.Sprintf("Subject: Message %d\r\n\r\n%s\r\n", i%30, strings.Repeat("x", 200_000+i%30/29*400_000))
+		fmt.Fprintf(&b, " {%d+}\r\n%s", len(text), text)
+	}
+	c.expect("APPEND Archive"+b.String(), "* 40 EXISTS", "OK [APPENDUID")
+	c.expect("SEARCH SUBJECT \"Message 9\"", "* SEARCH 10 40", "OK")
+	if got := c.ok("FETCH 30 (RFC822.SIZE BODY.PEEK[TEXT]<399999.5>)"); !strings.Contains(got[0], "{5}") || !strings.Contains(got[0], "xxxxx") {
+		t.Errorf("got %.200q", got)
+	}
+
+	// The quota is for all of them together.
+	if _, err := f.store.AddAccount(f.ctx, store.NewAccount{
+		Address: address.Address{Local: "grace", Domain: "example.com"}, PasswordHash: password.Hash("secret"), Quota: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c = f.dial()
+	c.ok("LOGIN grace@example.com secret")
+	c.expect("APPEND Drafts {600+}\r\n"+strings.Repeat("x", 600)+" {600}", "NO [OVERQUOTA]")
+	c.expect("GETQUOTA \"\"", `* QUOTA "" (STORAGE 0 1)`, "OK")
+}
+
 const letter = `From: =?utf-8?q?Ren=C3=A9?= <rene@example.org>
 To: "Ada L." <ada@example.com>, grace@example.com
 Subject: =?utf-8?q?Caf=C3=A9?= plans
