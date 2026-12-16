@@ -60,7 +60,8 @@ func main() {
 			for {
 				n := int(next.Add(1)) - 1
 				if n >= *count {
-					s.do("QUIT\r\n", "221")
+					// Saying goodbye takes Exim 200 ms, and that is not what is measured.
+					io.WriteString(conn, "QUIT\r\n")
 					return
 				}
 				content := append(header(*from, n), body...)

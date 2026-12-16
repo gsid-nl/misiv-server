@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# Measures receiving mail: this server with MariaDB, or Postfix with Dovecot, on the same
-# disk and with the same load. See bench/load for what is sent.
+# Measures receiving mail: this server with MariaDB, or Postfix or Exim with Dovecot, on the
+# same disk and with the same load. See bench/load for what is sent.
 #
-#   bench/run.sh misiv            or: bench/run.sh postfix
+#   bench/run.sh misiv            or: bench/run.sh postfix, or: bench/run.sh exim
 #
 # With BENCH_READ=100000 it measures reading a mailbox of that many messages instead, over
 # JMAP or over IMAP. See bench/read.
 #
 # With BENCH_SEND=1 it measures sending instead: from a mail program that logs in, until the
 # message is at a server that throws it away (bench/sink). That needs the source of LessorMQ,
-# in ../lessormq or in BENCH_LESSORMQ. Misiv signs what it sends, and Postfix only with
+# in ../lessormq or in BENCH_LESSORMQ. Misiv signs what it sends, and the others only with
 # BENCH_DKIM=1.
 #
 # Needs Docker. Everything it makes is in a temporary directory and two volumes, and gone
 # when it ends.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-WHAT=${1:?misiv or postfix}
+WHAT=${1:?misiv, postfix or exim}
+case $WHAT in misiv | postfix | exim) ;; *) echo "misiv, postfix or exim" >&2; exit 2 ;; esac
 TMP=$(mktemp -d "${BENCH_DIR:-$HOME/.cache}/misiv-bench.XXXXXX")
 cleanup() {
   set +e
@@ -26,6 +27,9 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+# A server that takes mail faster than it delivers can fill all memory with processes, and then
+# the whole machine stops. With these limits only the container does.
+LIMITS=(--memory "${BENCH_MEMORY:-8g}" --memory-swap "${BENCH_MEMORY:-8g}" --pids-limit 3000)
 go build -o "$TMP/load" ./bench/load
 go build -o "$TMP/misiv-server" ./cmd/misiv-server
 
@@ -34,7 +38,7 @@ if [ -n "${BENCH_SEND:-}" ]; then
   "$TMP/sink" -delay "${BENCH_SINK_DELAY:-0}" &
   SINK=$!
   LESSORMQ=$(realpath "${BENCH_LESSORMQ:-../lessormq}")
-  [ "$WHAT" = postfix ] || (cd "$LESSORMQ/server" && go build -o "$TMP/lessormq" ./cmd/lessormq)
+  [ "$WHAT" != misiv ] || (cd "$LESSORMQ/server" && go build -o "$TMP/lessormq" ./cmd/lessormq)
 fi
 
 wait_for() { # a command that works once it is ready
@@ -43,13 +47,13 @@ wait_for() { # a command that works once it is ready
   return 1
 }
 
-if [ "$WHAT" = postfix ]; then
-  docker build -q -t misiv-bench-postfix bench/postfix >/dev/null
-  docker run -d --name misiv-bench --network host -v /srv ${BENCH_SEND:+-e RELAYHOST=[127.0.0.1]:2600} ${BENCH_DKIM:+-e DKIM=1} misiv-bench-postfix >/dev/null
+if [ "$WHAT" != misiv ]; then
+  docker build -q -t "misiv-bench-$WHAT" -f "bench/$WHAT/Dockerfile" bench >/dev/null
+  docker run -d --name misiv-bench "${LIMITS[@]}" --network host -v /srv ${BENCH_SEND:+-e RELAYHOST=[127.0.0.1]:2600} ${BENCH_DKIM:+-e DKIM=1} "misiv-bench-$WHAT" >/dev/null
   ADDR=127.0.0.1:2526
   delivered() { docker exec misiv-bench sh -c 'find /srv/mail -path "*/new/*" -type f | wc -l'; }
 else
-  docker run -d --name misiv-bench --network host -e MARIADB_ROOT_PASSWORD=bench -e MARIADB_DATABASE=misiv \
+  docker run -d --name misiv-bench "${LIMITS[@]}" --network host -e MARIADB_ROOT_PASSWORD=bench -e MARIADB_DATABASE=misiv \
     "${BENCH_MARIADB:-mariadb:11.8}" --port=33063 --bind-address=127.0.0.1 ${BENCH_MARIADB_ARGS:-} >/dev/null
   wait_for docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -e 'SELECT 1'
   ADDR=127.0.0.1:2526
@@ -79,7 +83,7 @@ fi
 LOAD=()
 if [ -n "${BENCH_SEND:-}" ]; then
   LOAD=(-from u0@example.com -domain example.org)
-  [ "$WHAT" = postfix ] || LOAD+=(-login testtest)
+  [ "$WHAT" != misiv ] || LOAD+=(-login testtest)
   delivered() { curl -s http://127.0.0.1:2601/; }
 fi
 wait_for bash -c "exec 3<>/dev/tcp/${ADDR%:*}/${ADDR#*:} && head -c 3 <&3 | grep -q 220"
@@ -101,7 +105,7 @@ if [ -n "${BENCH_READ:-}" ]; then
   go build -o "$TMP/read" ./bench/read
   # Filling the mailbox is not what is measured, so here it does not wait for the disk, and
   # Postfix, which takes a quarter of an hour for it, has no part in it.
-  if [ "$WHAT" = postfix ]; then
+  if [ "$WHAT" != misiv ]; then
     docker exec -i misiv-bench perl - "$BENCH_READ" <<'PERL'
 my $count = shift;
 my $dir = "/srv/mail/u0/Maildir";

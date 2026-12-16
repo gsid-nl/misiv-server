@@ -4,6 +4,6 @@ FROM debian:trixie
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     postfix dovecot-core dovecot-lmtpd dovecot-imapd opendkim opendkim-tools && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 5000 --user-group vmail
-COPY dovecot.conf /etc/dovecot/dovecot.conf
-COPY start.sh /start.sh
+COPY postfix/dovecot.conf /etc/dovecot/dovecot.conf
+COPY postfix/start.sh /start.sh
 CMD ["/bin/bash", "/start.sh"]

@@ -96,7 +96,7 @@ mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. Th
 write to the disk for a message, and less when many come in together. So leave
 `innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
 one of the messages. `bench/run.sh` measures receiving, reading and sending, and compares them
-with Postfix and Dovecot.
+with Postfix, Exim and Dovecot.
 
 A JMAP client needs the name of the server, the address of the account and its password; it
 starts at `https://mail.example.com/.well-known/jmap`. With a DNS record
