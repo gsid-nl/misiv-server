@@ -34,6 +34,8 @@ type offered struct {
 	at time.Time
 }
 
+func (o offered) job() job { return job{Job: queue.Job{Delivery: o.Delivery}, direct: true} }
+
 // NewDirect makes one. It takes nothing until Run has it.
 func NewDirect() *Direct { return &Direct{waiting: make(chan offered, directWaiting)} }
 
@@ -75,7 +77,7 @@ func (d *deliverer) takeDirect(ctx context.Context) {
 			d.toQueue(nil)
 			continue
 		}
-		var jobs []queue.Job
+		var jobs []job
 		slots := 1
 		select {
 		case o := <-d.Direct.waiting:
@@ -84,7 +86,7 @@ func (d *deliverer) takeDirect(ctx context.Context) {
 				d.toQueue(&o)
 				break
 			}
-			jobs = append(jobs, queue.Job{Delivery: o.Delivery})
+			jobs = append(jobs, o.job())
 			for more := true; more && len(jobs) < 100; {
 				if more = d.moreSlots(1) == 1; !more {
 					break
@@ -92,7 +94,7 @@ func (d *deliverer) takeDirect(ctx context.Context) {
 				slots++
 				select {
 				case o := <-d.Direct.waiting:
-					jobs = append(jobs, queue.Job{Delivery: o.Delivery})
+					jobs = append(jobs, o.job())
 				default:
 					more = false
 				}
@@ -102,7 +104,7 @@ func (d *deliverer) takeDirect(ctx context.Context) {
 		used := 0
 		if len(jobs) > 0 {
 			var err error
-			if used, err = d.begin(jobs, true); err != nil {
+			if used, err = d.begin(jobs); err != nil {
 				d.Log.Error("beginning with new messages failed, they are tried again", "count", len(jobs), "error", err)
 			}
 		}

@@ -1,7 +1,7 @@
 # The administration API
 
-Everything a control panel needs to do with domains, accounts, aliases, forwards and keys, over HTTP
-with JSON. It does the same as the commands of `misiv-server`, and what it changes counts at
+Everything a control panel needs to do with domains, accounts, aliases, forwards, keys and the queue,
+over HTTP with JSON. It does the same as the commands of `misiv-server`, and what it changes counts at
 once: there are no files to write and nothing to reload.
 
 The `admin` role serves it, on `MISIV_ADMIN_LISTEN` (`127.0.0.1:8091`). On an address of this
@@ -36,8 +36,9 @@ Every change is in the log, with the name of the key.
 | `204` | removed |
 | `400` `invalid` | something in the request is not right |
 | `401` `unauthorized` | no key, or not one of this server |
-| `404` `not_found` | there is no such domain, account, address or key |
+| `404` `not_found` | there is no such domain, account, address or key, or the message is not in the queue |
 | `409` `exists`, `in_use`, `alias` | the name is taken; the domain still has addresses; the address is an alias and not the account |
+| `409` `cannot_send` | the server has no LessorMQ, so it does not send |
 | `413` `too_large` | the request has more than 1 MB |
 | `500` `failed` | the server has a problem, and its log says which |
 
@@ -119,13 +120,13 @@ This is what comes back, and `PATCH` takes `name`, `password`, `quotaBytes` and 
   nobody can log in.
 - `quotaBytes` is `null` for no limit. A full account gets no new mail.
 - `suspended` keeps people out without losing their password: nobody can log in or send, and mail
-  still comes in. Who is connected is out within a few minutes. The same goes for a new password.
+  still comes in. What is in [the queue](#the-queue) still goes out. Who is connected is out within a few minutes. The same goes for a new password.
 - `id` is the number the log has for the account.
 - An alias that is taken away gets no mail any more, unless it forwards: then it only forwards from
   then on. Remove its forwards as well to be rid of it.
 
 What is removed cannot be brought back. The account is gone at once, so the address is free again,
-and the server removes the mail itself in the next minutes. Mail that was sent before still goes out.
+and the server removes the mail itself in the next minutes. Mail that was sent before still goes out, unless it is taken out of [the queue](#the-queue) first.
 
 ## Forwards
 
@@ -144,6 +145,57 @@ that only forwards.
 ```
 
 `keep` is for an address of an account: whether that gets the mail too. Without it, it does.
+
+## The queue
+
+A message that goes out stays in the queue until everybody has it or it is sure that they do not get
+it. A server that says no for now gets it again after 2, 5, 10, 20 and 40 minutes, an hour, and then
+every two hours. After five days the sender hears that it did not arrive.
+
+| | |
+|---|---|
+| `GET /v1/queue` | the messages that somebody did not get yet, the oldest first |
+| `GET /v1/queue/totals` | how many there are, and which accounts and domains have most |
+| `GET /v1/queue/123` | one |
+| `POST /v1/queue/123/retry` | try it again now |
+| `DELETE /v1/queue/123` | take it out, so nobody gets it any more |
+| `POST /v1/queue/retry?domain=example.org` | try many again now: the answer is `{"retried": 12}` |
+| `DELETE /v1/queue?account=ada@example.com` | take many out: the answer is `{"removed": 12}` |
+
+`?account=` is about what an account sent, by any of its addresses, and `?domain=` about the
+recipients. They can be used together, also for the list, and a change of many messages needs one of
+them. With `?domain=` the recipients of a message in other domains are left alone. The list has at
+most 100 messages at a time.
+
+```json
+{"messages": [
+  {"id": 123, "account": "ada@example.com", "sender": "ada@example.com", "forwardedFor": null, "sizeBytes": 2048, "createdAt": "2026-12-16T12:00:00Z",
+   "deliveries": [
+     {"domain": "example.org", "attempts": 3, "nextAttemptAt": "2026-12-16T12:27:00Z",
+      "recipients": [{"address": "bob@example.org", "reply": "451 4.7.1 Try again later", "server": "mx.example.org"}]}]}
+ ], "next": null}
+```
+
+- `id` is the number that the log has for the message.
+- `account` is `null` for what the server sends by itself: reports, and mail that an address forwards.
+  `forwardedFor` is that address.
+- `reply` and `server` are the last answer and who gave it, or `null` when there was none.
+- Only those who still wait for the message are in `recipients`.
+
+The totals have the 100 accounts and the 100 domains with most messages. Somebody who sends much more
+than usual is often an account that others got into:
+
+```json
+{"messages": 5210, "accounts": [{"account": "ada@example.com", "messages": 5190, "oldestAt": "2026-12-16T12:00:00Z"}],
+ "domains": [{"domain": "example.org", "messages": 2300, "oldestAt": "2026-12-16T12:00:00Z"}]}
+```
+
+To stop such an account, first suspend it, with `PATCH /v1/accounts/ada@example.com` and
+`{"suspended": true}`, and then take its messages out of the queue. When the account is removed
+instead, what is in the queue still goes out, and cannot be found by account any more.
+
+The sender gets no message about what is taken out. What is on its way at that very moment can still
+arrive.
 
 ## DKIM keys
 

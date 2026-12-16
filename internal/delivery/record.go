@@ -171,6 +171,8 @@ func (d *deliverer) write(list []result) error {
 		if r.Next.IsZero() {
 			finished = append(finished, r.job)
 		} else {
+			// The database has the time of the next attempt, which is the end of a claim.
+			r.job.claimed = false
 			putBack.Go(func() error { d.again(r.job, time.Until(r.Next)); return nil })
 		}
 	}

@@ -145,6 +145,9 @@ func (d *deliverer) serve(to *destination) {
 			d.putBack(w)
 			continue
 		}
+		if d.removed(w) {
+			continue
+		}
 		if down != nil {
 			d.finish(w, whole(w, down.Reply, down.Host), false)
 			continue
@@ -196,6 +199,20 @@ func (d *deliverer) serve(to *destination) {
 		}
 		d.finish(w, outcomes, dsn)
 	}
+}
+
+// removed lets go of a delivery that the administrator took out of the queue while it waited
+// for its turn.
+func (d *deliverer) removed(w *item) bool {
+	if time.Since(w.since) < readAgainAfter {
+		return false
+	}
+	if waits, err := d.Store.Waits(d.ctx, w.ID); err != nil || waits {
+		return false
+	}
+	d.done([]job{w.job})
+	d.release(w)
+	return true
 }
 
 // closing tells whether the server stops, so nothing new is begun.

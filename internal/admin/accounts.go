@@ -45,7 +45,7 @@ func texts(list []address.Address) []string {
 }
 
 func (h *handler) listAccounts(r *http.Request) (answer, error) {
-	limit, err := limitOf(r)
+	limit, err := limitOf(r, maxPage)
 	if err != nil {
 		return answer{}, err
 	}
@@ -53,11 +53,9 @@ func (h *handler) listAccounts(r *http.Request) (answer, error) {
 	if err != nil {
 		return answer{}, err
 	}
-	var after uint64
-	if text := r.URL.Query().Get("after"); text != "" {
-		if after, err = strconv.ParseUint(text, 10, 64); err != nil {
-			return answer{}, invalid("after is what next was in the answer before")
-		}
+	after, err := afterOf(r)
+	if err != nil {
+		return answer{}, err
 	}
 	list, err := h.Store.Accounts(r.Context(), name, after, limit+1)
 	if err != nil {

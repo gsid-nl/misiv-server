@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,9 @@ const (
 	recordTogether = 100
 	// lookForLost is how often the database is asked for what the queue lost.
 	lookForLost = time.Minute
+	// readAgainAfter is how long a delivery waits for its turn before the database is asked
+	// whether it still has to be done.
+	readAgainAfter = 10 * time.Second
 	// readTogether is how large a new message is at most to read it together with others.
 	readTogether = 64 << 10
 )
@@ -54,6 +58,7 @@ const (
 // Queue says which delivery to try when. See package queue.
 type Queue interface {
 	Add(ctx context.Context, due []store.Due) error
+	AddEarly(ctx context.Context, due []store.Due) error
 	Take(ctx context.Context, limit int) ([]queue.Job, error)
 	Done(ctx context.Context, jobs []queue.Job) error
 	Again(ctx context.Context, job queue.Job, after time.Duration) error
@@ -94,10 +99,13 @@ type item struct {
 	content []byte
 }
 
-// job is a delivery to try now. A direct one is not in the queue.
+// job is a delivery to try now.
 type job struct {
 	queue.Job
+	// direct: the queue does not know that this server has it.
 	direct bool
+	// claimed: the database does, see claim.
+	claimed bool
 }
 
 type deliverer struct {
@@ -217,25 +225,61 @@ func (d *deliverer) takeSome(ctx context.Context, limit int) (int, error) {
 	if len(jobs) == 0 {
 		return 0, err
 	}
+	list := make([]job, len(jobs))
+	for i, taken := range jobs {
+		list[i].Job = taken
+	}
 	if ctx.Err() != nil {
-		for _, taken := range jobs {
-			d.again(job{Job: taken}, 0)
+		for _, job := range list {
+			d.again(job, 0)
 		}
 		return 0, nil
 	}
-	return d.begin(jobs, false)
+	if list, err = d.claim(list); err != nil || len(list) == 0 {
+		return 0, err
+	}
+	return d.begin(list)
+}
+
+// claim is for jobs of deliveries that the administrator wants to be tried at once. Those are in
+// the queue for a later time too, so it is the database that keeps others off them, and the queue
+// can forget this job.
+func (d *deliverer) claim(jobs []job) ([]job, error) {
+	var early []job
+	var ids []uint64
+	for _, job := range jobs {
+		if job.Early {
+			early, ids = append(early, job), append(ids, job.Delivery)
+		}
+	}
+	if len(early) == 0 {
+		return jobs, nil
+	}
+	claimed, err := d.Store.ClaimDeliveries(d.ctx, ids)
+	if err != nil {
+		for _, job := range jobs {
+			d.again(job, 10*time.Second)
+		}
+		return nil, fmt.Errorf("claiming deliveries: %w", err)
+	}
+	d.done(early)
+	jobs = slices.DeleteFunc(jobs, func(job job) bool { return job.Early })
+	for _, id := range claimed {
+		jobs = append(jobs, job{Job: queue.Job{Delivery: id}, direct: true, claimed: true})
+	}
+	return jobs, nil
 }
 
 // begin starts with deliveries that have a slot each. It gives how many slots they use.
-func (d *deliverer) begin(jobs []queue.Job, direct bool) (int, error) {
+func (d *deliverer) begin(jobs []job) (int, error) {
 	ids := make([]uint64, len(jobs))
 	for i, job := range jobs {
 		ids[i] = job.Delivery
 	}
 	deliveries, err := d.Store.Deliveries(d.ctx, ids)
 	if err != nil {
-		for _, taken := range jobs {
-			d.again(job{taken, direct}, 10*time.Second)
+		for _, job := range jobs {
+			d.again(job, 10*time.Second)
 		}
 		return 0, fmt.Errorf("reading deliveries: %w", err)
 	}
@@ -254,14 +298,13 @@ func (d *deliverer) begin(jobs []queue.Job, direct bool) (int, error) {
 	}
 	var finished []job
 	used := 0
-	for _, taken := range jobs {
-		job := job{taken, direct}
+	for _, job := range jobs {
 		delivery, ok := found[job.Delivery]
 		if !ok {
 			finished = append(finished, job)
 			continue
 		}
-		if early := time.Until(delivery.NextAttemptAt); early > time.Second {
+		if early := time.Until(delivery.NextAttemptAt); early > time.Second && !job.claimed {
 			d.again(job, early)
 			continue
 		}
@@ -310,14 +353,20 @@ func (d *deliverer) release(w *item) {
 	d.running.Done()
 }
 
-// again leaves a delivery for later.
+// again leaves a delivery for later. A claim ends with it.
 func (d *deliverer) again(job job, after time.Duration) {
 	// Also when this server stops: then another one can go on at once.
 	ctx := context.WithoutCancel(d.ctx)
 	var err error
-	if job.direct {
-		err = d.Queue.Add(ctx, []store.Due{{Delivery: job.Delivery, At: time.Now().Add(after)}})
-	} else {
+	due := []store.Due{{Delivery: job.Delivery, At: time.Now().Add(after)}}
+	switch {
+	case job.claimed:
+		if err = d.Store.UnclaimDelivery(ctx, due[0]); err == nil {
+			err = d.Queue.AddEarly(ctx, due)
+		}
+	case job.direct:
+		err = d.Queue.Add(ctx, due)
+	default:
 		err = d.Queue.Again(ctx, job.Job, after)
 	}
 	if err != nil {

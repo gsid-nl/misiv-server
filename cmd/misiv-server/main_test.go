@@ -106,6 +106,12 @@ func TestServer(t *testing.T) {
 		{"", []string{"openpgp:remove", "ada@example.com"}, ""},
 		{"", []string{"openpgp:remove", "ada@example.com"}, "not found"},
 		{string(openpgpKey), []string{"openpgp:add", "Ada@example.com"}, ""},
+		{"", []string{"queue:list"}, ""},
+		{"", []string{"queue:list", "example.org"}, ""},
+		{"", []string{"queue:list", "eve@example.com"}, "not found"},
+		{"", []string{"queue:remove"}, "wrong number of arguments"},
+		{"", []string{"queue:remove", "ada@example.com"}, ""},
+		{"", []string{"queue:retry", "12"}, "MISIV_LESSORMQ_URL is not set"},
 		{"", []string{"frobnicate"}, "unknown command"},
 	} {
 		err := command(test.in, test.args...)

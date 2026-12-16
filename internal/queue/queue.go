@@ -46,21 +46,35 @@ func New(url, key string, log *slog.Logger) *Queue {
 // Job is a delivery that this server has to try now.
 type Job struct {
 	Delivery uint64
-	lease    *lessormq.Lease
+	// Early: it came from AddEarly, so the delivery can be in the queue once more.
+	Early bool
+	lease *lessormq.Lease
 }
 
 type body struct {
 	Delivery uint64 `json:"delivery"`
+	Early    bool   `json:"early,omitempty"`
 }
 
 // Add puts deliveries in the queue. One that is in it already stays as it is.
 func (q *Queue) Add(ctx context.Context, due []store.Due) error {
+	return q.add(ctx, due, false)
+}
+
+// AddEarly puts deliveries in the queue that can be in it already, for a later time. LessorMQ
+// cannot change that time, so then they are in it twice.
+func (q *Queue) AddEarly(ctx context.Context, due []store.Due) error { return q.add(ctx, due, true) }
+
+func (q *Queue) add(ctx context.Context, due []store.Due, early bool) error {
 	return each(due, func(d store.Due) error {
 		options := &lessormq.PublishOptions{DedupKey: strconv.FormatUint(d.Delivery, 10)}
+		if early {
+			options.DedupKey += "-early"
+		}
 		if time.Until(d.At) > time.Second {
 			options.AvailableAt = d.At
 		}
-		_, err := q.client.Publish(ctx, Name, body{d.Delivery}, options)
+		_, err := q.client.Publish(ctx, Name, body{d.Delivery, early}, options)
 		return err
 	})
 }
@@ -77,7 +91,7 @@ func (q *Queue) Take(ctx context.Context, limit int) ([]Job, error) {
 			err = errors.Join(err, failed)
 			continue
 		}
-		jobs = append(jobs, Job{b.Delivery, lease})
+		jobs = append(jobs, Job{b.Delivery, b.Early, lease})
 	}
 	return jobs, err
 }

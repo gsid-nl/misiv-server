@@ -19,6 +19,9 @@
 //	misiv-server [--config FILE] forward:list [DOMAIN]      show what is sent on to where
 //	misiv-server [--config FILE] openpgp:add ADDRESS        publish the OpenPGP key on the standard input
 //	misiv-server [--config FILE] openpgp:remove ADDRESS     stop doing that
+//	misiv-server [--config FILE] queue:list [WHICH]         show what is not delivered yet
+//	misiv-server [--config FILE] queue:remove WHICH         take it out of the queue
+//	misiv-server [--config FILE] queue:retry WHICH          try it again now
 //	misiv-server [--config FILE] key:add NAME               make a key for the administration API
 //	misiv-server [--config FILE] key:remove NAME            make a key useless
 //	misiv-server [--config FILE] key:list                   show the names of the keys
@@ -77,6 +80,10 @@ const usage = `misiv-server [--config FILE] COMMAND
   forward:list [DOMAIN]       show which addresses send their mail on, and to where
   openpgp:add ADDRESS         give the public OpenPGP key on the standard input to who wants to write to ADDRESS
   openpgp:remove ADDRESS      stop doing that
+  queue:list [WHICH]          show the messages that somebody did not get yet. WHICH is the number of one,
+                              the address of an account that sends, or the domain of the recipients
+  queue:remove WHICH          take those messages out of the queue, so nobody gets them any more
+  queue:retry WHICH           try those messages again now
   key:add NAME                make a key for a program that uses the administration API
   key:remove NAME             make that key useless
   key:list                    show the names of the keys, and when they were used
@@ -118,6 +125,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"key:add": {1, 1}, "key:remove": {1, 1}, "key:list": {0, 0},
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
+		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -190,6 +198,16 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return addOpenPGPKey(ctx, s.Store, args[0], in, out)
 	case "openpgp:remove":
 		return removeOpenPGPKey(ctx, s.Store, args[0])
+	case "queue:list":
+		var f store.WaitingFilter
+		if len(args) == 1 {
+			if f, err = admin.ParseWaiting(ctx, s.Store, args[0]); err != nil {
+				return err
+			}
+		}
+		return listQueue(ctx, s.Store, f, out)
+	case "queue:remove", "queue:retry":
+		return changeQueue(ctx, command, s.Store, c, args[0], out, log)
 	case "forward:add":
 		if c.LessorMQURL == "" {
 			fmt.Fprintln(out, "MISIV_LESSORMQ_URL is not set, and without it this server cannot send: until it is, mail for this address has to wait at the sender.")

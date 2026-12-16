@@ -325,7 +325,11 @@ func startAdmin(s *Server) (func(context.Context) error, error) {
 	if err != nil {
 		return nil, err
 	}
-	handler := admin.New(admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Log: log})
+	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Log: log}
+	if s.queue != nil {
+		options.Queue = s.queue
+	}
+	handler := admin.New(options)
 	return func(ctx context.Context) error { return serveHTTP(ctx, listener, encryption, handler, log) }, nil
 }
 

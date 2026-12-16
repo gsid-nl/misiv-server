@@ -34,6 +34,7 @@ type fixture struct {
 	url   string
 	key   string
 	log   *bytes.Buffer
+	queue early
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -47,7 +48,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(New(Options{
-		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Log: slog.New(slog.NewTextHandler(f.log, nil)),
+		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Log: slog.New(slog.NewTextHandler(f.log, nil)),
 	}))
 	t.Cleanup(server.Close)
 	f.url = server.URL

@@ -26,7 +26,7 @@ func domainFrom(d store.Domain) domain {
 }
 
 func (h *handler) listDomains(r *http.Request) (answer, error) {
-	limit, err := limitOf(r)
+	limit, err := limitOf(r, maxPage)
 	if err != nil {
 		return answer{}, err
 	}

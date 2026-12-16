@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package admin is the HTTP API for whoever manages the server, such as a control panel:
-// domains, accounts, addresses, forwards and keys. docs/admin-api.md describes it.
+// domains, accounts, addresses, forwards, keys and the queue. docs/admin-api.md describes it.
 package admin
 
 import (
@@ -34,6 +34,8 @@ type Options struct {
 	Version  string
 	// Sends tells whether the server can send mail, and so forward it to others.
 	Sends bool
+	// Queue is nil when it cannot.
+	Queue Queue
 	Log   *slog.Logger
 }
 
@@ -75,6 +77,14 @@ func New(o Options) http.Handler {
 		"GET /v1/forwards/{address}":    h.showForwards,
 		"PUT /v1/forwards/{address}":    h.setForwards,
 		"DELETE /v1/forwards/{address}": h.removeForwards,
+
+		"GET /v1/queue":             h.listWaiting,
+		"DELETE /v1/queue":          h.removeManyWaiting,
+		"POST /v1/queue/retry":      h.retryManyWaiting,
+		"GET /v1/queue/totals":      h.countWaiting,
+		"GET /v1/queue/{id}":        h.showWaiting,
+		"DELETE /v1/queue/{id}":     h.removeWaiting,
+		"POST /v1/queue/{id}/retry": h.retryWaiting,
 
 		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,
 		"PUT /v1/openpgp/{address}":    h.setOpenPGPKey,
@@ -226,17 +236,30 @@ func parseAddress(s string) (address.Address, error) {
 	return a, nil
 }
 
-// limitOf gives how many things the request wants at most.
-func limitOf(r *http.Request) (int, error) {
+// limitOf gives how many things the request wants, at most most.
+func limitOf(r *http.Request, most int) (int, error) {
 	text := r.URL.Query().Get("limit")
 	if text == "" {
-		return maxPage, nil
+		return most, nil
 	}
 	n, err := strconv.Atoi(text)
-	if err != nil || n < 1 || n > maxPage {
-		return 0, invalid("limit is a number from 1 to %d", maxPage)
+	if err != nil || n < 1 || n > most {
+		return 0, invalid("limit is a number from 1 to %d", most)
 	}
 	return n, nil
+}
+
+// afterOf gives after which thing the list has to go on, for a list in the order of numbers.
+func afterOf(r *http.Request) (uint64, error) {
+	text := r.URL.Query().Get("after")
+	if text == "" {
+		return 0, nil
+	}
+	after, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return 0, invalid("after is what next was in the answer before")
+	}
+	return after, nil
 }
 
 func (h *handler) server(*http.Request) (answer, error) {

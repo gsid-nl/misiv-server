@@ -33,13 +33,21 @@ import (
 // memory is a queue without LessorMQ.
 type memory struct {
 	mu   sync.Mutex
-	due  map[uint64]time.Time
-	out  map[uint64]bool
+	due  map[place]time.Time
+	out  map[place]bool
 	wake chan struct{}
 }
 
+// place is where a delivery is: it can be in the queue twice.
+type place struct {
+	delivery uint64
+	early    bool
+}
+
+func of(job queue.Job) place { return place{job.Delivery, job.Early} }
+
 func newMemory() *memory {
-	return &memory{due: map[uint64]time.Time{}, out: map[uint64]bool{}, wake: make(chan struct{}, 1)}
+	return &memory{due: map[place]time.Time{}, out: map[place]bool{}, wake: make(chan struct{}, 1)}
 }
 
 func (m *memory) signal() {
@@ -49,12 +57,17 @@ func (m *memory) signal() {
 	}
 }
 
-func (m *memory) Add(_ context.Context, due []store.Due) error {
+func (m *memory) Add(_ context.Context, due []store.Due) error { return m.add(due, false) }
+
+func (m *memory) AddEarly(_ context.Context, due []store.Due) error { return m.add(due, true) }
+
+func (m *memory) add(due []store.Due, early bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, d := range due {
-		if _, there := m.due[d.Delivery]; !there && !m.out[d.Delivery] {
-			m.due[d.Delivery] = d.At
+		p := place{d.Delivery, early}
+		if _, there := m.due[p]; !there && !m.out[p] {
+			m.due[p] = d.At
 		}
 	}
 	m.signal()
@@ -65,11 +78,11 @@ func (m *memory) Take(_ context.Context, limit int) ([]queue.Job, error) {
 	for range 2 {
 		m.mu.Lock()
 		var jobs []queue.Job
-		for id, at := range m.due {
+		for p, at := range m.due {
 			if len(jobs) < limit && !time.Now().Before(at) {
-				delete(m.due, id)
-				m.out[id] = true
-				jobs = append(jobs, queue.Job{Delivery: id})
+				delete(m.due, p)
+				m.out[p] = true
+				jobs = append(jobs, queue.Job{Delivery: p.delivery, Early: p.early})
 			}
 		}
 		m.mu.Unlock()
@@ -86,7 +99,7 @@ func (m *memory) Take(_ context.Context, limit int) ([]queue.Job, error) {
 
 // taken is for what can only be done with a job that came out of the queue.
 func (m *memory) taken(job queue.Job) {
-	if !m.out[job.Delivery] {
+	if !m.out[of(job)] {
 		panic(fmt.Sprintf("delivery %d did not come from the queue", job.Delivery))
 	}
 }
@@ -96,7 +109,7 @@ func (m *memory) Done(_ context.Context, jobs []queue.Job) error {
 	defer m.mu.Unlock()
 	for _, job := range jobs {
 		m.taken(job)
-		delete(m.out, job.Delivery)
+		delete(m.out, of(job))
 	}
 	return nil
 }
@@ -105,8 +118,8 @@ func (m *memory) Again(_ context.Context, job queue.Job, after time.Duration) er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.taken(job)
-	delete(m.out, job.Delivery)
-	m.due[job.Delivery] = time.Now().Add(after)
+	delete(m.out, of(job))
+	m.due[of(job)] = time.Now().Add(after)
 	return nil
 }
 
