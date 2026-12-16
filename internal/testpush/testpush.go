@@ -141,8 +141,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || r.Header.Get("TTL") == "" || r.Header.Get("Content-Type") != "application/json" {
 		s.t.Errorf("%s with %v is not a push message", r.Method, r.Header)
 	}
+	// Who gets the message may set the answer to the next one at once.
+	answer := int(s.answer.Load())
 	s.Received <- m
-	w.WriteHeader(int(s.answer.Load()))
+	w.WriteHeader(answer)
 }
 
 var authorization = regexp.MustCompile(`^vapid t=([\w-]+\.[\w-]+)\.([\w-]+), k=([\w-]+)$`)
