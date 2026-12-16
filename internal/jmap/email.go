@@ -111,23 +111,28 @@ func emailGet(ctx context.Context, c *call) (any, error) {
 	if !slices.Contains(v.email, "id") {
 		v.email = append([]string{"id"}, v.email...)
 	}
-	state, err := c.h.Store.State(ctx, c.user.Account)
-	if err != nil {
-		return nil, err
-	}
+	var state store.State
 	var ids []string
+	var emails map[uint64]store.Email
 	if args.IDs != nil {
-		ids, err = uniqueIDs(*args.IDs)
-	} else {
-		var all store.Result
-		if all, err = c.h.Store.Query(ctx, c.user.Account, store.Query{Limit: maxObjectsInGet + 1}); err == nil {
-			ids, err = uniqueIDs(formatIDs(emailPrefix, all.IDs))
+		if ids, err = uniqueIDs(*args.IDs); err != nil {
+			return nil, err
 		}
+		state, emails, err = c.h.Store.EmailsNow(ctx, c.user.Account, numbers(emailPrefix, ids), v.content)
+	} else {
+		// The state comes first: what is new after that is for the next time.
+		if state, err = c.h.Store.State(ctx, c.user.Account); err != nil {
+			return nil, err
+		}
+		var all store.Result
+		if all, err = c.h.Store.Query(ctx, c.user.Account, store.Query{Limit: maxObjectsInGet + 1}); err != nil {
+			return nil, err
+		}
+		if ids, err = uniqueIDs(formatIDs(emailPrefix, all.IDs)); err != nil {
+			return nil, err
+		}
+		emails, err = c.h.Store.Emails(ctx, c.user.Account, all.IDs, v.content)
 	}
-	if err != nil {
-		return nil, err
-	}
-	emails, err := c.h.Store.Emails(ctx, c.user.Account, numbers(emailPrefix, ids), v.content)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +284,7 @@ func (s *shown) read(start, end int64) (io.Reader, error) {
 			return nil, err
 		}
 	}
-	return io.NewSectionReader(s.blob.Reader.(io.ReaderAt), start, end-start), nil
+	return message.Section(s.blob.Reader.(io.ReaderAt), start, end)
 }
 
 func (s *shown) header(p *message.Part) (message.Header, error) {

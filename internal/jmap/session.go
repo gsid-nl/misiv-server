@@ -38,15 +38,56 @@ const (
 
 type object map[string]any
 
+// has tells whether the server has a capability.
+func (h *Handler) has(capability string) bool {
+	switch capability {
+	case coreCapability, mailCapability, vapidCapability, openpgpCapability:
+		return true
+	case submissionCapability:
+		return h.Outbox != nil
+	}
+	return false
+}
+
+// baseURL is the start of the URLs of this server. They are on the name the client found it by,
+// so there is nothing to configure, also behind a reverse proxy.
+func baseURL(r *http.Request) string {
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		return "https://" + r.Host
+	}
+	return "http://" + r.Host
+}
+
+// sessionKey is all that makes the session of one client another one than that of another.
+type sessionKey struct {
+	base string
+	user auth.User
+}
+
+// sessionState gives the state of session, which is in every answer, without making it again.
+func (h *Handler) sessionState(r *http.Request, user auth.User) string {
+	key := sessionKey{baseURL(r), user}
+	h.mu.Lock()
+	state, known := h.sessions[key]
+	h.mu.Unlock()
+	if known {
+		return state
+	}
+	_, state = h.session(r, user)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.sessions) >= 10_000 {
+		clear(h.sessions)
+	}
+	if len(key.base) < 300 {
+		h.sessions[key] = state
+	}
+	return state
+}
+
 // session describes the server to someone who logged in, and state changes when that does.
 func (h *Handler) session(r *http.Request, user auth.User) (session object, state string) {
-	// The URLs are on the name the client found this server by, so there is nothing to
-	// configure, also behind a reverse proxy.
-	scheme := "http"
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-		scheme = "https"
-	}
-	base := scheme + "://" + r.Host
+	base := baseURL(r)
 	account := formatID(accountPrefix, user.Account)
 	address := user.Address.String()
 	session = object{

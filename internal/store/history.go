@@ -111,7 +111,10 @@ func (s *Store) Changes(ctx context.Context, account uint64, kind Kind, since St
 	if since.ModSeq > until || until > now.ModSeq {
 		return Changes{}, fmt.Errorf("a state in the future: %w", ErrInvalid)
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id, created, own FROM ("+changeQueries[kind]+
+	if since.ModSeq == now.ModSeq {
+		return Changes{State: now}, nil
+	}
+	rows, err := s.find(ctx, true, "SELECT id, created, own FROM ("+changeQueries[kind]+
 		") x WHERE changed > ? AND id > ? AND created <= ? AND (created > 0 OR changed <= ?) ORDER BY id LIMIT ?",
 		account, since.ModSeq, account, since.ModSeq, since.ModSeq, since.After, until, until, limit+1)
 	if err != nil {

@@ -433,6 +433,39 @@ func must[T any](v T, err error) T {
 	return v
 }
 
+// TestEmailsNow compares messages that are read one by one with those that are read together.
+func TestEmailsNow(t *testing.T) {
+	f := newFixture(t)
+	grace := f.addAccount("grace@example.com", 0)
+	var many []uint64
+	for i := range 250 {
+		// Their IDs have more than three digits, so a list of them is longer than 1000 characters.
+		must(f.db.ExecContext(f.ctx, "INSERT INTO mailboxes (id, account_id, name, uidvalidity, modseq, created_modseq) VALUES (?, ?, ?, 1, 1, 1)", 10_000+i, f.account, fmt.Sprintf("m%d", i)))
+		many = append(many, uint64(10_000+i))
+	}
+	one, two, all := f.deliver("Subject: one\n\ntext\n"), f.deliver("Subject: two\n\n"), f.deliver("Subject: all\n\n")
+	f.update(Update{ID: one.ID, FlagChange: FlagChange{Add: Seen, AddKeywords: []string{"a", "b"}}}, Update{ID: two.ID, AddMailboxes: many[:1]}, Update{ID: all.ID, AddMailboxes: many})
+	now := must(f.State(f.ctx, f.account))
+	for _, withContent := range []bool{false, true} {
+		for what, id := range map[string]uint64{"in one mailbox": one.ID, "in two": two.ID, "in many": all.ID, "not there": 999} {
+			want := must(f.Emails(f.ctx, f.account, []uint64{id}, withContent))
+			state, got, err := f.EmailsNow(f.ctx, f.account, []uint64{id}, withContent)
+			if err != nil || state != now || len(got) != len(want) || !reflect.DeepEqual(got, want) {
+				t.Errorf("%s, content %v: %v %+v %v, want %+v", what, withContent, state, got, err, want)
+			}
+		}
+		if state, got, err := f.EmailsNow(f.ctx, f.account, []uint64{one.ID, 999, all.ID}, withContent); err != nil || state != now || len(got) != 2 || len(got[all.ID].Mailboxes) != 251 {
+			t.Errorf("together, content %v: %v %d %v", withContent, state, len(got), err)
+		}
+	}
+	if _, got, err := f.EmailsNow(f.ctx, grace, []uint64{one.ID}, true); err != nil || len(got) != 0 {
+		t.Errorf("a message of somebody else: %v %v", got, err)
+	}
+	if _, _, err := f.EmailsNow(f.ctx, 999, []uint64{one.ID}, true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("no account: %v", err)
+	}
+}
+
 func TestChangesOfMailbox(t *testing.T) {
 	f := newFixture(t)
 	state := must(f.State(f.ctx, f.account))
@@ -447,6 +480,12 @@ func TestChangesOfMailbox(t *testing.T) {
 	}
 	if c := must(f.Changes(f.ctx, f.account, KindMailbox, state, 100)); !slices.Equal(c.Updated, []uint64{f.inbox}) || c.CountsOnly {
 		t.Errorf("after a new name: %+v", c)
+	}
+	now := must(f.State(f.ctx, f.account))
+	for kind := range changeQueries {
+		if c := must(f.Changes(f.ctx, f.account, kind, now, 100)); !reflect.DeepEqual(c, Changes{State: now}) {
+			t.Errorf("nothing changed in %v: %+v", kind, c)
+		}
 	}
 	if _, err := f.Changes(f.ctx, f.account, KindMailbox, State{ModSeq: 999}, 100); !errors.Is(err, ErrInvalid) {
 		t.Errorf("a state in the future: %v", err)

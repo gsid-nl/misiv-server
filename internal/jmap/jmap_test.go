@@ -241,6 +241,30 @@ func TestSession(t *testing.T) {
 		t.Errorf("the state is %v and %v", session["state"], answer["sessionState"])
 	}
 
+	// Also the second time, when it is not made again, and for somebody else or with another name
+	// of the server it is another one.
+	states := map[any]string{}
+	for _, header := range [][]string{{}, {"X-Forwarded-Proto", "https"}, {"Authorization", "Basic Z3JhY2VAZXhhbXBsZS5jb206Z3JhY2UncyBwYXNzd29yZA=="}} {
+		for range 2 {
+			_, body := f.request("GET", "/.well-known/jmap", "", header...)
+			json.Unmarshal([]byte(body), &session)
+			_, body = f.request("POST", "/jmap/api", `{"using": [], "methodCalls": []}`, header...)
+			json.Unmarshal([]byte(body), &answer)
+			if session["state"] != answer["sessionState"] {
+				t.Errorf("%v: the state is %v and %v", header, session["state"], answer["sessionState"])
+			}
+		}
+		if other, there := states[session["state"]]; there {
+			t.Errorf("%v has the state of %v", header, other)
+		}
+		states[session["state"]] = fmt.Sprint(header)
+	}
+	for capability := range session["capabilities"].(map[string]any) {
+		if _, body := f.request("POST", "/jmap/api", `{"using": ["`+capability+`"], "methodCalls": []}`); strings.Contains(body, "unknownCapability") {
+			t.Errorf("%s: %s", capability, body)
+		}
+	}
+
 	for what, header := range map[string][]string{
 		"no password":    {"Authorization", ""},
 		"wrong password": {"Authorization", "Basic YWRhQGV4YW1wbGUuY29tOndyb25n"},

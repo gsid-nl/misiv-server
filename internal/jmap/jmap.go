@@ -53,6 +53,8 @@ type Handler struct {
 
 	mu     sync.Mutex
 	active map[activity]int
+	// sessions are the states of sessions.
+	sessions map[sessionKey]string
 	// pushes is how many push subscriptions an account made since pushesSince.
 	pushes      map[uint64]int
 	pushesSince time.Time
@@ -66,7 +68,7 @@ type activity struct {
 
 // New makes a Handler.
 func New(o Options) *Handler {
-	h := &Handler{Options: o, mux: http.NewServeMux(), stopping: make(chan struct{}), active: map[activity]int{}, pushes: map[uint64]int{}}
+	h := &Handler{Options: o, mux: http.NewServeMux(), stopping: make(chan struct{}), active: map[activity]int{}, sessions: map[sessionKey]string{}, pushes: map[uint64]int{}}
 	h.stop = sync.OnceFunc(func() { close(h.stopping) })
 	h.mux.HandleFunc("GET /.well-known/jmap", h.user(h.serveSession))
 	h.mux.HandleFunc("POST /jmap/api", h.user(h.serveAPI))

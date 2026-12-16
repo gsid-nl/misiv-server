@@ -5,9 +5,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,6 +89,59 @@ func (s *Store) Emails(ctx context.Context, account uint64, ids []uint64, withCo
 		}
 	}
 	return emails, nil
+}
+
+// EmailsNow does what Emails does, and gives a state that has nothing of these messages after it.
+func (s *Store) EmailsNow(ctx context.Context, account uint64, ids []uint64, withContent bool) (State, map[uint64]Email, error) {
+	if len(ids) == 1 {
+		// This is what happens when somebody opens a message, so it is one query.
+		now, e, err := s.email(ctx, account, ids[0], withContent)
+		if !errors.Is(err, ErrNotFound) {
+			return now, map[uint64]Email{e.ID: e}, err
+		}
+	}
+	now, err := s.State(ctx, account)
+	if err != nil {
+		return now, nil, err
+	}
+	emails, err := s.Emails(ctx, account, ids, withContent)
+	return now, emails, err
+}
+
+// email is for one message. It also says ErrNotFound when that does not work with one query.
+func (s *Store) email(ctx context.Context, account, id uint64, withContent bool) (now State, e Email, err error) {
+	columns, join := ", 0, NULL", ""
+	if withContent {
+		columns, join = ", b.content_version, b.content", " JOIN blobs b ON b.hash = m.blob_hash"
+	}
+	statement, err := s.often(ctx, "SELECT "+messageColumns+", m.modseq, a.modseq, (SELECT GROUP_CONCAT(i.mailbox_id ORDER BY i.mailbox_id) FROM mailbox_messages i WHERE i.message_id = m.id)"+columns+
+		" FROM messages m JOIN accounts a ON a.id = m.account_id"+join+" WHERE m.account_id = ? AND m.id = ?")
+	if err != nil {
+		return now, e, err
+	}
+	var version int
+	var stored []byte
+	var mailboxes sql.NullString
+	if err := e.scan(statement.QueryRowContext(ctx, account, id), &e.ModSeq, &now.ModSeq, &mailboxes, &version, &stored); err != nil {
+		return now, e, notFound(err)
+	}
+	if !mailboxes.Valid || len(mailboxes.String) > 1000 {
+		// The database cuts off a list of more than 1024 characters.
+		return now, e, ErrNotFound
+	}
+	for text := range strings.SplitSeq(mailboxes.String, ",") {
+		mailbox, err := strconv.ParseUint(text, 10, 64)
+		if err != nil {
+			return now, e, fmt.Errorf("the mailboxes of message %d: %w", id, err)
+		}
+		e.Mailboxes = append(e.Mailboxes, mailbox)
+	}
+	if withContent {
+		if e.Content, err = s.content(ctx, e.Blob.ID, version, stored); err != nil {
+			return now, e, fmt.Errorf("message %d: %w", id, err)
+		}
+	}
+	return now, e, nil
 }
 
 // Filter selects messages: a Condition or an Operator.

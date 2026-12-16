@@ -240,12 +240,30 @@ func oneLine(s string, limit int) string {
 // Text gives a text part as it was written, so one of text/html with its tags. r has the bytes
 // of the whole message, and limit is how many of the part are read.
 func (p *Part) Text(r io.ReaderAt, limit int64) (string, error) {
-	raw, err := io.ReadAll(Decode(io.NewSectionReader(r, p.Start, min(p.End-p.Start, limit)), p.Encoding))
+	section, err := Section(r, p.Start, p.Start+min(p.End-p.Start, limit))
+	if err != nil {
+		return "", err
+	}
+	raw, err := io.ReadAll(Decode(section, p.Encoding))
 	if err != nil {
 		return "", err
 	}
 	text, _ := DecodeText(raw, p.Charset())
 	return text, nil
+}
+
+// Section gives a part of a file. A small one is read at once: what reads it does that a few
+// hundred bytes at a time, and each time the file system is asked for them.
+func Section(r io.ReaderAt, start, end int64) (io.Reader, error) {
+	if end-start > 256<<10 {
+		return io.NewSectionReader(r, start, end-start), nil
+	}
+	data := make([]byte, max(0, end-start))
+	n, err := r.ReadAt(data, start)
+	if err == io.EOF {
+		err = nil
+	}
+	return bytes.NewReader(data[:n]), err
 }
 
 // HTMLText gives the text of an HTML page, without what a browser does not show.

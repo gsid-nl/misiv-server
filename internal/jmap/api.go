@@ -154,10 +154,9 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request, user auth.Use
 		return
 	}
 	q := &request{h: h, user: user, using: map[string]bool{}, created: map[string]string{}}
-	session, state := h.session(r, user)
-	capabilities := session["capabilities"].(object)
+	state := h.sessionState(r, user)
 	for _, capability := range parsed.Using {
-		if _, has := capabilities[capability]; !has {
+		if !h.has(capability) {
 			h.problem(w, http.StatusBadRequest, problem{Type: errorURN + "unknownCapability", Detail: "The server does not have " + strconv.Quote(capability) + "."})
 			return
 		}
