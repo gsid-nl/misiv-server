@@ -1,0 +1,42 @@
+# Who CrowdSec blocks for what they do to Misiv server. docs/install.md tells where it goes.
+
+# Nine wrong passwords in a short time, or more than six an hour for longer. The same one again
+# does not count.
+type: leaky
+name: gsid-nl/misiv-server-bf
+description: "Guessing passwords of Misiv server"
+filter: "evt.Meta.log_type == 'misiv_login_failed'"
+groupby: evt.Meta.source_ip
+capacity: 8
+leakspeed: 10m
+blackhole: 5m
+labels:
+  service: misiv-server
+  remediation: true
+  confidence: 3
+  spoofable: 0
+  classification:
+    - attack.T1110
+  behavior: "pop3/imap:bruteforce"
+  label: "Misiv server bruteforce"
+---
+# Twenty-one different addresses that are not here. Large senders can have some old ones in their
+# lists, so a few are no reason.
+type: leaky
+name: gsid-nl/misiv-server-probing
+description: "Looking for addresses at Misiv server"
+filter: "evt.Meta.log_type == 'misiv_recipient_refused'"
+groupby: evt.Meta.source_ip
+distinct: evt.Meta.target_user
+capacity: 20
+leakspeed: 5m
+blackhole: 5m
+labels:
+  service: misiv-server
+  remediation: true
+  confidence: 3
+  spoofable: 0
+  classification:
+    - attack.T1589.002
+  behavior: "smtp:spam"
+  label: "Misiv server address probing"

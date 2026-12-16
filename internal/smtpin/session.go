@@ -95,6 +95,7 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	if errors.Is(err, smtpserver.ErrTemporary) {
 		return err
 	}
+	// packaging/crowdsec reads this line.
 	log.Info("recipient refused", "reason", err.Error())
 	if !errors.Is(err, errFull) {
 		s.refused++

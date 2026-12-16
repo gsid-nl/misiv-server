@@ -1,0 +1,28 @@
+# The log of Misiv server for CrowdSec: who gave a wrong password, and who wrote to an address
+# that is not here. docs/install.md tells where it goes.
+name: gsid-nl/misiv-server-logs
+description: "Parse the log of Misiv server"
+filter: "evt.Parsed.program == 'misiv-server' && UnmarshalJSON(evt.Parsed.message, evt.Unmarshaled, 'misiv') in ['', nil]"
+onsuccess: next_stage
+nodes:
+  # A wrong password is in the log once. A mail program that tries an old one all day is one line.
+  - filter: "evt.Unmarshaled.misiv.msg == 'login failed'"
+    statics:
+      - meta: log_type
+        value: misiv_login_failed
+      - meta: target_user
+        expression: evt.Unmarshaled.misiv.address
+  # Not those who are refused for something else, such as a full mailbox.
+  - filter: "evt.Unmarshaled.misiv.msg == 'recipient refused' && (evt.Unmarshaled.misiv.reason startsWith '550 5.1.1 ' || evt.Unmarshaled.misiv.reason startsWith '550 5.7.1 This server does not receive')"
+    statics:
+      - meta: log_type
+        value: misiv_recipient_refused
+      - meta: target_user
+        expression: evt.Unmarshaled.misiv.to
+statics:
+  - meta: service
+    value: misiv-server
+  - meta: source_ip
+    expression: evt.Unmarshaled.misiv.ip
+  - target: evt.StrTime
+    expression: evt.Unmarshaled.misiv.time

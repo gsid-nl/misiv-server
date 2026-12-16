@@ -153,6 +153,7 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 			a.remember(k, ok)
 			if !ok {
 				a.failed(network)
+				// packaging/crowdsec reads this line.
 				a.log.Warn("login failed", "address", username, "ip", from.String())
 			}
 			return ok, nil

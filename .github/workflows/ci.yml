@@ -39,3 +39,4 @@ jobs:
           go-version-file: go.mod
       - run: scripts/build-deb.sh
       - run: sudo scripts/test-deb.sh dist/*.deb
+      - run: scripts/test-crowdsec.sh

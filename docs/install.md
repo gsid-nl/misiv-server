@@ -146,6 +146,33 @@ The hook copies the certificate to `/etc/misiv-server/tls`, now and each time ce
 A certificate from somewhere else works in the same way: put `fullchain.pem` and `privkey.pem` in that
 directory, so that the group `misiv-server` can read them and nobody else can.
 
+## CrowdSec
+
+The server itself refuses a network for a while after twenty wrong passwords. With
+[CrowdSec](https://www.crowdsec.net) on the machine, who guesses passwords or looks for addresses is
+blocked for all services, earlier, and for longer:
+
+```sh
+install -m 0644 /usr/share/misiv-server/crowdsec/misiv-server-parser.yaml /etc/crowdsec/parsers/s01-parse/
+install -m 0644 /usr/share/misiv-server/crowdsec/misiv-server-scenarios.yaml /etc/crowdsec/scenarios/
+```
+
+CrowdSec has to read the journal. Skip this when it reads `/var/log/syslog` already, and the lines of
+Misiv server are in there:
+
+```sh
+cat > /etc/crowdsec/acquis.d/misiv-server.yaml <<'YAML'
+source: journalctl
+journalctl_filter:
+  - _SYSTEMD_UNIT=misiv-server.service
+labels:
+  type: syslog
+YAML
+```
+
+Then `systemctl reload crowdsec`. A mail program that keeps trying an old password counts as one
+wrong password, so nobody is blocked for that.
+
 ## Good to know
 
 - **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -f`.

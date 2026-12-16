@@ -18,7 +18,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 chmod 755 "$root"
 doc=$root/usr/share/doc/misiv-server
-mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib/systemd/system" "$root/usr/share/misiv-server" "$doc" dist
+mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib/systemd/system" "$root/usr/share/misiv-server/crowdsec" "$doc" dist
 
 GOOS=linux GOARCH=$ARCH CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$root/usr/bin/misiv-server" ./cmd/misiv-server
 # The program is this command too, under that name; some programs look for it in /usr/lib.
@@ -27,6 +27,7 @@ ln -s ../sbin/sendmail "$root/usr/lib/sendmail"
 install -m 0644 packaging/misiv-server.service "$root/usr/lib/systemd/system/"
 install -m 0644 packaging/misiv-server.conf "$root/usr/share/misiv-server/"
 install -m 0755 packaging/certbot-hook "$root/usr/share/misiv-server/"
+install -m 0644 packaging/crowdsec/*.yaml "$root/usr/share/misiv-server/crowdsec/"
 install -m 0644 docs/install.md docs/admin-api.md docs/openpgp.md "$doc/"
 
 # The licenses of everything in the program, which have to come along.
