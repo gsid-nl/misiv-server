@@ -146,6 +146,31 @@ The hook copies the certificate to `/etc/misiv-server/tls`, now and each time ce
 A certificate from somewhere else works in the same way: put `fullchain.pem` and `privkey.pem` in that
 directory, so that the group `misiv-server` can read them and nobody else can.
 
+## A web server on port 443
+
+With `MISIV_JMAP_LISTEN=127.0.0.1:8443` in `misiv-server.conf`, JMAP is only there for this machine,
+without encryption, and the web server passes it on. For nginx, in the `server` block for the name of
+the mail server:
+
+```nginx
+location ~ ^/(\.well-known/jmap$|jmap/) {
+    proxy_pass http://127.0.0.1:8443;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 60m;
+    # News of new mail comes over a request that stays open.
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+}
+```
+
+Passwords come along, so this block must not answer on port 80. When it has another `location` that
+refuses files with a dot in front, put this one before it. The server still needs a certificate for
+SMTP and IMAP: see above.
+
 ## CrowdSec
 
 The server itself refuses a network for a while after twenty wrong passwords. With
