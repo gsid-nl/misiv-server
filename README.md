@@ -3,9 +3,9 @@
 An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
 Status: early development. It receives mail for its own domains and stores it, after checking
-SPF, DKIM, DMARC and ARC. A JMAP client can read it, file it, write and send mail, and see at
-once what is new. Other mail programs can send through it (SMTP on ports 465 and 587). Addresses
-can forward their mail to other servers. It has no IMAP yet, and no spam filter.
+SPF, DKIM, DMARC and ARC. Mail programs read and file it over IMAP, and send through it (SMTP on
+ports 465 and 587). A JMAP client can do all of that too. Both see at once what is new. Addresses
+can forward their mail to other servers. It has no spam filter yet.
 
 ## Why
 
@@ -52,6 +52,8 @@ export MISIV_DATA_DIR=$HOME/misiv-data
 export MISIV_HOSTNAME=mail.example.com
 export MISIV_SMTP_LISTEN=127.0.0.1:2525
 export MISIV_JMAP_LISTEN=127.0.0.1:8080
+export MISIV_IMAP_LISTEN=127.0.0.1:1143
+export MISIV_IMAP_TLS_LISTEN=
 go run ./cmd/misiv-server domain:add example.com
 go run ./cmd/misiv-server account:add ada@example.com "Ada Lovelace"
 go run ./cmd/misiv-server serve
@@ -67,6 +69,8 @@ go run ./cmd/misiv-server serve
 | `MISIV_SMTP_MAX_CONNECTIONS`, `MISIV_SMTP_MAX_CONNECTIONS_PER_IP` | `1000`, `50` | connections from other servers at one time |
 | `MISIV_JMAP_LISTEN` | `:443` | where mail clients connect with JMAP. It uses the certificate below; on an address of this machine only, such as `127.0.0.1:8080`, it speaks plain HTTP for a reverse proxy, which must pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto` on |
 | `MISIV_SUBMISSION_TLS_LISTEN`, `MISIV_SUBMISSION_LISTEN` | `:465`, `:587` | where mail programs send, encrypted from the start and with STARTTLS. Empty turns one off. Both need the certificate below, except for 587 on an address of this machine only |
+| `MISIV_IMAP_TLS_LISTEN`, `MISIV_IMAP_LISTEN` | `:993`, `:143` | where mail programs read, in the same way |
+| `MISIV_IMAP_MAX_CONNECTIONS`, `MISIV_IMAP_MAX_CONNECTIONS_PER_IP` | `20000`, `500` | connections of IMAP at one time. A mail program keeps several open |
 | `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | files in PEM, read again when they change; without them mail comes in unencrypted, and nobody can log in over a network |
 | `MISIV_LESSORMQ_URL`, `MISIV_LESSORMQ_KEY` | | the LessorMQ server for outgoing mail, and the secret of a tenant there. Without them this server only receives mail |
 | `MISIV_RECIPIENTS_PER_HOUR` | `1000` | how many recipients one account can send to in an hour, for when somebody steals a password; `0` is no limit |
@@ -76,7 +80,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |
 | `MISIV_TRUSTED_ARC_SEALERS` | | domains of forwarders to believe, such as `google.com`, separated by commas: a message that fails DMARC because they forwarded it is accepted when they say it passed before (ARC) |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
-| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `submission`, `jmap`, `delivery`, `worker`) |
+| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (so far: `smtp-in`, `submission`, `jmap`, `imap`, `delivery`, `worker`) |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 To send mail, the server also needs a [LessorMQ](https://github.com/gsid-nl/lessormq) server,
@@ -95,8 +99,10 @@ A message up to 256 KB is first stored in the database, in the transaction that 
 mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. That takes one
 write to the disk for a message, and less when many come in together. So leave
 `innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
-one of the messages. `bench/run.sh` measures receiving, reading and sending, and compares them
-with Postfix, Exim and Dovecot.
+one of the messages. The default of 128 MB for `innodb_buffer_pool_size` is little: with enough
+for the mailboxes that people use, opening and searching them does not wait for the disk.
+`bench/run.sh` measures receiving, reading and sending, and compares them with Postfix, Exim and
+Dovecot.
 
 A JMAP client needs the name of the server, the address of the account and its password; it
 starts at `https://mail.example.com/.well-known/jmap`. With a DNS record

@@ -44,6 +44,11 @@ type Config struct {
 	// SubmissionListen and SubmissionTLSListen are the addresses mail programs send on, with
 	// STARTTLS and encrypted from the start. Empty is not at all.
 	SubmissionListen, SubmissionTLSListen string
+	// IMAPListen and IMAPTLSListen are the same for reading mail.
+	IMAPListen, IMAPTLSListen string
+	// IMAPMaxConnections and IMAPMaxConnectionsPerIP bound the connections of IMAP at one time.
+	// A mail program keeps some open all day.
+	IMAPMaxConnections, IMAPMaxConnectionsPerIP int
 	// RecipientsPerHour is how many recipients an account can send to in one hour; 0 is no
 	// limit.
 	RecipientsPerHour int
@@ -84,6 +89,10 @@ const (
 	smtpMaxPerIP           = "MISIV_SMTP_MAX_CONNECTIONS_PER_IP"
 	submissionListen       = "MISIV_SUBMISSION_LISTEN"
 	submissionTLSListen    = "MISIV_SUBMISSION_TLS_LISTEN"
+	imapListen             = "MISIV_IMAP_LISTEN"
+	imapTLSListen          = "MISIV_IMAP_TLS_LISTEN"
+	imapMaxConnections     = "MISIV_IMAP_MAX_CONNECTIONS"
+	imapMaxPerIP           = "MISIV_IMAP_MAX_CONNECTIONS_PER_IP"
 	recipientsPerHour      = "MISIV_RECIPIENTS_PER_HOUR"
 	lessorMQURL            = "MISIV_LESSORMQ_URL"
 	lessorMQKey            = "MISIV_LESSORMQ_KEY"
@@ -110,6 +119,10 @@ var defaults = map[string]string{
 	smtpMaxPerIP:           "50",
 	submissionListen:       ":587",
 	submissionTLSListen:    ":465",
+	imapListen:             ":143",
+	imapTLSListen:          ":993",
+	imapMaxConnections:     "20000",
+	imapMaxPerIP:           "500",
 	recipientsPerHour:      "1000",
 	lessorMQURL:            "",
 	lessorMQKey:            "",
@@ -197,6 +210,8 @@ func parse(values map[string]string) (Config, error) {
 
 		SubmissionListen:    values[submissionListen],
 		SubmissionTLSListen: values[submissionTLSListen],
+		IMAPListen:          values[imapListen],
+		IMAPTLSListen:       values[imapTLSListen],
 		LessorMQURL:         values[lessorMQURL],
 		LessorMQKey:         values[lessorMQKey],
 		Relay:               values[relay],
@@ -219,6 +234,8 @@ func parse(values map[string]string) (Config, error) {
 		{databaseMaxConnections, 2, &c.DatabaseMaxConnections},
 		{smtpMaxConnections, 1, &c.SMTPMaxConnections},
 		{smtpMaxPerIP, 1, &c.SMTPMaxConnectionsPerIP},
+		{imapMaxConnections, 1, &c.IMAPMaxConnections},
+		{imapMaxPerIP, 1, &c.IMAPMaxConnectionsPerIP},
 		{recipientsPerHour, 0, &c.RecipientsPerHour},
 		{deliveriesAtOnce, 1, &c.DeliveriesAtOnce},
 		{perDestination, 1, &c.ConnectionsPerDestination},

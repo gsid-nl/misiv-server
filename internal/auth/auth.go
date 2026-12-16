@@ -48,6 +48,8 @@ type User struct {
 	Account uint64
 	// Address is the one used to log in, which can be an alias.
 	Address address.Address
+	// hash is of the password it was compared with.
+	hash string
 }
 
 // key stands for an address, a password and the hash it was compared with. So a new
@@ -109,6 +111,7 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 		user.Address, username = addr, addr.String()
 		// So a removed account or a new password counts within seconds.
 		user.Account, hash, err = a.store.Login(ctx, addr.Local, addr.Domain)
+		user.hash = hash
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return User{}, err
 		}
@@ -167,6 +170,16 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 	}
 	a.recent[short] = recent{user, now.Add(recentTime)}
 	return user, nil
+}
+
+// Still tells whether somebody who logged in before still can: a connection can be open for
+// weeks, and by then the account is gone or has another password.
+func (a *Authenticator) Still(ctx context.Context, user User) (bool, error) {
+	account, hash, err := a.store.Login(ctx, user.Address.Local, user.Address.Domain)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return account == user.Account && hash == user.hash, err
 }
 
 func (a *Authenticator) justNow(k key) (User, bool) {

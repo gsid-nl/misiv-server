@@ -27,6 +27,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/delivery"
+	"github.com/gsid-nl/misiv-server/internal/imap"
 	"github.com/gsid-nl/misiv-server/internal/jmap"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/mx"
@@ -68,11 +69,16 @@ var roles = []role{
 	{name: "smtp-in", start: startSMTPIn},
 	{name: "submission", start: startSubmission, sends: true},
 	{name: "jmap", start: startJMAP},
+	{name: "imap", start: startIMAP},
 	{name: "delivery", start: startDelivery, sends: true},
 	{name: "worker", start: func(s *Server) (func(context.Context) error, error) {
 		return func(ctx context.Context) error { return worker.Run(ctx, s.Store, s.log) }, nil
 	}},
 }
+
+// watchOthers is how often the server looks for changes by the other servers that use the
+// database, for clients that wait for news.
+const watchOthers = 5 * time.Second
 
 var (
 	errHostname = errors.New("MISIV_HOSTNAME is not set: it is the name of this server in the MX records")
@@ -111,9 +117,35 @@ func startSubmission(s *Server) (func(context.Context) error, error) {
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Auth: s.auth(), Outbox: s.outbox, Spooler: s.spooler,
 		Log: s.log.With("role", "submission"), MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
+	return s.forPrograms("MISIV_SUBMISSION", s.config.SubmissionListen, s.config.SubmissionTLSListen,
+		func(ctx context.Context, listener net.Listener, immediate bool, encryption *tls.Config) error {
+			options := options
+			options.TLS = encryption
+			return submission.Serve(ctx, listener, immediate, options)
+		})
+}
+
+func startIMAP(s *Server) (func(context.Context) error, error) {
+	options := imap.Options{
+		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Auth: s.auth(), Store: s.Store, Hub: s.Hub, Spooler: s.spooler,
+		Log: s.log.With("role", "imap"), MaxConnections: s.config.IMAPMaxConnections, MaxConnectionsPerIP: s.config.IMAPMaxConnectionsPerIP,
+	}
+	return s.forPrograms("MISIV_IMAP", s.config.IMAPListen, s.config.IMAPTLSListen,
+		func(ctx context.Context, listener net.Listener, immediate bool, encryption *tls.Config) error {
+			options := options
+			options.TLS = encryption
+			return imap.Serve(ctx, listener, immediate, options)
+		})
+}
+
+// forPrograms listens on the two addresses of a protocol that mail programs log in with:
+// starttls, and encrypted from the start. setting is how the names of their settings begin.
+func (s *Server) forPrograms(setting, starttls, encrypted string,
+	serve func(ctx context.Context, listener net.Listener, immediate bool, encryption *tls.Config) error) (func(context.Context) error, error) {
+	var encryption *tls.Config
 	var err error
 	if s.config.TLSCertificate != "" {
-		if options.TLS, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+		if encryption, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
 			return nil, err
 		}
 	}
@@ -126,14 +158,14 @@ func startSubmission(s *Server) (func(context.Context) error, error) {
 		if err != nil {
 			return err
 		}
-		if options.TLS == nil && (immediate || !loopback(listener)) {
-			return errors.Join(fmt.Errorf("%w on %s: set it, or leave MISIV_SUBMISSION_TLS_LISTEN empty and make MISIV_SUBMISSION_LISTEN an address of this machine only",
-				errNoTLS, address), listener.Close())
+		if encryption == nil && (immediate || !loopback(listener)) {
+			return errors.Join(fmt.Errorf("%w on %s: set it, or leave %s_TLS_LISTEN empty and make %s_LISTEN an address of this machine only",
+				errNoTLS, address, setting, setting), listener.Close())
 		}
-		runs = append(runs, func(ctx context.Context) error { return submission.Serve(ctx, listener, immediate, options) })
+		runs = append(runs, func(ctx context.Context) error { return serve(ctx, listener, immediate, encryption) })
 		return nil
 	}
-	if err := errors.Join(listen(s.config.SubmissionListen, false), listen(s.config.SubmissionTLSListen, true)); err != nil {
+	if err := errors.Join(listen(starttls, false), listen(encrypted, true)); err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context) error {
@@ -256,6 +288,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return serveHTTP(ctx, listener, s.handler()) })
+	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers) })
 	for i, run := range runs {
 		group.Go(func() error {
 			if err := run(ctx); err != nil {
