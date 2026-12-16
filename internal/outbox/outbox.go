@@ -360,7 +360,7 @@ func (b *Outbox) missing(m Message, header message.Header, now time.Time) (added
 		with = " with " + m.Protocol
 	}
 	// It does not say where the sender is: that is nobody's business, and the log has it.
-	text := fmt.Sprintf("Received: by %s%s;\r\n\t%s\r\n", b.Hostname, with, now.Format(dateFormat))
+	text := fmt.Sprintf("Received: by %s (Misiv)%s;\r\n\t%s\r\n", b.Hostname, with, now.Format(dateFormat))
 	if len(header.All("Date")) == 0 {
 		text += "Date: " + now.Format(dateFormat) + "\r\n"
 	}

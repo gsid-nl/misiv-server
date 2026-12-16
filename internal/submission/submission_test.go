@@ -292,7 +292,7 @@ func TestSend(t *testing.T) {
 	}
 	f.checkSignatures(content)
 	// The fields it must have are there, and not who else got it or where the sender is.
-	want := regexp.MustCompile(`^(?s:DKIM-Signature: .*)Received: by mail\.example\.com with ESMTPSA;\r\n\t\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d [+-]\d{4}\r\n` +
+	want := regexp.MustCompile(`^(?s:DKIM-Signature: .*)Received: by mail\.example\.com \(Misiv\) with ESMTPSA;\r\n\t\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d [+-]\d{4}\r\n` +
 		`Date: \w{3}, [^\r]+\r\nMessage-ID: <[0-9a-z]{26}@mail\.example\.com>\r\n` + regexp.QuoteMeta(hello+".a dot\r\n") + "$")
 	if !want.MatchString(content) || strings.Contains(content, "127.0.0.1") {
 		t.Errorf("got %q", content)

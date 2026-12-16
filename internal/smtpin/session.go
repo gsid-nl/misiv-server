@@ -385,7 +385,7 @@ func (s *session) receivedField(id string, at time.Time) string {
 	if len(s.recipients) == 1 {
 		recipient = "\r\n\tfor <" + s.recipients[0].address + ">"
 	}
-	return fmt.Sprintf("Received: from %s ([%s])%s\r\n\tby %s with %s id %s%s;\r\n\t%s\r\n",
+	return fmt.Sprintf("Received: from %s ([%s])%s\r\n\tby %s (Misiv) with %s id %s%s;\r\n\t%s\r\n",
 		cleanHelo(s.conn.Helo()), ip, security, s.Hostname, protocol, id, recipient, at.Format("Mon, 02 Jan 2006 15:04:05 -0700"))
 }
 

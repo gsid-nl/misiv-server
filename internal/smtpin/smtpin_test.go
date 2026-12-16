@@ -205,7 +205,7 @@ func TestReceive(t *testing.T) {
 	want := regexp.MustCompile("^" + regexp.QuoteMeta("Return-Path: <ada@example.org>\r\n"+
 		"Authentication-Results: mx.example.com;\r\n\tspf=pass smtp.mailfrom=example.org;\r\n"+
 		"\tdkim=none;\r\n\tdmarc=pass header.from=example.org\r\n"+
-		"Received: from mail.example.org ([127.0.0.1])\r\n\tby mx.example.com with ESMTP id ") +
+		"Received: from mail.example.org ([127.0.0.1])\r\n\tby mx.example.com (Misiv) with ESMTP id ") +
 		`[0-9A-Za-z_-]+;\r\n\t\w{3}, \d{1,2} \w{3} \d{4} \d\d:\d\d:\d\d [+-]\d{4}\r\n` +
 		regexp.QuoteMeta("Authentication-Results: mx.example.net; spf=pass\r\n"+hello+".a dot\r\n") + "$")
 	for _, account := range []uint64{f.ada, f.grace} {
