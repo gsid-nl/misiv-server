@@ -115,7 +115,7 @@ func (f *fixture) messages(account uint64, role string) []string {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	list, err := f.store.MailboxMessages(ctx, account, mailbox, 0, 100)
+	list, err := f.store.MailboxMessages(ctx, account, mailbox, store.AllUIDs, false, store.WithMessage, 100)
 	if err != nil {
 		f.t.Fatal(err)
 	}

@@ -8,12 +8,13 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 )
 
 // ContentVersion goes up when Parse finds something else in the same message. What an older
 // version found is then read again.
-const ContentVersion = 1
+const ContentVersion = 2
 
 // Limits for messages that are made to be hard to read. What is past them is one part.
 const (
@@ -28,18 +29,21 @@ const (
 type Content struct {
 	// The three lists of message IDs are without < and >. Nil is a field that is not there,
 	// here and below.
-	MessageID  []string `json:"id,omitempty"`
-	InReplyTo  []string `json:"irt,omitempty"`
-	References []string `json:"ref,omitempty"`
+	MessageID  []string `json:"id,omitzero"`
+	InReplyTo  []string `json:"irt,omitzero"`
+	References []string `json:"ref,omitzero"`
 	Subject    *string  `json:"s,omitempty"`
 	// SentAt is the Date field in RFC 3339, with the time zone of the sender.
 	SentAt  string    `json:"at,omitempty"`
-	From    []Address `json:"f,omitempty"`
-	Sender  []Address `json:"sn,omitempty"`
-	ReplyTo []Address `json:"rt,omitempty"`
-	To      []Address `json:"to,omitempty"`
-	Cc      []Address `json:"cc,omitempty"`
-	Bcc     []Address `json:"bcc,omitempty"`
+	From    []Address `json:"f,omitzero"`
+	Sender  []Address `json:"sn,omitzero"`
+	ReplyTo []Address `json:"rt,omitzero"`
+	To      []Address `json:"to,omitzero"`
+	Cc      []Address `json:"cc,omitzero"`
+	Bcc     []Address `json:"bcc,omitzero"`
+	// Groups has the addresses once more of the fields with a group in them, by the name of
+	// the field in lower case.
+	Groups map[string][]Group `json:"g,omitempty"`
 	// Preview is the start of the text, on one line.
 	Preview string `json:"p,omitempty"`
 	Body    *Part  `json:"b"`
@@ -69,7 +73,8 @@ type Part struct {
 	End    int64 `json:"z"`
 	// Size is how many bytes the body is once it is decoded.
 	Size int64 `json:"n"`
-	// Lines is how many lines the body has before that.
+	// Lines is how many line breaks the body has before that. IMAP tells it of a text and of a
+	// message in a message.
 	Lines int64 `json:"ln,omitempty"`
 	// Parts are the parts of a multipart.
 	Parts []*Part `json:"c,omitempty"`
@@ -109,6 +114,8 @@ type delimiter struct {
 	closing bool
 	// before is where the part ends: the line break before a boundary is of the boundary.
 	before int64
+	// lines is how many line breaks there are up to there.
+	lines int64
 }
 
 type parser struct {
@@ -123,7 +130,9 @@ type parser struct {
 	// textEnd is where the line before line ends, without its line break.
 	textEnd, lastTextEnd int64
 	ended                bool // the last line that was read had a line break
-	err                  error
+	// lines is how many line breaks were read.
+	lines int64
+	err   error
 
 	boundaries []string
 	parts      int
@@ -156,6 +165,7 @@ func (p *parser) next() bool {
 	p.ended = bytes.HasSuffix(line, []byte("\n"))
 	end := len(line)
 	if p.ended {
+		p.lines++
 		end--
 		if end > 0 && line[end-1] == '\r' {
 			end--
@@ -177,13 +187,19 @@ func (p *parser) delimiter() (delimiter, bool) {
 		}
 		closing := bytes.HasPrefix(rest, []byte("--"))
 		if closing || len(bytes.TrimSpace(rest)) == 0 {
-			return delimiter{level: level, closing: closing, before: p.textEnd}, true
+			lines := p.lines - 1 // the one before the boundary
+			if p.ended {
+				lines--
+			}
+			return delimiter{level: level, closing: closing, before: p.textEnd, lines: lines}, true
 		}
 	}
 	return delimiter{}, false
 }
 
-func (p *parser) end() delimiter { return delimiter{level: -1, closing: true, before: p.offset} }
+func (p *parser) end() delimiter {
+	return delimiter{level: -1, closing: true, before: p.offset, lines: p.lines}
+}
 
 // skip reads up to the next boundary.
 func (p *parser) skip() delimiter {
@@ -228,7 +244,7 @@ func (p *parser) header() (h Header, d delimiter, done bool) {
 
 // ParseHeader reads a header as Parse does: a line that is no field is skipped.
 func ParseHeader(r io.Reader) (Header, error) {
-	p := &parser{r: bufio.NewReaderSize(r, 64<<10), atStart: true}
+	p := &parser{r: bufio.NewReaderSize(r, 4<<10), atStart: true}
 	h, _, _ := p.header()
 	if p.err != nil && !errors.Is(p.err, io.EOF) {
 		return nil, p.err
@@ -289,10 +305,11 @@ func (p *parser) part(h Header, start int64, d delimiter, done bool, depth int, 
 		part.End = max(part.Start, d.before)
 		part.Size = part.End - part.Start
 	case (part.Type == "message/rfc822" || part.Type == "message/global") && !encoded && depth < maxDepth:
+		lines := p.lines
 		part.Message, d = p.message(depth + 1)
 		part.End = max(part.Start, d.before)
 		part.Size = part.End - part.Start
-		part.Lines = part.Message.Body.Lines
+		part.Lines = max(0, d.lines-lines)
 	default:
 		if part.Multipart() {
 			// Without a boundary, or too deep: there is nothing to take apart.
@@ -315,15 +332,12 @@ func (p *parser) leaf(part *Part) delimiter {
 			text = p.html
 		}
 	}
-	d, found := delimiter{}, false
+	d, found, lines := delimiter{}, false, p.lines
 	var characters, size int64
 	lineBreak := int64(0)
 	for p.next() {
 		if d, found = p.delimiter(); found {
 			break
-		}
-		if p.atStart {
-			part.Lines++
 		}
 		switch part.Encoding {
 		case "base64":
@@ -342,7 +356,7 @@ func (p *parser) leaf(part *Part) delimiter {
 		d = p.end()
 		size += lineBreak
 	}
-	part.End = max(part.Start, d.before)
+	part.End, part.Lines = max(part.Start, d.before), max(0, d.lines-lines)
 	switch part.Encoding {
 	case "base64":
 		size = characters * 3 / 4
@@ -371,8 +385,17 @@ func (c *Content) readHeader(h Header) {
 		name string
 		to   *[]Address
 	}{{"From", &c.From}, {"Sender", &c.Sender}, {"Reply-To", &c.ReplyTo}, {"To", &c.To}, {"Cc", &c.Cc}, {"Bcc", &c.Bcc}} {
-		if f, ok := h.last(list.name); ok {
-			*list.to = ParseAddresses(f.Value())
+		f, ok := h.last(list.name)
+		if !ok {
+			continue
+		}
+		groups := ParseGroups(f.Value())
+		*list.to = allAddresses(groups)
+		if slices.ContainsFunc(groups, func(g Group) bool { return g.Name != nil }) {
+			if c.Groups == nil {
+				c.Groups = map[string][]Group{}
+			}
+			c.Groups[strings.ToLower(list.name)] = groups
 		}
 	}
 }

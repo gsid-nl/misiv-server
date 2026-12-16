@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
+	"github.com/gsid-nl/misiv-server/internal/uidset"
 )
 
 type fixture struct {
@@ -126,11 +129,26 @@ func (f *fixture) add(account uint64, ref blob.Ref, mailboxes ...uint64) uint64 
 
 func (f *fixture) list(account, mailbox uint64) []MailboxMessage {
 	f.t.Helper()
-	list, err := f.MailboxMessages(f.ctx, account, mailbox, 0, 1000)
+	list, err := f.MailboxMessages(f.ctx, account, mailbox, AllUIDs, false, WithMessage, 1000)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	return list
+}
+
+// remove takes messages out of a mailbox, in the two steps of IMAP.
+func (f *fixture) remove(mailbox uint64, uids ...uint32) {
+	f.t.Helper()
+	var set uidset.Set
+	for _, uid := range uids {
+		set.Add(uid)
+	}
+	if _, err := f.ChangeMailboxFlags(f.ctx, f.account, mailbox, set, MailboxFlags{AddDeleted: true}); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, _, err := f.Expunge(f.ctx, f.account, mailbox, set); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *fixture) usage(account uint64) (used int64, modseq uint64) {
@@ -179,6 +197,10 @@ func TestMailboxes(t *testing.T) {
 	}
 	if _, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Name: "Work"}); !errors.Is(err, ErrExists) {
 		t.Errorf("the same name: %v", err)
+	}
+	// In IMAP these have the same name, whatever the inbox is called in JMAP.
+	if _, err := f.AddMailbox(f.ctx, f.account, NewMailbox{Name: "INBOX"}); !errors.Is(err, ErrExists) {
+		t.Errorf("a second inbox: %v", err)
 	}
 	other := f.addAccount("grace@example.com", 0)
 	if _, err := f.AddMailbox(f.ctx, other, NewMailbox{Name: "Work", Parent: work}); !errors.Is(err, ErrInvalid) {
@@ -288,7 +310,13 @@ func TestQuota(t *testing.T) {
 	}
 	f.add(account, f.put("1234"), inbox)
 	f.add(account, f.put(""), inbox)
-	if err := f.Expunge(f.ctx, account, inbox, []uint32{1}); err != nil {
+	if _, err := f.ChangeMailboxFlags(f.ctx, account, inbox, AllUIDs, MailboxFlags{AddDeleted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := f.usage(account); used != 10 {
+		t.Errorf("used %d bytes before the messages are expunged", used)
+	}
+	if _, _, err := f.Expunge(f.ctx, account, inbox, uidset.Set{{First: 1, Last: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if used, _ := f.usage(account); used != 4 {
@@ -310,7 +338,7 @@ func TestAddMessageConcurrently(t *testing.T) {
 	var reader, writers sync.WaitGroup
 	reader.Go(func() {
 		for {
-			list, err := f.MailboxMessages(f.ctx, f.account, f.inbox, 0, 1000)
+			list, err := f.MailboxMessages(f.ctx, f.account, f.inbox, AllUIDs, false, WithMessage, 1000)
 			if err != nil {
 				t.Error(err)
 				return
@@ -404,23 +432,27 @@ func TestExpunge(t *testing.T) {
 	archive := f.mailbox(f.account, RoleArchive)
 	id := f.add(f.account, f.put("one"), f.inbox, archive)
 	other := f.addAccount("grace@example.com", 0)
-	if err := f.Expunge(f.ctx, other, f.inbox, []uint32{1}); err != nil {
-		t.Fatal(err)
+	if _, err := f.ChangeMailboxFlags(f.ctx, other, f.inbox, AllUIDs, MailboxFlags{AddDeleted: true}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another account: %v", err)
+	}
+	if _, _, err := f.Expunge(f.ctx, other, f.inbox, AllUIDs); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another account: %v", err)
 	}
 	if len(f.list(f.account, f.inbox)) != 1 {
 		t.Fatal("another account removed the message")
 	}
 
-	if err := f.Expunge(f.ctx, f.account, f.inbox, []uint32{1, 7}); err != nil {
-		t.Fatal(err)
+	// Without \Deleted it stays.
+	if expunged, modseq, err := f.Expunge(f.ctx, f.account, f.inbox, AllUIDs); err != nil || len(expunged) > 0 || modseq != 0 {
+		t.Fatalf("expunged %s at %d, %v", expunged, modseq, err)
 	}
 	_, modseq := f.usage(f.account)
-	if m, err := f.Message(f.ctx, f.account, id); err != nil || m.ModSeq != modseq {
+	f.remove(f.inbox, 1, 7)
+	if m, err := f.Message(f.ctx, f.account, id); err != nil || m.ModSeq != modseq+1 {
 		t.Errorf("still in the archive: %+v, %v", m, err)
 	}
-	if err := f.Expunge(f.ctx, f.account, archive, []uint32{1}); err != nil {
-		t.Fatal(err)
-	}
+	_, modseq = f.usage(f.account)
+	f.remove(archive, 1)
 	if _, err := f.Message(f.ctx, f.account, id); !errors.Is(err, ErrNotFound) {
 		t.Errorf("in no mailbox any more: %v", err)
 	}
@@ -464,9 +496,7 @@ func TestRemoveUnusedBlobs(t *testing.T) {
 		t.Error("the wrong blob is gone")
 	}
 
-	if err := f.Expunge(f.ctx, f.account, f.inbox, []uint32{1, 2}); err != nil {
-		t.Fatal(err)
-	}
+	f.remove(f.inbox, 1, 2)
 	clean(0)
 	f.clock = f.clock.Add(blobGrace)
 	clean(1)
@@ -653,9 +683,7 @@ func TestMovePendingBlobs(t *testing.T) {
 
 	// One that nobody uses any more before it was moved.
 	gone := deliver("gone")
-	if err := f.Expunge(f.ctx, f.account, f.inbox, []uint32{gone.UID}); err != nil {
-		t.Fatal(err)
-	}
+	f.remove(f.inbox, gone.UID)
 	f.clock = f.clock.Add(blobGrace)
 	if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != 1 {
 		t.Errorf("removed %d, %v", n, err)
@@ -695,6 +723,81 @@ func TestAdoptBlobs(t *testing.T) {
 	f.clock = f.clock.Add(blobGrace)
 	if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != 1 || f.onDisk(ref.ID) || !f.onDisk(kept.ID) {
 		t.Errorf("removed %d after a day, %v", n, err)
+	}
+}
+
+// A blob that lost its message while somebody else held it is found later.
+func TestAdoptUnusedBlob(t *testing.T) {
+	f := newFixture(t)
+	ref, used := f.put("unused"), f.put("used")
+	f.add(f.account, used, f.inbox)
+	if _, err := f.db.Exec("UPDATE blobs SET check_after = NULL"); err != nil {
+		t.Fatal(err)
+	}
+	for part := range 256 {
+		if n, err := f.AdoptBlobs(f.ctx, byte(part)); err != nil || n != 0 {
+			t.Fatalf("adopted %d, %v", n, err)
+		}
+	}
+	f.clock = f.clock.Add(blobGrace)
+	if n, err := f.RemoveUnusedBlobs(f.ctx); err != nil || n != 1 || f.onDisk(ref.ID) || !f.onDisk(used.ID) {
+		t.Errorf("removed %d, %v", n, err)
+	}
+}
+
+// countingBlobs counts how often a blob is written.
+type countingBlobs struct {
+	blob.Store
+	puts atomic.Int32
+}
+
+func (b *countingBlobs) Put(ctx context.Context, content *blob.Spool) error {
+	b.puts.Add(1)
+	return b.Store.Put(ctx, content)
+}
+
+// While a message waits for the account, who has the account can give another message the same
+// bytes, and remove one with them. Neither waits for the other, so nobody has to try again.
+func TestSameBytesAtOnce(t *testing.T) {
+	f := newFixture(t)
+	blobs := &countingBlobs{Store: f.blobs}
+	f.blobs = blobs
+	body := strings.Repeat("large ", 100_000) // goes to the blobs at once, every time it is tried
+	add := func() (Added, error) {
+		return f.AddMessage(f.ctx, f.account, NewMessage{Content: f.spool(body), Mailboxes: []uint64{f.inbox}, ReceivedAt: f.clock})
+	}
+	first, err := add()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs.puts.Store(0)
+	var adding sync.WaitGroup
+	tries := 0
+	if err := f.change(f.ctx, f.account, func(tx *sql.Tx, modseq uint64) error {
+		if tries++; tries == 1 {
+			adding.Go(func() {
+				if _, err := add(); err != nil {
+					t.Error(err)
+				}
+			})
+			// After writing the bytes it waits for the account.
+			for blobs.puts.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err := f.checkLater(f.ctx, tx, []any{first.Blob.ID[:]}); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO messages (account_id, blob_hash, size, received_at, created_modseq, modseq) VALUES (?, ?, 1, ?, ?, ?)",
+			f.account, first.Blob.ID[:], f.clock, modseq, modseq)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	adding.Wait()
+	if n := blobs.puts.Load(); n != 1 || tries != 1 {
+		t.Errorf("adding took %d tries, and the other change %d", n, tries)
 	}
 }
 

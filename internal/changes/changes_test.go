@@ -3,7 +3,10 @@
 
 package changes
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestHub(t *testing.T) {
 	h := NewHub()
@@ -33,7 +36,7 @@ func TestHub(t *testing.T) {
 		t.Error("a signal after stop")
 	default:
 	}
-	if len(h.subscribers) != 1 {
-		t.Errorf("%d accounts are left", len(h.subscribers))
+	if left := h.Watched(); !slices.Equal(left, []uint64{2}) {
+		t.Errorf("accounts %d are left", left)
 	}
 }

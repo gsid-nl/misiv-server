@@ -24,14 +24,16 @@ type Address struct {
 // Group is the addresses of a group such as "Friends: ada@example.com, grace@example.com;".
 // Addresses outside a group are in one without a name.
 type Group struct {
-	Name      *string
-	Addresses []Address
+	Name      *string   `json:"n,omitempty"`
+	Addresses []Address `json:"a,omitzero"`
 }
 
 // ParseAddresses reads the addresses of a field, also those in groups.
-func ParseAddresses(value string) []Address {
+func ParseAddresses(value string) []Address { return allAddresses(ParseGroups(value)) }
+
+func allAddresses(groups []Group) []Address {
 	list := []Address{}
-	for _, group := range ParseGroups(value) {
+	for _, group := range groups {
 		list = append(list, group.Addresses...)
 	}
 	return list
@@ -99,18 +101,16 @@ func ParseGroups(value string) []Group {
 			comment.WriteString(text)
 			i += n - 1
 		case '<':
-			end := strings.IndexByte(value[i:], '>')
-			if end < 0 {
-				end = len(value) - i
-			}
-			angle, hasAngle = strings.Join(strings.Fields(value[i+1:i+end]), ""), true
+			var n int
+			angle, n = inAngles(value[i:])
+			hasAngle = true
 			// A route before the address: <@relay.example:ada@example.com>.
 			if strings.HasPrefix(angle, "@") {
 				if _, address, ok := strings.Cut(angle, ":"); ok {
 					angle = address
 				}
 			}
-			i += end
+			i += n - 1
 		case ',':
 			add()
 		case ';':
@@ -133,6 +133,32 @@ func ParseGroups(value string) []Group {
 	add()
 	finish()
 	return groups
+}
+
+// inAngles reads an address between < and > at the start of s, and gives it without spaces and
+// comments, and its length.
+func inAngles(s string) (text string, length int) {
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '>':
+			return b.String(), i + 1
+		case '"':
+			_, n, ok := quoted(s[i:])
+			if !ok {
+				n = 1
+			}
+			b.WriteString(s[i : i+n])
+			i += n - 1
+		case '(':
+			_, n := inBrackets(s[i:])
+			i += n - 1
+		case ' ', '\t', '\r', '\n':
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), len(s)
 }
 
 // quoted reads a quoted string at the start of s, and gives what is in it and its length.

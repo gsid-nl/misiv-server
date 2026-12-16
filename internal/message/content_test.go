@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"mime/quotedprintable"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -96,10 +97,26 @@ func TestParseStructure(t *testing.T) {
 	}
 }
 
+// The number of lines is that of the line breaks: the last one of a part is of the boundary.
+func TestLines(t *testing.T) {
+	c := parse(t, crlf("Content-Type: multipart/mixed; boundary=b\n\n--b\n\none\ntwo\n--b\n\none\ntwo\n\n--b\n\n--b\nContent-Type: message/rfc822\n\nSubject: inner\n\none\n--b\n\none"))
+	var got []int64
+	for _, p := range c.Body.Parts {
+		got = append(got, p.Lines)
+	}
+	if want := []int64{1, 2, 0, 2, 0}; !slices.Equal(got, want) {
+		t.Errorf("got %d, want %d", got, want)
+	}
+	if c := parse(t, crlf("Subject: x\n\none\ntwo\n")); c.Body.Lines != 2 {
+		t.Errorf("a message without parts has %d lines", c.Body.Lines)
+	}
+}
+
 func TestParseHeader(t *testing.T) {
 	c := parse(t, crlf(`From: "Lovelace, Ada" <ada@example.com>
 To: Grace Hopper <grace@example.com>, alan@example.com (Alan)
 Cc: Friends: =?utf-8?q?Zo=C3=AB?= <zoe@example.com>, joe@example.com;
+Bcc:
 Subject: old
 Subject: =?UTF-8?B?w6k=?= =?utf-8?Q?_caf=C3?= =?utf-8?Q?=A9?= and
  more
@@ -113,11 +130,12 @@ Hello   there,
 
 see you.
 `))
-	subject := "é café and more"
+	subject, friends := "é café and more", "Friends"
 	want := &Content{
 		From: []Address{{"Lovelace, Ada", "ada@example.com"}}, To: []Address{{"Grace Hopper", "grace@example.com"}, {"Alan", "alan@example.com"}},
-		Cc: []Address{{"Zoë", "zoe@example.com"}, {"", "joe@example.com"}}, Subject: &subject, SentAt: "2026-12-15T16:00:00+01:00",
-		MessageID: []string{"one@example.com"}, InReplyTo: []string{"zero@example.com"}, References: []string{"a@example.com", "zero@example.com"},
+		Cc:     []Address{{"Zoë", "zoe@example.com"}, {"", "joe@example.com"}},
+		Groups: map[string][]Group{"cc": {{&friends, []Address{{"Zoë", "zoe@example.com"}, {"", "joe@example.com"}}}}}, Subject: &subject, SentAt: "2026-12-15T16:00:00+01:00",
+		Bcc: []Address{}, MessageID: []string{"one@example.com"}, InReplyTo: []string{"zero@example.com"}, References: []string{"a@example.com", "zero@example.com"},
 		Preview: "Hello there, see you.", Body: c.Body,
 	}
 	if !reflect.DeepEqual(c, want) {
@@ -136,17 +154,20 @@ see you.
 
 func TestParseAddresses(t *testing.T) {
 	for in, want := range map[string][]Address{
-		"":                                     {},
-		"ada@example.com":                      {{"", "ada@example.com"}},
-		"Smith, John <john@example.com>":       {{"", "Smith"}, {"John", "john@example.com"}},
-		`"J. \"Jo\" Smith" <john@example.com>`: {{`J. "Jo" Smith`, "john@example.com"}},
-		"undisclosed-recipients:;":             {},
-		"<@relay.example:ada@example.com>":     {{"", "ada@example.com"}},
-		"Ada <ada@example.com":                 {{"Ada", "ada@example.com"}},
-		"root":                                 {{"", "root"}},
-		"MAILER-DAEMON <>":                     {{"MAILER-DAEMON", ""}},
-		",, ada@example.com ,":                 {{"", "ada@example.com"}},
-		`"=?utf-8?q?Zo=C3=AB=2C_x?=" <z@example.com>`:       {{"Zoë, x", "z@example.com"}},
+		"":                                            {},
+		"ada@example.com":                             {{"", "ada@example.com"}},
+		"Smith, John <john@example.com>":              {{"", "Smith"}, {"John", "john@example.com"}},
+		`"J. \"Jo\" Smith" <john@example.com>`:        {{`J. "Jo" Smith`, "john@example.com"}},
+		"undisclosed-recipients:;":                    {},
+		"<@relay.example:ada@example.com>":            {{"", "ada@example.com"}},
+		"Ada <ada@example.com":                        {{"Ada", "ada@example.com"}},
+		"<ada (work, >)@ (her) example.com>":          {{"", "ada@example.com"}},
+		`<"a>b, (c)"@example.com> (Ada)`:              {{"Ada", `"a>b, (c)"@example.com`}},
+		"root":                                        {{"", "root"}},
+		"MAILER-DAEMON <>":                            {{"MAILER-DAEMON", ""}},
+		",, ada@example.com ,":                        {{"", "ada@example.com"}},
+		`"=?utf-8?q?Zo=C3=AB=2C_x?=" <z@example.com>`: {{"Zoë, x", "z@example.com"}},
+
 		"Ada (work (old)) <ada@example.com>, b@example.com": {{"Ada", "ada@example.com"}, {"", "b@example.com"}},
 		"Andr\xe9 <andre@example.com>":                      {{"André", "andre@example.com"}},
 		`"half <ada@example.com>`:                           {{`"half`, "ada@example.com"}},

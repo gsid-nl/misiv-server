@@ -4,6 +4,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -47,6 +48,10 @@ type Mailbox struct {
 	// TotalThreads is how many threads have a message in it, UnseenThreads how many of those
 	// have an unseen message, also when that one is in another mailbox.
 	TotalThreads, UnseenThreads int
+	// These are for IMAP. Deleted is how many messages with \Deleted are in it besides Total.
+	// NotSeen and Bytes are of all messages: how many have no \Seen, and their sizes together.
+	Deleted, NotSeen int
+	Bytes            int64
 	// ModSeq is of the mailbox itself, CountsModSeq of the counts.
 	ModSeq, CountsModSeq uint64
 }
@@ -87,8 +92,11 @@ func (s *Store) AddMailbox(ctx context.Context, account uint64, m NewMailbox) (u
 
 func (s *Store) addMailbox(ctx context.Context, tx *sql.Tx, account, modseq uint64, m NewMailbox) (uint64, error) {
 	name := norm.NFC.String(m.Name)
-	if err := checkMailboxName(name); err != nil {
+	if err := CheckMailboxName(name); err != nil {
 		return 0, err
+	}
+	if m.Parent == 0 && m.Role != RoleInbox && strings.EqualFold(name, "inbox") {
+		return 0, errSecondInbox
 	}
 	// The time, so a mailbox that is made again under the same name never gets the
 	// UIDVALIDITY it had; one higher when two are made within a second.
@@ -108,9 +116,12 @@ func (s *Store) addMailbox(ctx context.Context, tx *sql.Tx, account, modseq uint
 	return id, nil
 }
 
-// checkMailboxName refuses what JMAP and IMAP cannot both show. A slash is the separator
+// errSecondInbox is for a mailbox that has the name of the inbox in IMAP, and is not the inbox.
+var errSecondInbox = fmt.Errorf("a second inbox: %w", ErrExists)
+
+// CheckMailboxName refuses what JMAP and IMAP cannot both show. A slash is the separator
 // of IMAP.
-func checkMailboxName(name string) error {
+func CheckMailboxName(name string) error {
 	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > 255 {
 		return fmt.Errorf("mailbox name %q: %w", name, ErrInvalid)
 	}
@@ -120,25 +131,27 @@ func checkMailboxName(name string) error {
 	return nil
 }
 
+const mailboxColumns = `id, parent_id, name, COALESCE(role, ''), uidvalidity, uidnext, modseq, counts_modseq, sort_order, is_subscribed,
+	total, unseen, total_threads, unseen_threads, deleted, not_seen, bytes`
+
+func (m *Mailbox) scan(row interface{ Scan(...any) error }) error {
+	return row.Scan(&m.ID, &m.Parent, &m.Name, &m.Role, &m.UIDValidity, &m.UIDNext, &m.ModSeq, &m.CountsModSeq, &m.SortOrder, &m.IsSubscribed,
+		&m.Total, &m.Unseen, &m.TotalThreads, &m.UnseenThreads, &m.Deleted, &m.NotSeen, &m.Bytes)
+}
+
 // Mailboxes lists the mailboxes of an account.
 func (s *Store) Mailboxes(ctx context.Context, account uint64) ([]Mailbox, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, parent_id, name, COALESCE(role, ''), uidvalidity, uidnext, modseq, counts_modseq, sort_order, is_subscribed, total, unseen, total_threads, unseen_threads
-		FROM mailboxes WHERE account_id = ? ORDER BY id`, account)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+mailboxColumns+" FROM mailboxes WHERE account_id = ? ORDER BY id", account)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var list []Mailbox
-	for rows.Next() {
+	return list, scanAll(rows, func() error {
 		var m Mailbox
-		if err := rows.Scan(&m.ID, &m.Parent, &m.Name, &m.Role, &m.UIDValidity, &m.UIDNext, &m.ModSeq, &m.CountsModSeq,
-			&m.SortOrder, &m.IsSubscribed, &m.Total, &m.Unseen, &m.TotalThreads, &m.UnseenThreads); err != nil {
-			return nil, err
-		}
+		err := m.scan(rows)
 		list = append(list, m)
-	}
-	return list, rows.Err()
+		return err
+	})
 }
 
 // MailboxByName gives the mailbox of an account with a name in another one (0 is the top),
@@ -192,13 +205,18 @@ func (s *Store) UpdateMailbox(ctx context.Context, account, id uint64, u Mailbox
 			columns = append(columns, column+" = ?")
 			args = append(args, value)
 		}
-		var one int
-		if err := tx.QueryRowContext(ctx, "SELECT 1 FROM mailboxes WHERE id = ? AND account_id = ?", id, account).Scan(&one); err != nil {
+		var name, role string
+		var parent uint64
+		if err := tx.QueryRowContext(ctx, "SELECT name, COALESCE(role, ''), parent_id FROM mailboxes WHERE id = ? AND account_id = ?", id, account).
+			Scan(&name, &role, &parent); err != nil {
 			return notFound(err)
+		}
+		if role != RoleInbox && *cmp.Or(u.Parent, &parent) == 0 && strings.EqualFold(norm.NFC.String(*cmp.Or(u.Name, &name)), "inbox") {
+			return errSecondInbox
 		}
 		if u.Name != nil {
 			name := norm.NFC.String(*u.Name)
-			if err := checkMailboxName(name); err != nil {
+			if err := CheckMailboxName(name); err != nil {
 				return err
 			}
 			set("name", name)
@@ -270,10 +288,18 @@ func (s *Store) DestroyMailbox(ctx context.Context, account, id uint64, withMess
 				return err
 			}
 		}
+		// The ones with \Deleted are not in its way: nobody would see why.
+		deleted, err := deletedIn(ctx, tx, id, AllUIDs)
+		if err != nil {
+			return err
+		}
+		if err := s.removeDeleted(ctx, tx, account, modseq, id, deleted, counts{}); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM mailboxes WHERE id = ?", id); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO destroyed (account_id, kind, object_id, modseq) VALUES (?, 'mailbox', ?, ?)", account, id, modseq)
+		_, err = tx.ExecContext(ctx, "INSERT INTO destroyed (account_id, kind, object_id, modseq) VALUES (?, 'mailbox', ?, ?)", account, id, modseq)
 		return err
 	})
 }

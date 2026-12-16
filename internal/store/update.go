@@ -20,6 +20,9 @@ type state struct {
 	// mailboxes are the mailboxes the message is in, with its UID in each. A UID of 0 is one
 	// that still has to be given.
 	mailboxes map[uint64]uint32
+	// marked are mailboxes it leaves because it gets \Deleted there. Only IMAP sees it in
+	// those after that, with the UID it had.
+	marked []uint64
 }
 
 func (s state) unseen() bool { return s.flags&(Seen|Draft) == 0 }
@@ -77,13 +80,19 @@ func (s *Store) rows(ctx context.Context, tx *sql.Tx, account uint64, ids []uint
 // counts are the changes of the counts of mailboxes.
 type counts map[uint64]*count
 
-type count struct{ total, unseen, threads, unseenThreads int }
+type count struct {
+	total, unseen, threads, unseenThreads int
+	// These are for IMAP, and with the messages that have \Deleted.
+	deleted, notSeen int
+	bytes            int64
+}
 
-const countsUpdate = "total = total + ?, unseen = unseen + ?, total_threads = total_threads + ?, unseen_threads = unseen_threads + ?, counts_modseq = ?"
+const countsUpdate = `total = total + ?, unseen = unseen + ?, total_threads = total_threads + ?, unseen_threads = unseen_threads + ?,
+	deleted = deleted + ?, not_seen = not_seen + ?, bytes = bytes + ?, counts_modseq = ?`
 
 // values are those of countsUpdate.
 func (c *count) values(modseq uint64) []any {
-	return []any{c.total, c.unseen, c.threads, c.unseenThreads, modseq}
+	return []any{c.total, c.unseen, c.threads, c.unseenThreads, c.deleted, c.notSeen, c.bytes, modseq}
 }
 
 func (c counts) of(mailbox uint64) *count {
@@ -93,12 +102,26 @@ func (c counts) of(mailbox uint64) *count {
 	return c[mailbox]
 }
 
-// add counts messages that came in a mailbox, or with a total below 0 went from it.
-func (c counts) add(mailbox uint64, total int, unseen bool) {
-	c.of(mailbox).total += total
-	if unseen {
-		c[mailbox].unseen += total
+// add counts a message that came in a mailbox, or with a sign of -1 one that went from it.
+func (c counts) add(mailbox uint64, sign int, flags Flags, size int64) {
+	c.of(mailbox).total += sign
+	if flags&(Seen|Draft) == 0 {
+		c[mailbox].unseen += sign
 	}
+	c.addSize(mailbox, sign, flags, size)
+}
+
+// addDeleted does that for a message with \Deleted.
+func (c counts) addDeleted(mailbox uint64, sign int, flags Flags, size int64) {
+	c.of(mailbox).deleted += sign
+	c.addSize(mailbox, sign, flags, size)
+}
+
+func (c counts) addSize(mailbox uint64, sign int, flags Flags, size int64) {
+	if flags&Seen == 0 {
+		c[mailbox].notSeen += sign
+	}
+	c[mailbox].bytes += int64(sign) * size
 }
 
 // addThreads counts what changed of threads.
@@ -176,38 +199,57 @@ func threadsOf(ctx context.Context, tx *sql.Tx, account uint64, ids []uint64) (t
 // apply brings messages from the state in the database to a new one, and tells whether
 // anything changed. A message that is in no mailbox any more is gone. Statements are for as
 // many messages as possible, because people select all of a mailbox and mark it as read.
-func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, old map[uint64]*row, updates map[uint64]state) (bool, error) {
+//
+// totals are changes of the counts by the caller, which go with these, or nil. The UIDs that
+// are given get in updates.
+func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, old map[uint64]*row, updates map[uint64]state, totals counts) (bool, error) {
 	type content struct {
 		flags    Flags
 		keywords string
+		// moved: only its mailboxes changed, which IMAP does not see in those it stays in.
+		moved bool
 	}
 	changed := map[content][]uint64{}
 	removed := map[uint64][]uint32{}
+	expunged := map[uint64][]uint32{}
 	added := map[uint64][]uint64{}
 	var destroyed []*row
-	totals := counts{}
+	var marked []deletedMessage
+	others := len(totals) > 0
+	if totals == nil {
+		totals = counts{}
+	}
 	touched := map[uint64]bool{} // the threads whose counts can change
 
 	for _, id := range slices.Sorted(maps.Keys(updates)) {
 		before, after := old[id], updates[id]
 		same := before.flags == after.flags && before.keywords == after.keywords
+		moved := same
 		for mailbox, uid := range before.mailboxes {
 			if _, stays := after.mailboxes[mailbox]; stays {
-				if before.unseen() != after.unseen() {
-					totals.add(mailbox, -1, before.unseen())
-					totals.add(mailbox, 1, after.unseen())
+				if before.flags != after.flags {
+					totals.add(mailbox, -1, before.flags, before.size)
+					totals.add(mailbox, 1, after.flags, before.size)
 				}
 				continue
 			}
 			same = false
 			removed[mailbox] = append(removed[mailbox], uid)
-			totals.add(mailbox, -1, before.unseen())
+			totals.add(mailbox, -1, before.flags, before.size)
+			if !slices.Contains(after.marked, mailbox) {
+				expunged[mailbox] = append(expunged[mailbox], uid)
+				continue
+			}
+			marked = append(marked, deletedMessage{row: *before, mailbox: mailbox, uid: uid})
+			m := &marked[len(marked)-1]
+			m.flags, m.keywords = after.flags, after.keywords
+			totals.addDeleted(mailbox, 1, after.flags, before.size)
 		}
 		for mailbox := range after.mailboxes {
 			if _, was := before.mailboxes[mailbox]; !was {
 				same = false
 				added[mailbox] = append(added[mailbox], id)
-				totals.add(mailbox, 1, after.unseen())
+				totals.add(mailbox, 1, after.flags, before.size)
 			}
 		}
 		if same {
@@ -220,11 +262,11 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 			destroyed = append(destroyed, before)
 			continue
 		}
-		key := content{after.flags, after.keywords}
+		key := content{after.flags, after.keywords, moved}
 		changed[key] = append(changed[key], id)
 	}
 	if len(changed) == 0 && len(destroyed) == 0 {
-		return false, nil
+		return others, totals.apply(ctx, tx, modseq)
 	}
 	touchedThreads := slices.Sorted(maps.Keys(touched))
 	threadsBefore, err := threadsOf(ctx, tx, account, touchedThreads)
@@ -234,24 +276,26 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 
 	for _, mailbox := range slices.Sorted(maps.Keys(removed)) {
 		for part := range slices.Chunk(removed[mailbox], chunk) {
-			var expunged []any
-			for _, uid := range part {
-				expunged = append(expunged, mailbox, uid, modseq)
-			}
 			if _, err := tx.ExecContext(ctx, "DELETE FROM mailbox_messages WHERE mailbox_id = ? AND uid IN ("+marks(len(part), "?")+")",
 				append([]any{mailbox}, values(part)...)...); err != nil {
 				return false, err
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO expunged_uids (mailbox_id, uid, modseq) VALUES "+marks(len(part), "(?, ?, ?)"), expunged...); err != nil {
-				return false, err
-			}
 		}
+		if err := addExpunged(ctx, tx, mailbox, modseq, expunged[mailbox]); err != nil {
+			return false, err
+		}
+	}
+	if err := addDeleted(ctx, tx, account, modseq, marked); err != nil {
+		return false, err
 	}
 	for key, ids := range changed {
 		for part := range slices.Chunk(ids, chunk) {
 			args := append([]any{key.flags, key.keywords, modseq}, values(part)...)
 			if _, err := tx.ExecContext(ctx, "UPDATE messages SET flags = ?, keywords = ?, modseq = ? WHERE id IN ("+marks(len(part), "?")+")", args...); err != nil {
 				return false, err
+			}
+			if key.moved {
+				continue
 			}
 			if _, err := tx.ExecContext(ctx, "UPDATE mailbox_messages SET flags = ?, keywords = ?, modseq = ? WHERE message_id IN ("+marks(len(part), "?")+")", args...); err != nil {
 				return false, err
@@ -260,15 +304,28 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 	}
 	for _, mailbox := range slices.Sorted(maps.Keys(added)) {
 		ids := added[mailbox]
-		uid, err := next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + ? WHERE id = ? AND account_id = ?", len(ids), mailbox, account)
-		if err != nil {
-			return false, fmt.Errorf("mailbox %d: %w", mailbox, err)
+		without := 0
+		for _, id := range ids {
+			if updates[id].mailboxes[mailbox] == 0 {
+				without++
+			}
+		}
+		var uid uint32
+		if without > 0 {
+			first, err := s.reserveUIDs(ctx, tx, account, mailbox, without)
+			if err != nil {
+				return false, err
+			}
+			uid = first
 		}
 		for part := range slices.Chunk(ids, chunk) {
 			var args []any
 			for _, id := range part {
-				args = append(args, mailbox, uid, id, modseq, old[id].thread, old[id].receivedAt, updates[id].flags, updates[id].keywords)
-				uid++
+				if updates[id].mailboxes[mailbox] == 0 {
+					updates[id].mailboxes[mailbox] = uid
+					uid++
+				}
+				args = append(args, mailbox, updates[id].mailboxes[mailbox], id, modseq, old[id].thread, old[id].receivedAt, updates[id].flags, updates[id].keywords)
 			}
 			if _, err := tx.ExecContext(ctx, insertMailboxMessage+marks(len(part), "(?, ?, ?, ?, ?, ?, ?, ?)"), args...); err != nil {
 				return false, err
@@ -288,20 +345,52 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 	return true, totals.apply(ctx, tx, modseq)
 }
 
+// reserveUIDs takes the next n UIDs of a mailbox, and gives the first.
+func (s *Store) reserveUIDs(ctx context.Context, tx *sql.Tx, account, mailbox uint64, n int) (uint32, error) {
+	first, err := next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + ? WHERE id = ? AND account_id = ?", n, mailbox, account)
+	if err != nil {
+		return 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
+	}
+	return uint32(first), nil
+}
+
+// addExpunged remembers the UIDs that are gone from a mailbox.
+func addExpunged(ctx context.Context, tx *sql.Tx, mailbox, modseq uint64, uids []uint32) error {
+	for part := range slices.Chunk(uids, chunk) {
+		var args []any
+		for _, uid := range part {
+			args = append(args, mailbox, uid, modseq)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO expunged_uids (mailbox_id, uid, modseq) VALUES "+marks(len(part), "(?, ?, ?)"), args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 const insertMailboxMessage = "INSERT INTO mailbox_messages (mailbox_id, uid, message_id, modseq, thread_id, received_at, flags, keywords) VALUES "
 
-// destroy removes messages that are in no mailbox any more.
+// destroy removes messages that are in no mailbox any more. What has \Deleted somewhere still
+// counts for the quota, until it is expunged.
 func (s *Store) destroy(ctx context.Context, tx *sql.Tx, account, modseq uint64, messages []*row) error {
 	var ids, hashes, threads, rows []any
-	var size int64
 	for _, m := range messages {
 		ids = append(ids, m.id)
 		hashes = append(hashes, m.hash)
 		threads = append(threads, m.thread)
 		rows = append(rows, account, m.id, modseq, m.thread)
-		size += m.size
 	}
 	n := len(messages)
+	kept, err := knownIDs(ctx, tx, "SELECT message_id FROM deleted_messages WHERE message_id IN ("+marks(n, "?")+")", ids...)
+	if err != nil {
+		return err
+	}
+	var size int64
+	for _, m := range messages {
+		if !kept[m.id] {
+			size += m.size
+		}
+	}
 	for _, q := range []struct {
 		query string
 		args  []any
@@ -309,7 +398,6 @@ func (s *Store) destroy(ctx context.Context, tx *sql.Tx, account, modseq uint64,
 		{"DELETE FROM messages WHERE id IN (" + marks(n, "?") + ")", ids},
 		{"INSERT INTO destroyed (account_id, kind, object_id, modseq, thread_id) VALUES " + marks(n, "(?, 'message', ?, ?, ?)"), rows},
 		{"UPDATE accounts SET used_bytes = used_bytes - ? WHERE id = ?", []any{size, account}},
-		{"UPDATE blobs SET check_after = ? WHERE hash IN (" + marks(n, "?") + ")", append([]any{s.now().Add(blobGrace)}, hashes...)},
 		{"DELETE FROM thread_refs WHERE account_id = ? AND thread_id IN (" + marks(n, "?") + `)
 			AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account_id = thread_refs.account_id AND m.thread_id = thread_refs.thread_id)`, append([]any{account}, threads...)},
 	} {
@@ -317,7 +405,7 @@ func (s *Store) destroy(ctx context.Context, tx *sql.Tx, account, modseq uint64,
 			return err
 		}
 	}
-	return nil
+	return s.checkLater(ctx, tx, hashes)
 }
 
 // Update is a change of a message. What it does not name stays as it is.
@@ -363,7 +451,7 @@ func (s *Store) UpdateMessages(ctx context.Context, account uint64, updates []Up
 			}
 			states[u.ID] = after
 		}
-		changed, err := s.apply(ctx, tx, account, modseq, old, states)
+		changed, err := s.apply(ctx, tx, account, modseq, old, states, nil)
 		if err == nil && !changed {
 			return errUnchanged
 		}
@@ -410,7 +498,12 @@ func (u Update) apply(before state, known map[uint64]bool) (state, error) {
 }
 
 func mailboxIDs(ctx context.Context, tx *sql.Tx, account uint64) (map[uint64]bool, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT id FROM mailboxes WHERE account_id = ?", account)
+	return knownIDs(ctx, tx, "SELECT id FROM mailboxes WHERE account_id = ?", account)
+}
+
+// knownIDs gives the IDs that a query finds.
+func knownIDs(ctx context.Context, tx *sql.Tx, query string, args ...any) (map[uint64]bool, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -450,41 +543,13 @@ func (s *Store) DestroyMessages(ctx context.Context, account uint64, ids []uint6
 			states[id] = state{}
 		}
 		destroyed = slices.Sorted(maps.Keys(old))
-		changed, err := s.apply(ctx, tx, account, modseq, old, states)
+		changed, err := s.apply(ctx, tx, account, modseq, old, states, nil)
 		if err == nil && !changed {
 			return errUnchanged
 		}
 		return err
 	})
 	return destroyed, err
-}
-
-// Expunge removes messages from a mailbox, by UID. A message that is in no other mailbox
-// is gone then. A UID that is not there (any more) is skipped.
-func (s *Store) Expunge(ctx context.Context, account, mailbox uint64, uids []uint32) error {
-	return s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
-		var ids []uint64
-		for part := range slices.Chunk(uids, chunk) {
-			rows, err := tx.QueryContext(ctx, `SELECT mm.message_id FROM mailbox_messages mm JOIN mailboxes b ON b.id = mm.mailbox_id
-				WHERE mm.mailbox_id = ? AND b.account_id = ? AND mm.uid IN (`+marks(len(part), "?")+")", append([]any{mailbox, account}, values(part)...)...)
-			if err != nil {
-				return err
-			}
-			if err := scanAll(rows, func() error {
-				var id uint64
-				err := rows.Scan(&id)
-				ids = append(ids, id)
-				return err
-			}); err != nil {
-				return err
-			}
-		}
-		changed, err := s.removeFrom(ctx, tx, account, modseq, mailbox, ids)
-		if err == nil && !changed {
-			return errUnchanged
-		}
-		return err
-	})
 }
 
 // removeFrom takes messages out of a mailbox.
@@ -500,5 +565,5 @@ func (s *Store) removeFrom(ctx context.Context, tx *sql.Tx, account, modseq, mai
 		delete(after.mailboxes, mailbox)
 		states[id] = after
 	}
-	return s.apply(ctx, tx, account, modseq, old, states)
+	return s.apply(ctx, tx, account, modseq, old, states, nil)
 }

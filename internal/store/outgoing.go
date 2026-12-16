@@ -17,6 +17,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/db"
 )
 
 // checkAfter is how long after a delivery was due the database is asked whether the queue
@@ -185,8 +186,7 @@ func (s *Store) addOutgoingRows(ctx context.Context, tx *sql.Tx, o NewOutgoing, 
 // about itself is not read.
 func (s *Store) addOutgoingBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored func() error, err error) {
 	if m.content != nil {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, NULL) ON DUPLICATE KEY UPDATE check_after = NULL",
-			m.ref.ID[:], m.ref.Size); err != nil {
+		if err := holdBlob(ctx, tx, "INSERT INTO blobs (hash, size) VALUES (?, ?)", m.ref.ID[:], m.ref.Size); err != nil {
 			return nil, err
 		}
 	}
@@ -399,11 +399,14 @@ func (s *Store) finishOutgoing(ctx context.Context, tx *sql.Tx, id uint64, hash 
 	// Most messages are gone before their bytes were moved to the disk: then that is not
 	// needed any more. When check_after is not NULL, somebody stored the same bytes and is
 	// about to use them.
-	if result, err = tx.ExecContext(ctx, `DELETE FROM blobs WHERE hash = ? AND check_after IS NULL
+	result, err = tx.ExecContext(ctx, `DELETE FROM blobs WHERE hash = ? AND check_after IS NULL
 		AND EXISTS (SELECT 1 FROM pending_blobs WHERE pending_blobs.hash = blobs.hash)
-		AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.blob_hash = blobs.hash)
-		AND NOT EXISTS (SELECT 1 FROM outgoing WHERE outgoing.blob_hash = blobs.hash)
-		AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.hash = blobs.hash)`, hash); err != nil {
+		AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.hash = blobs.hash)`+andUnused, hash)
+	if db.IsReferenced(err) {
+		// Somebody else began to use them while this waited.
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	if n, err := result.RowsAffected(); err != nil || n == 1 {

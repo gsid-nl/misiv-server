@@ -43,12 +43,6 @@ type Message struct {
 	ModSeq   uint64
 }
 
-// MailboxMessage is a message as it is in a mailbox.
-type MailboxMessage struct {
-	Message
-	UID uint32
-}
-
 // NewMessage is a message to add.
 type NewMessage struct {
 	// Content has the bytes. Without it Blob does, which is in the blob store: from PutBlob,
@@ -66,6 +60,8 @@ type NewMessage struct {
 type Added struct {
 	ID, Thread uint64
 	Blob       blob.Ref
+	// UID is the one in the mailbox with the highest ID, so in the only one there is.
+	UID uint32
 }
 
 // AddMessage puts a message in an account, with the next UID in each of its mailboxes.
@@ -93,6 +89,7 @@ func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (A
 		return Added{}, err
 	}
 	var id, thread, modseq uint64
+	var uid uint32
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
 		stored, err := s.addBlob(ctx, tx, incoming)
 		if err != nil {
@@ -120,14 +117,14 @@ func (s *Store) AddMessage(ctx context.Context, account uint64, m NewMessage) (A
 		if err := tx.QueryRowContext(ctx, "SELECT COALESCE("+expression+", ?)", append(args, modseq)...).Scan(&thread); err != nil {
 			return err
 		}
-		id, err = insertMessage(ctx, tx, account, modseq, thread, incoming, m.ReceivedAt, m.Flags, keywords, mailboxes)
+		id, uid, err = insertMessage(ctx, tx, account, modseq, thread, incoming, m.ReceivedAt, m.Flags, keywords, mailboxes)
 		return err
 	})
 	if err != nil {
 		return Added{}, err
 	}
 	s.changed(ctx, account, modseq)
-	return Added{ID: id, Thread: thread, Blob: incoming.ref}, nil
+	return Added{ID: id, Thread: thread, Blob: incoming.ref, UID: uid}, nil
 }
 
 // incoming is a message that is read and not stored yet.
@@ -169,48 +166,49 @@ func (s *Store) readBlob(ctx context.Context, ref blob.Ref) (*incoming, error) {
 	return &incoming{ref: ref, texts: textValues(c), refs: threadRefs(c)}, nil
 }
 
-// insertMessage adds the rows of a message that was checked and counted.
+// insertMessage adds the rows of a message that was checked and counted. uid is the one in
+// the last of its mailboxes.
 func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint64, m *incoming, receivedAt time.Time,
-	flags Flags, keywords string, mailboxes []uint64) (uint64, error) {
+	flags Flags, keywords string, mailboxes []uint64) (id uint64, uid uint32, err error) {
 	receivedAt = receivedAt.UTC().Truncate(time.Millisecond)
 	var before threads
 	if thread != modseq { // otherwise it is the first message of it
-		var err error
 		if before, err = threadsOf(ctx, tx, account, []uint64{thread}); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
-	id, err := insert(ctx, tx, "INSERT INTO messages (account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id, "+
+	id, err = insert(ctx, tx, "INSERT INTO messages (account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id, "+
 		strings.Join(textColumns, ", ")+") VALUES ("+marks(9+len(textColumns), "?")+")",
 		append([]any{account, m.ref.ID[:], m.ref.Size, receivedAt, flags, keywords, modseq, modseq, thread}, m.texts...)...)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	unseen := (state{flags: flags}).unseen()
 	after := before.clone()
 	changes := counts{}
 	for _, mailbox := range mailboxes {
 		after.add(thread, mailbox, unseen)
-		changes.add(mailbox, 1, unseen)
+		changes.add(mailbox, 1, flags, m.ref.Size)
 	}
 	changes.addThreads(before, after)
 	for _, mailbox := range mailboxes {
 		c := changes[mailbox]
 		delete(changes, mailbox)
-		uid, err := next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1, "+countsUpdate+" WHERE id = ? AND account_id = ?",
+		given, err := next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1, "+countsUpdate+" WHERE id = ? AND account_id = ?",
 			append(c.values(modseq), mailbox, account)...)
 		if err != nil {
-			return 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
+			return 0, 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
 		}
+		uid = uint32(given)
 		if _, err := tx.ExecContext(ctx, insertMailboxMessage+"(?, ?, ?, ?, ?, ?, ?, ?)", mailbox, uid, id, modseq, thread, receivedAt, flags, keywords); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 	// Another mailbox with the same thread can have an unseen one more.
 	if err := changes.apply(ctx, tx, modseq); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return id, addThreadRefs(ctx, tx, account, thread, m.refs)
+	return id, uid, addThreadRefs(ctx, tx, account, thread, m.refs)
 }
 
 // Deliver puts a message that came in for several accounts in all of them, or in none: the
@@ -264,7 +262,7 @@ func (s *Store) Deliver(ctx context.Context, accounts []uint64, role string, con
 				ORDER BY role = ? DESC LIMIT 1`, append(args, modseq, account, role, role)...).Scan(&mailbox, &thread); err != nil {
 				return fmt.Errorf("account %d: mailbox %s: %w", account, role, notFound(err))
 			}
-			if _, err := insertMessage(ctx, tx, account, modseq, thread, message, receivedAt, 0, "", []uint64{mailbox}); err != nil {
+			if _, _, err := insertMessage(ctx, tx, account, modseq, thread, message, receivedAt, 0, "", []uint64{mailbox}); err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}
 		}
@@ -311,27 +309,6 @@ func (s *Store) Message(ctx context.Context, account, id uint64) (Message, error
 	err := m.scan(s.db.QueryRowContext(ctx, "SELECT "+messageColumns+", m.modseq FROM messages m WHERE m.id = ? AND m.account_id = ?",
 		id, account), &m.ModSeq)
 	return m, notFound(err)
-}
-
-// MailboxMessages lists at most limit messages of a mailbox with a UID above after, in the
-// order of their UIDs.
-func (s *Store) MailboxMessages(ctx context.Context, account, mailbox uint64, after uint32, limit int) ([]MailboxMessage, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+messageColumns+`, mm.modseq, mm.uid
-		FROM mailbox_messages mm JOIN messages m ON m.id = mm.message_id
-		WHERE mm.mailbox_id = ? AND m.account_id = ? AND mm.uid > ? ORDER BY mm.uid LIMIT ?`, mailbox, account, after, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var list []MailboxMessage
-	for rows.Next() {
-		var m MailboxMessage
-		if err := m.scan(rows, &m.ModSeq, &m.UID); err != nil {
-			return nil, err
-		}
-		list = append(list, m)
-	}
-	return list, rows.Err()
 }
 
 // maxKeywords is how many characters the keywords of a message have together.

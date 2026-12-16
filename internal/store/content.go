@@ -34,38 +34,76 @@ func textValues(c *message.Content) []any {
 	}
 	return []any{
 		sentAt, c.HasAttachment(), searchText(subject, 1000), searchText(message.BaseSubject(subject), 200),
-		searchText(addressText(c.From), 1000), searchText(addressText(c.To), 10000),
-		searchText(addressText(c.Cc), 10000), searchText(addressText(c.Bcc), 10000),
+		searchText(addressText(c, "from"), 1000), searchText(addressText(c, "to"), 10000),
+		searchText(addressText(c, "cc"), 10000), searchText(addressText(c, "bcc"), 10000),
 	}
 }
 
-func addressText(list []message.Address) string {
+// addressText gives the text of a field with addresses, with the names of its groups.
+func addressText(c *message.Content, field string) string {
 	var b strings.Builder
-	for i, a := range list {
+	add := func(list []message.Address) {
+		for i, a := range list {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			if a.Name == "" {
+				b.WriteString(a.Email)
+			} else {
+				b.WriteString(a.Name + " <" + a.Email + ">")
+			}
+		}
+	}
+	groups, grouped := c.Groups[field]
+	if !grouped {
+		add(addressesIn(c, field))
+	}
+	for i, g := range groups {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		if a.Name == "" {
-			b.WriteString(a.Email)
-		} else {
-			b.WriteString(a.Name + " <" + a.Email + ">")
+		if g.Name != nil {
+			b.WriteString(*g.Name + ": ")
+		}
+		add(g.Addresses)
+		if g.Name != nil {
+			b.WriteString(";")
 		}
 	}
 	return b.String()
 }
 
+// addressesIn gives the addresses in a field, nil when the message does not have it.
+func addressesIn(c *message.Content, field string) []message.Address {
+	switch field {
+	case "from":
+		return c.From
+	case "sender":
+		return c.Sender
+	case "reply-to":
+		return c.ReplyTo
+	case "to":
+		return c.To
+	case "cc":
+		return c.Cc
+	case "bcc":
+		return c.Bcc
+	}
+	return nil
+}
+
 // Fold gives a text without capitals and accents: two texts that are the same after it are
 // the same to somebody who searches.
 func Fold(s string) string {
-	plain := true
+	ascii := true
 	for i := range len(s) {
-		if c := s[i]; c >= 128 || c >= 'A' && c <= 'Z' {
-			plain = false
+		if s[i] >= 128 {
+			ascii = false
 			break
 		}
 	}
-	if plain {
-		return s
+	if ascii {
+		return strings.ToLower(s)
 	}
 	return strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Mn, r) {
@@ -91,20 +129,9 @@ func searchText(s string, limit int) string {
 // content gives what a message says about itself. stored and version are what the database
 // has, which is read again from the message when an older server wrote it.
 func (s *Store) content(ctx context.Context, id blob.ID, version int, stored []byte) (*message.Content, error) {
-	if version == message.ContentVersion {
-		c := &message.Content{}
-		if err := json.Unmarshal(stored, c); err == nil {
-			return c, nil
-		}
-	}
-	f, err := s.OpenKnownBlob(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	c, err := message.Parse(f)
-	if err != nil {
-		return nil, err
+	c, fresh, err := s.readContent(ctx, id, version, stored)
+	if err != nil || fresh {
+		return c, err
 	}
 	details, err := json.Marshal(c)
 	if err != nil {
@@ -118,6 +145,23 @@ func (s *Store) content(ctx context.Context, id blob.ID, version int, stored []b
 	}
 	_, err = s.exec(ctx, "UPDATE blobs SET content_version = ?, content = ? WHERE hash = ?", message.ContentVersion, details, id[:])
 	return c, err
+}
+
+// readContent does the same without changing the database. fresh tells that stored was good.
+func (s *Store) readContent(ctx context.Context, id blob.ID, version int, stored []byte) (c *message.Content, fresh bool, err error) {
+	if version == message.ContentVersion {
+		c := &message.Content{}
+		if err := json.Unmarshal(stored, c); err == nil {
+			return c, true, nil
+		}
+	}
+	f, err := s.OpenKnownBlob(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	c, err = message.Parse(f)
+	return c, false, err
 }
 
 // contentWork is the name in finished_work of reading all messages with this version.

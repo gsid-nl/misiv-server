@@ -52,21 +52,63 @@ func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored fu
 	if m.content == nil {
 		return s.storeBlob(ctx, tx, m)
 	}
-	// This also locks the row, so RemoveUnusedBlobs is done with this blob or stays off it.
-	if _, err := tx.ExecContext(ctx, `INSERT INTO blobs (hash, size, check_after, content_version, content) VALUES (?, ?, NULL, ?, ?)
-		ON DUPLICATE KEY UPDATE check_after = NULL, content_version = VALUES(content_version), content = VALUES(content)`,
+	if err := holdBlob(ctx, tx, "INSERT INTO blobs (hash, size, content_version, content) VALUES (?, ?, ?, ?)",
 		m.ref.ID[:], m.ref.Size, message.ContentVersion, m.details); err != nil {
 		return nil, err
 	}
 	return s.storeBlob(ctx, tx, m)
 }
 
+// holdBlob adds the row of a blob. When it is there already the statement fails, and this
+// transaction shares a lock on it then: RemoveUnusedBlobs is done with the blob, or stays off
+// it, and finds later that it is in use.
+//
+// It may not be a lock of its own, as ON DUPLICATE KEY UPDATE takes. This transaction waits for
+// the account next, and who has that can be giving another message the same blob. Who is
+// removing one does not wait for the blob at all, see checkLater.
+func holdBlob(ctx context.Context, tx *sql.Tx, insert string, args ...any) error {
+	_, err := tx.ExecContext(ctx, insert, args...)
+	if db.IsDuplicate(err) {
+		return nil
+	}
+	return err
+}
+
+// checkLater has RemoveUnusedBlobs look at blobs that lost a message. It leaves out those that
+// somebody else holds, who uses them or looks at them too. When that comes to nothing after
+// all, AdoptBlobs finds them.
+func (s *Store) checkLater(ctx context.Context, tx *sql.Tx, hashes []any) error {
+	// Without the index the database can choose to look at every row of a small table, and wait
+	// for those of others.
+	const where = " FORCE INDEX (PRIMARY) %s WHERE hash IN (%s)"
+	rows, err := tx.QueryContext(ctx, "SELECT hash FROM blobs"+fmt.Sprintf(where, "", marks(len(hashes), "?"))+" FOR UPDATE SKIP LOCKED", hashes...)
+	if err != nil {
+		return err
+	}
+	args := []any{s.now().Add(blobGrace)}
+	if err := scanAll(rows, func() error {
+		var hash []byte
+		err := rows.Scan(&hash)
+		args = append(args, hash)
+		return err
+	}); err != nil || len(args) == 1 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE blobs"+fmt.Sprintf(where, "SET check_after = ?", marks(len(args)-1, "?")), args...)
+	return err
+}
+
 // storeBlob stores the bytes of a blob whose row the transaction holds, as addBlob says.
 func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored func() error, err error) {
 	done := func() error { return nil }
 	if m.content == nil {
-		// When it was removed meanwhile, the foreign key of the message says so.
-		_, err := tx.ExecContext(ctx, "UPDATE blobs SET check_after = NULL WHERE hash = ?", m.ref.ID[:])
+		// The same lock as of holdBlob. When the blob was removed meanwhile, the foreign key of the
+		// message says so.
+		var one int
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM blobs WHERE hash = ? LOCK IN SHARE MODE", m.ref.ID[:]).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
 		return done, err
 	}
 	data, small := m.content.Bytes()
@@ -205,15 +247,21 @@ func (s *Store) Upload(ctx context.Context, account uint64, content *blob.Spool)
 
 // AdoptBlobs looks through one of the 256 parts of the blob store for blobs that are not in
 // the database, and adds them, so RemoveUnusedBlobs removes them after a day. A server that
-// stopped while a message came in can leave one. It returns how many.
+// stopped while a message came in can leave one. It returns how many. It also has
+// RemoveUnusedBlobs look at those in the database that nothing uses, see checkLater.
 func (s *Store) AdoptBlobs(ctx context.Context, part byte) (int, error) {
 	stored, err := s.blobs.List(ctx, part)
 	if err != nil {
 		return 0, err
 	}
-	known, err := s.knownBlobs(ctx, part)
+	known, unused, err := s.knownBlobs(ctx, part)
 	if err != nil {
 		return 0, err
+	}
+	for _, id := range unused {
+		if _, err := s.exec(ctx, "UPDATE blobs SET check_after = ? WHERE hash = ? AND check_after IS NULL", s.now().Add(blobGrace), id[:]); err != nil {
+			return 0, err
+		}
 	}
 	adopted := 0
 	for _, ref := range stored {
@@ -233,24 +281,36 @@ func (s *Store) AdoptBlobs(ctx context.Context, part byte) (int, error) {
 	return adopted, nil
 }
 
-func (s *Store) knownBlobs(ctx context.Context, part byte) (map[blob.ID]bool, error) {
+// knownBlobs gives the blobs in a part that the database has. unused are those that nothing
+// uses, while nobody will look at them.
+func (s *Store) knownBlobs(ctx context.Context, part byte) (known map[blob.ID]bool, unused []blob.ID, err error) {
 	first, last := blob.ID{part}, blob.ID(bytes.Repeat([]byte{0xff}, len(blob.ID{})))
 	last[0] = part
-	rows, err := s.db.QueryContext(ctx, "SELECT hash FROM blobs WHERE hash BETWEEN ? AND ?", first[:], last[:])
+	rows, err := s.db.QueryContext(ctx, "SELECT hash, check_after IS NULL"+andUnused+" FROM blobs WHERE hash BETWEEN ? AND ?", first[:], last[:])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer rows.Close()
-	known := map[blob.ID]bool{}
-	for rows.Next() {
+	known = map[blob.ID]bool{}
+	err = scanAll(rows, func() error {
 		var hash []byte
-		if err := rows.Scan(&hash); err != nil {
-			return nil, err
+		var lost bool
+		if err := rows.Scan(&hash, &lost); err != nil {
+			return err
 		}
 		known[blob.ID(hash)] = true
-	}
-	return known, rows.Err()
+		if lost {
+			unused = append(unused, blob.ID(hash))
+		}
+		return nil
+	})
+	return known, unused, err
 }
+
+// andUnused is SQL for a blob that no message uses, and that is not being sent.
+const andUnused = `
+	AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.blob_hash = blobs.hash)
+	AND NOT EXISTS (SELECT 1 FROM deleted_messages WHERE deleted_messages.blob_hash = blobs.hash)
+	AND NOT EXISTS (SELECT 1 FROM outgoing WHERE outgoing.blob_hash = blobs.hash)`
 
 // RemoveUnusedBlobs removes the blobs no message has used for a day, and returns how many.
 // Several servers can run it at the same time.
@@ -296,9 +356,7 @@ func (s *Store) blobsToCheck(ctx context.Context, cutoff time.Time) ([]blob.ID, 
 func (s *Store) removeIfUnused(ctx context.Context, id blob.ID, cutoff time.Time) (bool, error) {
 	var gone bool
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM blobs WHERE hash = ? AND check_after <= ?
-			AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.blob_hash = blobs.hash)
-			AND NOT EXISTS (SELECT 1 FROM outgoing WHERE outgoing.blob_hash = blobs.hash)`, id[:], cutoff)
+		res, err := tx.ExecContext(ctx, "DELETE FROM blobs WHERE hash = ? AND check_after <= ?"+andUnused, id[:], cutoff)
 		var n int64
 		// A message that was added meanwhile holds the row with its foreign key.
 		if err == nil {

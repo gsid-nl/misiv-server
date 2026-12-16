@@ -387,7 +387,7 @@ func (f *fixture) inbox(addr string) []string {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	messages, err := f.MailboxMessages(f.t.Context(), account, mailbox, 0, 100)
+	messages, err := f.MailboxMessages(f.t.Context(), account, mailbox, store.AllUIDs, false, store.WithMessage, 100)
 	if err != nil {
 		f.t.Fatal(err)
 	}

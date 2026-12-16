@@ -120,6 +120,8 @@ type Normalizer struct {
 	out []byte
 	// cr: the last byte was a CR, and what comes after it decides what it becomes.
 	cr bool
+	// Changed tells whether something was not right, once Flush is done.
+	Changed bool
 }
 
 // normalizerBuffer is how much is written at once, at least.
@@ -145,7 +147,7 @@ func (n *Normalizer) Write(p []byte) (int, error) {
 		if text[0] == '\n' {
 			n.out, text = append(n.out, "\r\n"...), text[1:]
 		} else {
-			n.out = append(n.out, ' ')
+			n.out, n.Changed = append(n.out, ' '), true
 		}
 	}
 	// Most messages have nothing to change, so what is right goes on in one piece:
@@ -184,12 +186,14 @@ func (n *Normalizer) repair(line []byte, ended bool) {
 	if i := len(line) - 1; i >= 0 && line[i] == '\r' {
 		line = line[:i]
 		n.cr = !ended
+	} else if ended {
+		n.Changed = true
 	}
 	from := len(n.out)
 	n.out = append(n.out, line...)
 	for i, c := range n.out[from:] {
 		if c == '\r' {
-			n.out[from+i] = ' '
+			n.out[from+i], n.Changed = ' ', true
 		}
 	}
 	if ended {
@@ -220,7 +224,7 @@ func (n *Normalizer) write() error {
 func (n *Normalizer) Flush() error {
 	if n.cr {
 		n.cr = false
-		n.out = append(n.out, ' ')
+		n.out, n.Changed = append(n.out, ' '), true
 	}
 	if len(n.out) == 0 {
 		return nil

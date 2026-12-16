@@ -17,6 +17,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/message"
+	"github.com/gsid-nl/misiv-server/internal/uidset"
 )
 
 // check fails when something the database has twice is not the same, or a count is wrong.
@@ -24,18 +25,28 @@ func (f *fixture) check() {
 	f.t.Helper()
 	for what, query := range map[string]string{
 		"copies in mailbox_messages": `SELECT COUNT(*) FROM mailbox_messages mm JOIN messages m ON m.id = mm.message_id WHERE mm.thread_id <> m.thread_id
-			OR mm.received_at <> m.received_at OR mm.flags <> m.flags OR mm.keywords <> m.keywords OR mm.modseq < m.modseq`,
+			OR mm.received_at <> m.received_at OR mm.flags <> m.flags OR mm.keywords <> m.keywords OR mm.modseq > m.modseq`,
 		"totals": `SELECT COUNT(*) FROM mailboxes b WHERE total <> (SELECT COUNT(*) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id)`,
 		"unseen": `SELECT COUNT(*) FROM mailboxes b WHERE unseen <> (SELECT COUNT(*) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id AND mm.flags & 9 = 0)`,
 		"threads in": `SELECT COUNT(*) FROM mailboxes b WHERE total_threads <> (SELECT COUNT(DISTINCT mm.thread_id) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id)
 			OR unseen_threads <> (SELECT COUNT(DISTINCT mm.thread_id) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id
 				AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = b.account_id AND m.thread_id = mm.thread_id AND m.flags & 9 = 0))`,
-		"used":     `SELECT COUNT(*) FROM accounts a WHERE used_bytes <> (SELECT COALESCE(SUM(size), 0) FROM messages m WHERE m.account_id = a.id)`,
-		"lost":     `SELECT COUNT(*) FROM messages m WHERE NOT EXISTS (SELECT 1 FROM mailbox_messages mm WHERE mm.message_id = m.id)`,
-		"threads":  `SELECT COUNT(*) FROM messages WHERE thread_id = 0`,
-		"refs":     `SELECT COUNT(*) FROM thread_refs r WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.account_id = r.account_id AND m.thread_id = r.thread_id)`,
-		"uids":     `SELECT COUNT(*) FROM mailbox_messages mm JOIN mailboxes b ON b.id = mm.mailbox_id WHERE mm.uid >= b.uidnext`,
-		"both":     `SELECT COUNT(*) FROM mailbox_messages mm JOIN expunged_uids e ON e.mailbox_id = mm.mailbox_id AND e.uid = mm.uid`,
+		"for IMAP": `SELECT COUNT(*) FROM mailboxes b WHERE deleted <> (SELECT COUNT(*) FROM deleted_messages d WHERE d.mailbox_id = b.id)
+			OR not_seen <> (SELECT COUNT(*) FROM mailbox_messages mm WHERE mm.mailbox_id = b.id AND mm.flags & 1 = 0)
+				+ (SELECT COUNT(*) FROM deleted_messages d WHERE d.mailbox_id = b.id AND d.flags & 1 = 0)
+			OR bytes <> (SELECT COALESCE(SUM(m.size), 0) FROM mailbox_messages mm JOIN messages m ON m.id = mm.message_id WHERE mm.mailbox_id = b.id)
+				+ (SELECT COALESCE(SUM(d.size), 0) FROM deleted_messages d WHERE d.mailbox_id = b.id)`,
+		// A message counts once, wherever it is.
+		"used": `SELECT COUNT(*) FROM accounts a WHERE used_bytes <> (SELECT COALESCE(SUM(size), 0) FROM messages m WHERE m.account_id = a.id)
+			+ (SELECT COALESCE(SUM(x.size), 0) FROM (SELECT DISTINCT account_id, message_id, size FROM deleted_messages d
+				WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = d.message_id)) x WHERE x.account_id = a.id)`,
+		"lost":    `SELECT COUNT(*) FROM messages m WHERE NOT EXISTS (SELECT 1 FROM mailbox_messages mm WHERE mm.message_id = m.id)`,
+		"threads": `SELECT COUNT(*) FROM messages WHERE thread_id = 0`,
+		"refs":    `SELECT COUNT(*) FROM thread_refs r WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.account_id = r.account_id AND m.thread_id = r.thread_id)`,
+		"uids":    `SELECT COUNT(*) FROM mailbox_messages mm JOIN mailboxes b ON b.id = mm.mailbox_id WHERE mm.uid >= b.uidnext`,
+		"places": `SELECT COUNT(*) FROM (SELECT mailbox_id, uid FROM mailbox_messages UNION ALL SELECT mailbox_id, uid FROM deleted_messages
+			UNION ALL SELECT mailbox_id, uid FROM expunged_uids) x GROUP BY mailbox_id, uid HAVING COUNT(*) > 1 UNION ALL SELECT 0 LIMIT 1`,
+		"all UIDs": `SELECT COUNT(*) FROM mailboxes b WHERE uidnext - 1 <> total + deleted + (SELECT COUNT(*) FROM expunged_uids e WHERE e.mailbox_id = b.id)`,
 		"accounts": `SELECT COUNT(*) FROM mailbox_messages mm JOIN mailboxes b ON b.id = mm.mailbox_id JOIN messages m ON m.id = mm.message_id WHERE m.account_id <> b.account_id`,
 	} {
 		var wrong int
@@ -224,7 +235,7 @@ func TestMailboxChanges(t *testing.T) {
 	if w, p := find(work), find(project); w.Name != "Werk" || w.SortOrder != 7 || !w.IsSubscribed || p.Parent != work || !p.IsSubscribed {
 		t.Errorf("got %+v and %+v", w, p)
 	}
-	inbox, slash, trashRole := "Inbox", "a/b", RoleTrash
+	inbox, capitals, trash, slash, trashRole := "Inbox", "INBOX", "Trash", "a/b", RoleTrash
 	for what, test := range map[string]struct {
 		id   uint64
 		u    MailboxUpdate
@@ -232,7 +243,9 @@ func TestMailboxChanges(t *testing.T) {
 	}{
 		"in itself":      {work, MailboxUpdate{Parent: &work}, ErrInvalid},
 		"in its child":   {work, MailboxUpdate{Parent: &project}, ErrInvalid},
-		"taken":          {work, MailboxUpdate{Name: &inbox}, ErrExists},
+		"taken":          {work, MailboxUpdate{Name: &trash}, ErrExists},
+		"the inbox":      {work, MailboxUpdate{Name: &inbox}, ErrExists},
+		"as the inbox":   {work, MailboxUpdate{Name: &capitals}, ErrExists},
 		"role taken":     {work, MailboxUpdate{Role: &trashRole}, ErrExists},
 		"name":           {work, MailboxUpdate{Name: &slash}, ErrInvalid},
 		"not there":      {9999, MailboxUpdate{Parent: &top}, ErrNotFound},
@@ -291,6 +304,7 @@ func testRandomChanges(t *testing.T, seed uint64) {
 		return out
 	}
 	// The followers know the objects and the MODSEQ they had.
+	undeleted := false // a message can be new again
 	known := map[Kind]map[uint64]bool{KindMessage: {}, KindMailbox: {}, KindThread: {}}
 	states := map[Kind]State{}
 	for kind := range known {
@@ -303,7 +317,7 @@ func testRandomChanges(t *testing.T, seed uint64) {
 				t.Fatalf("%d changes with a limit of %d", n, limit)
 			}
 			for _, id := range c.Created {
-				if known[kind][id] {
+				if known[kind][id] && !(kind == KindMessage && undeleted) {
 					t.Fatalf("%s %d is created twice", kind, id)
 				}
 				known[kind][id] = true
@@ -322,6 +336,8 @@ func testRandomChanges(t *testing.T, seed uint64) {
 			}
 		}
 	}
+	// And what a connection of IMAP knows of each mailbox.
+	open := map[uint64]*follower{}
 	for step := range 250 {
 		switch n := random.IntN(10); {
 		case n < 4 || len(ids) < 5:
@@ -331,7 +347,7 @@ func testRandomChanges(t *testing.T, seed uint64) {
 				Mailboxes: some(mailboxes, 3), ReceivedAt: f.clock.Add(time.Duration(step) * time.Second), Flags: Flags(random.IntN(16)),
 			}))
 			ids = append(ids, added.ID)
-		case n < 8:
+		case n < 6:
 			var updates []Update
 			for _, id := range slices.Compact(slices.Sorted(slices.Values(some(ids, 6)))) {
 				u := Update{ID: id, FlagChange: FlagChange{Add: Flags(random.IntN(16)), Remove: Flags(random.IntN(16))}, ReplaceFlags: random.IntN(3) == 0}
@@ -344,21 +360,50 @@ func testRandomChanges(t *testing.T, seed uint64) {
 				updates = append(updates, u)
 			}
 			must(f.UpdateMessages(f.ctx, f.account, updates))
-		case n < 9:
+		case n < 7:
 			must(f.DestroyMessages(f.ctx, f.account, some(ids, 3)))
 		default:
 			mailbox := mailboxes[random.IntN(len(mailboxes))]
-			if err := f.Expunge(f.ctx, f.account, mailbox, []uint32{uint32(random.IntN(30)), uint32(random.IntN(30))}); err != nil {
-				t.Fatal(err)
+			uids := uidset.Of(uidset.Range{First: 1 + random.Uint32N(30), Last: 31 + random.Uint32N(20)}, uidset.Range{First: 1, Last: 1 + random.Uint32N(5)})
+			change := MailboxFlags{FlagChange: FlagChange{Add: Flags(random.IntN(16)), Remove: Flags(random.IntN(16))}, Replace: random.IntN(4) == 0}
+			switch random.IntN(7) {
+			case 0:
+				must(f.ChangeMailboxFlags(f.ctx, f.account, mailbox, uids, change))
+				undeleted = undeleted || change.Replace
+			case 1, 2:
+				change.AddDeleted = true
+				must(f.ChangeMailboxFlags(f.ctx, f.account, mailbox, uids, change))
+			case 3:
+				must(f.ChangeMailboxFlags(f.ctx, f.account, mailbox, uids, MailboxFlags{RemoveDeleted: true}))
+				undeleted = true
+			case 4:
+				if _, _, err := f.Expunge(f.ctx, f.account, mailbox, uids); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				copied := must(f.CopyMessages(f.ctx, f.account, mailbox, uids, mailboxes[random.IntN(len(mailboxes))], random.IntN(2) == 0))
+				if len(copied.From) != len(copied.To) || !slices.IsSorted(copied.From) || !slices.IsSorted(copied.To) {
+					t.Fatalf("copied %d to %d", copied.From, copied.To)
+				}
 			}
 		}
+		mailbox := mailboxes[random.IntN(len(mailboxes))]
+		if open[mailbox] == nil || random.IntN(10) == 0 {
+			open[mailbox] = f.open(mailbox)
+		}
+		open[mailbox].look()
 		if random.IntN(4) == 0 {
 			follow(KindMessage, 1+random.IntN(5))
 			follow(KindThread, 1+random.IntN(5))
 			follow(KindMailbox, 1+random.IntN(5))
+			undeleted = false
 		}
 	}
 	f.check()
+	var deleted int
+	if err := f.db.QueryRow("SELECT COUNT(*) FROM deleted_messages").Scan(&deleted); err != nil || deleted == 0 {
+		t.Errorf("%d messages with \\Deleted are left, %v", deleted, err)
+	}
 	for kind, query := range map[Kind]string{
 		KindMessage: "SELECT id FROM messages", KindMailbox: "SELECT id FROM mailboxes", KindThread: "SELECT DISTINCT thread_id FROM messages",
 	} {

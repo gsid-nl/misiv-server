@@ -5,6 +5,7 @@ package store
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/go-sql-driver/mysql"
@@ -21,7 +22,7 @@ func TestAgain(t *testing.T) {
 		"no error":         {[]error{nil}, 1, nil},
 		"a deadlock":       {[]error{deadlock, deadlock, nil}, 3, nil},
 		"another error":    {[]error{deadlock, other, nil}, 2, other},
-		"always deadlocks": {[]error{deadlock, deadlock, deadlock, deadlock, deadlock, nil}, 5, deadlock},
+		"always deadlocks": {append(slices.Repeat([]error{deadlock}, 5), nil), 5, deadlock},
 	} {
 		tries := 0
 		err := again(func() error { tries++; return test.errs[tries-1] })

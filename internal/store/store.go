@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -134,6 +135,8 @@ func again(try func() error) error {
 		if err := try(); !db.IsConflict(err) || attempt == 5 {
 			return err
 		}
+		// Those who try again at once meet again.
+		time.Sleep(rand.N(time.Duration(attempt) * 2 * time.Millisecond))
 	}
 }
 
