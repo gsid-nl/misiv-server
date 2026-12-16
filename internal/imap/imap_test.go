@@ -357,6 +357,7 @@ func TestMailboxes(t *testing.T) {
 	c.expect(`LIST (RECURSIVEMATCH) "" %`, "BAD")
 	c.expect("SUBSCRIBE Work", "OK")
 	c.expect("SUBSCRIBE Nowhere", "NO [NONEXISTENT]")
+	c.expect("UNSUBSCRIBE Nowhere", "OK")
 
 	// Names change with what is in the mailbox.
 	c.expect("RENAME Work Werk/Oud", "OK")

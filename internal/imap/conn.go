@@ -580,7 +580,7 @@ func (c *conn) quoteName(out []byte, path string) []byte {
 func failure(err error) error {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		return no("NONEXISTENT", "There is no such mailbox")
+		return errNoMailbox
 	case errors.Is(err, store.ErrExists):
 		return no("ALREADYEXISTS", "There is a mailbox with this name already")
 	case errors.Is(err, store.ErrOverQuota):

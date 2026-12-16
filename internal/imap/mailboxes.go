@@ -19,7 +19,9 @@ func (c *conn) tree(ctx context.Context) (tree, error) {
 	return newTree(mailboxes), err
 }
 
-// find gives the mailbox with a name, or an answer that says it does not exist.
+var errNoMailbox = no("NONEXISTENT", "There is no such mailbox")
+
+// find gives the mailbox with a name, or errNoMailbox.
 func (c *conn) find(ctx context.Context, path string) (*node, error) {
 	t, err := c.tree(ctx)
 	if err != nil {
@@ -27,7 +29,7 @@ func (c *conn) find(ctx context.Context, path string) (*node, error) {
 	}
 	n := t.find(path)
 	if n == nil {
-		return nil, no("NONEXISTENT", "There is no such mailbox")
+		return nil, errNoMailbox
 	}
 	return n, nil
 }
@@ -397,7 +399,7 @@ func (c *conn) rename(ctx context.Context, p *parser, _ string) (string, error) 
 	n := t.find(from)
 	switch {
 	case n == nil:
-		return "", no("NONEXISTENT", "There is no such mailbox")
+		return "", errNoMailbox
 	case t.find(to) != nil:
 		return "", no("ALREADYEXISTS", "There is a mailbox with this name already")
 	case strings.HasPrefix(to, n.path+separator) && n.Role != store.RoleInbox:
@@ -440,6 +442,11 @@ func (c *conn) setSubscribed(ctx context.Context, p *parser, subscribed bool) (s
 		return "", err
 	}
 	n, err := c.find(ctx, path)
+	if errors.Is(err, errNoMailbox) && !subscribed {
+		// The subscription went with the mailbox. Thunderbird ends that of the old name after it
+		// renamed one.
+		return "", nil
+	}
 	if err != nil || n.IsSubscribed == subscribed {
 		return "", err
 	}
