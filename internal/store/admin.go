@@ -30,6 +30,9 @@ type Domain struct {
 	Addresses int
 	// Used is what the messages of the accounts take, in bytes.
 	Used int64
+	// CatchAll is the first address of the account that gets the mail for addresses that do not
+	// exist, or empty when that is refused.
+	CatchAll string
 }
 
 // Domains gives at most limit domains that come after a name, in the order of their names.
@@ -50,21 +53,41 @@ func (s *Store) Domain(ctx context.Context, name string) (Domain, error) {
 }
 
 func (s *Store) domains(ctx context.Context, where string, args ...any) ([]Domain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(IF(a.is_primary, c.used_bytes, 0)), 0)
-		FROM (SELECT id, name, created_at FROM domains WHERE `+where+`) d
+	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(IF(a.is_primary, c.used_bytes, 0)), 0),
+			COALESCE((SELECT CONCAT(p.local_part, '@', n.name) FROM addresses p JOIN domains n ON n.id = p.domain_id WHERE p.account_id = d.catch_all_account_id AND p.is_primary LIMIT 1), '')
+		FROM (SELECT id, name, created_at, catch_all_account_id FROM domains WHERE `+where+`) d
 		LEFT JOIN addresses a ON a.domain_id = d.id LEFT JOIN accounts c ON c.id = a.account_id
-		GROUP BY d.id, d.name, d.created_at ORDER BY d.name`, args...)
+		GROUP BY d.id, d.name, d.created_at, d.catch_all_account_id ORDER BY d.name`, args...)
 	if err != nil {
 		return nil, err
 	}
 	var list []Domain
 	err = scanAll(rows, func() error {
 		var d Domain
-		err := rows.Scan(&d.Name, &d.CreatedAt, &d.Accounts, &d.Addresses, &d.Used)
+		err := rows.Scan(&d.Name, &d.CreatedAt, &d.Accounts, &d.Addresses, &d.Used, &d.CatchAll)
 		list = append(list, d)
 		return err
 	})
 	return list, err
+}
+
+// SetCatchAll says which account gets the mail for addresses that a domain does not have. 0 is
+// none, so such mail is refused.
+func (s *Store) SetCatchAll(ctx context.Context, domain string, account uint64) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if account != 0 {
+			// The lock is for when it is being removed.
+			if err := lockAccount(ctx, tx, account); err != nil {
+				return err
+			}
+		}
+		id, err := domainID(ctx, tx, domain)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE domains SET catch_all_account_id = ? WHERE id = ?", sql.NullInt64{Int64: int64(account), Valid: account != 0}, id)
+		return err
+	})
 }
 
 // RemoveDomain removes a domain that has no addresses any more, with its DKIM keys. It returns
@@ -287,8 +310,12 @@ func (s *Store) RemoveAccount(ctx context.Context, account uint64) error {
 		if _, err := tx.ExecContext(ctx, "UPDATE accounts SET removed_at = ? WHERE id = ?", s.now(), account); err != nil {
 			return err
 		}
-		for _, table := range []string{"addresses", "push_subscriptions"} {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id = ?", account); err != nil {
+		for _, query := range []string{
+			"DELETE FROM addresses WHERE account_id = ?",
+			"DELETE FROM push_subscriptions WHERE account_id = ?",
+			"UPDATE domains SET catch_all_account_id = NULL WHERE catch_all_account_id = ?",
+		} {
+			if _, err := tx.ExecContext(ctx, query, account); err != nil {
 				return err
 			}
 		}

@@ -196,7 +196,14 @@ go run ./cmd/misiv-server forward:add sales@example.com grace@example.net
 go run ./cmd/misiv-server forward:list
 ```
 
-The next server gets the message as it came in, so the signature of its sender stays good, with
+Mail for an address that does not exist is refused, unless the domain has an account for it. That
+gets much spam, so it stays in the mailbox of that account and is never forwarded:
+
+```sh
+go run ./cmd/misiv-server domain:catch-all example.com ada@example.com
+```
+
+A server that gets forwarded mail gets the message as it came in, so the signature of its sender stays good, with
 two things that make it pass the checks there. The sender of the envelope becomes an address in
 the domain that forwards (SRS), such as `srs0=mzxw6ytboi2dqnjw=1234@example.com`, so SPF passes
 for this server. And the message gets what this server found out about the real sender, sealed

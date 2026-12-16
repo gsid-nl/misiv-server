@@ -7,6 +7,7 @@
 //	misiv-server [--config FILE] migrate                    only bring the database up to date
 //	misiv-server [--config FILE] domain:add DOMAIN          receive mail for a domain
 //	misiv-server [--config FILE] domain:dns DOMAIN          show the DNS records of a domain
+//	misiv-server [--config FILE] domain:catch-all DOMAIN ADDRESS|none  who gets mail for addresses that do not exist
 //	misiv-server [--config FILE] domain:remove DOMAIN       stop doing that; it has no addresses any more
 //	misiv-server [--config FILE] account:add ADDRESS [NAME] make an account; asks for the password
 //	misiv-server [--config FILE] account:password ADDRESS   give an account another password; asks for it
@@ -68,6 +69,8 @@ const usage = `misiv-server [--config FILE] COMMAND
   migrate                   only bring the database up to date
   domain:add DOMAIN         receive mail for a domain
   domain:dns DOMAIN         show the DNS records the domain needs
+  domain:catch-all DOMAIN ADDRESS|none  give mail for addresses that do not exist to the account of ADDRESS,
+                            or refuse it (none, the default)
   domain:remove DOMAIN      stop receiving mail for a domain; its addresses have to be gone
   account:add ADDRESS [NAME]  make an account; asks for its password
   account:password ADDRESS    give the account another password; asks for it
@@ -120,7 +123,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	// The number of arguments each command takes.
 	count, known := map[string][2]int{
 		"serve": {0, 0}, "migrate": {0, 0}, "version": {0, 0}, "help": {0, 0},
-		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:remove": {1, 1},
+		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:catch-all": {2, 2}, "domain:remove": {1, 1},
 		"account:add": {1, 2}, "account:password": {1, 1}, "account:remove": {1, 1}, "address:add": {2, 2}, "address:remove": {1, 1},
 		"key:add": {1, 1}, "key:remove": {1, 1}, "key:list": {0, 0},
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
@@ -163,6 +166,16 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return addDomain(ctx, s.Store, args[0])
 	case "domain:dns":
 		return showDNS(ctx, s.Store, c.Hostname, args[0], out)
+	case "domain:catch-all":
+		domain, err := address.Domain(args[0])
+		if err != nil {
+			return err
+		}
+		to := args[1]
+		if to == "none" {
+			to = ""
+		}
+		return admin.SetCatchAll(ctx, s.Store, domain, to)
 	case "domain:remove":
 		domain, err := address.Domain(args[0])
 		if err != nil {

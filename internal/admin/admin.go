@@ -57,6 +57,7 @@ func New(o Options) http.Handler {
 		"GET /v1/domains":             h.listDomains,
 		"POST /v1/domains":            h.addDomain,
 		"GET /v1/domains/{domain}":    h.showDomain,
+		"PATCH /v1/domains/{domain}":  h.changeDomain,
 		"DELETE /v1/domains/{domain}": h.removeDomain,
 
 		"GET /v1/domains/{domain}/dns":                h.listRecords,

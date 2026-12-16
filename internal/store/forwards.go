@@ -86,7 +86,8 @@ func (r *Route) empty() bool { return len(r.Accounts) == 0 && len(r.Forwards) ==
 
 // Route gives where mail for an address goes: to the account that has it, and to where that
 // address forwards it. ada+shop@example.com is ada@example.com, unless that whole address
-// exists. size is the size of the message, 0 when it is not known. bounce tells that the
+// exists. Mail for an address that does not exist goes to the account that the domain has for
+// that, if it has one. size is the size of the message, 0 when it is not known. bounce tells that the
 // message has no sender, so that it can be a bounce of a message that was forwarded.
 //
 // It returns ErrNoDomain for a domain that is not ours, ErrNotFound for an address that does
@@ -208,12 +209,13 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 	var local sql.NullString
 	var forwards bool
 	var f found
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0)
+	var catchAll sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
 		LEFT JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).
-		Scan(&domain, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away)
+		Scan(&domain, &catchAll, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away)
 	if errors.Is(err, sql.ErrNoRows) {
 		return found{}, ErrNoDomain
 	}
@@ -221,7 +223,12 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 		return found{}, err
 	}
 	if !local.Valid {
-		return found{}, ErrNotFound
+		// A bounce of a message that was forwarded goes to who sent it. When its address is not
+		// good any more, nobody wants to have it.
+		if !catchAll.Valid || strings.HasPrefix(a.Local, srsPrefix) {
+			return found{}, ErrNotFound
+		}
+		return s.caught(ctx, a, catchAll.Int64)
 	}
 	f.address = address.Address{Local: local.String, Domain: a.Domain}
 	if !forwards {
@@ -247,14 +254,24 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 	return f, err
 }
 
+// caught is for an address that nobody has, in a domain with an account that gets all such mail.
+// It goes to the mailbox and nowhere else, also when that account forwards its own mail: much of
+// it is spam, and other servers would blame this one for it. It gets no answer when the account is
+// away, which would tell who sends spam that somebody reads it.
+func (s *Store) caught(ctx context.Context, a address.Address, account int64) (found, error) {
+	f := found{address: a, keep: true}
+	err := s.db.QueryRowContext(ctx, "SELECT id, used_bytes, quota_bytes, filters_spam FROM accounts WHERE id = ?", account).Scan(&f.account, &f.used, &f.quota, &f.filters)
+	return f, notFound(err)
+}
+
 // split reads an address from the database.
 func split(s string) address.Address {
 	at := strings.LastIndexByte(s, '@')
 	return address.Address{Local: s[:at], Domain: s[at+1:]}
 }
 
-// Owner gives the account that an address belongs to, also for ada+shop@example.com. It
-// returns ErrNotFound for an address that nobody has here.
+// Owner gives the account that an address belongs to, also for ada+shop@example.com. An address
+// that nobody has belongs to the account that gets the mail for it, or else it is ErrNotFound.
 func (s *Store) Owner(ctx context.Context, a address.Address) (uint64, error) {
 	f, err := s.lookUp(ctx, a)
 	if errors.Is(err, ErrNoDomain) || err == nil && f.account == 0 {

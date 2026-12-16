@@ -5,6 +5,7 @@ package admin
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"time"
@@ -19,10 +20,12 @@ type domain struct {
 	Accounts  int       `json:"accounts"`
 	Addresses int       `json:"addresses"`
 	UsedBytes int64     `json:"usedBytes"`
+	// CatchAll is the account that gets the mail for addresses that do not exist.
+	CatchAll *string `json:"catchAll"`
 }
 
 func domainFrom(d store.Domain) domain {
-	return domain{d.Name, d.CreatedAt, d.Accounts, d.Addresses, d.Used}
+	return domain{d.Name, d.CreatedAt, d.Accounts, d.Addresses, d.Used, optional(d.CatchAll)}
 }
 
 func (h *handler) listDomains(r *http.Request) (answer, error) {
@@ -84,6 +87,45 @@ func (h *handler) showDomain(r *http.Request) (answer, error) {
 func (h *handler) domain(ctx context.Context, name string, status int) (answer, error) {
 	d, err := h.Store.Domain(ctx, name)
 	return answer{status, domainFrom(d)}, err
+}
+
+func (h *handler) changeDomain(r *http.Request) (answer, error) {
+	name, err := domainOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	var in struct{ CatchAll maybe[string] }
+	if err := read(r, &in); err != nil {
+		return answer{}, err
+	}
+	if in.CatchAll.set {
+		to := ""
+		if in.CatchAll.value != nil {
+			if to = *in.CatchAll.value; to == "" {
+				return answer{}, invalid("catchAll is the address of an account, or null for none")
+			}
+		}
+		if err := SetCatchAll(r.Context(), h.Store, name, to); err != nil {
+			return answer{}, err
+		}
+	}
+	return h.domain(r.Context(), name, http.StatusOK)
+}
+
+// SetCatchAll gives the mail for addresses that a domain does not have to the account with an
+// address, or to nobody when that is empty.
+func SetCatchAll(ctx context.Context, s *store.Store, domain, to string) error {
+	var account uint64
+	if to != "" {
+		a, err := parseAddress(to)
+		if err != nil {
+			return err
+		}
+		if account, err = s.FindAccount(ctx, a); err != nil {
+			return fmt.Errorf("account %s: %w", a, err)
+		}
+	}
+	return s.SetCatchAll(ctx, domain, account)
 }
 
 func (h *handler) removeDomain(r *http.Request) (answer, error) {

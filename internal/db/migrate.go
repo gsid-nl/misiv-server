@@ -79,7 +79,7 @@ func Migrate(ctx context.Context, database *sql.DB, log *slog.Logger) error {
 			continue
 		}
 		for i, statement := range statements(m.body) {
-			if _, err := conn.ExecContext(ctx, statement); err != nil && !isError(err, 1060) && !isError(err, 1061) && !isError(err, 1091) {
+			if _, err := conn.ExecContext(ctx, statement); err != nil && !doneBefore(err) {
 				return fmt.Errorf("migration %s, statement %d: %w", m.name, i+1, err)
 			}
 		}
@@ -137,4 +137,16 @@ func statements(body string) []string {
 		list = append(list, rest)
 	}
 	return list
+}
+
+// doneBefore tells whether a statement failed because it was done already, by a server that stopped
+// before the end of the migration: the column, the key or the foreign key is there, or is gone.
+func doneBefore(err error) bool {
+	for _, number := range []uint16{1060, 1061, 1091, 1826} {
+		if isError(err, number) {
+			return true
+		}
+	}
+	// MariaDB has no number of its own for a foreign key that is there.
+	return isError(err, 1005) && strings.Contains(err.Error(), "errno: 121 ")
 }

@@ -63,15 +63,22 @@ not `null`, and `?after=` with that value gives the ones that follow.
 | `GET /v1/domains` | all of them, in the order of their names |
 | `POST /v1/domains` | `{"name": "example.com"}`: receive mail for a domain, and make its DKIM keys |
 | `GET /v1/domains/example.com` | one |
+| `PATCH /v1/domains/example.com` | `{"catchAll": "ada@example.com"}`: who gets mail for addresses that do not exist |
 | `DELETE /v1/domains/example.com` | stop; its accounts and forwards have to be removed first |
 | `GET /v1/domains/example.com/dns` | the DNS records it needs |
 
 ```json
-{"name": "example.com", "createdAt": "2026-12-16T12:00:00Z", "accounts": 1, "addresses": 3, "usedBytes": 52428800}
+{"name": "example.com", "createdAt": "2026-12-16T12:00:00Z", "accounts": 1, "addresses": 3, "usedBytes": 52428800, "catchAll": null}
 ```
 
 `accounts` are the ones with their first address in the domain, and `usedBytes` is what their mail
 takes. `addresses` are all of them, with aliases and addresses that only forward.
+
+`catchAll` is the account that gets the mail for addresses that nobody has in the domain. With `null`,
+as a new domain has it, such mail is refused, and that is better for most: spammers try many names,
+and somebody who makes a mistake in an address hears it at once. What is caught goes to the mailbox of
+the account and nowhere else, also when the account forwards its own mail, because other servers
+would blame this one for the spam. The account can send as any of those addresses too, to answer.
 
 The DNS records are ready for the API of a DNS server. A `value` is a name without a dot at the end,
 or the whole text of a TXT record, which can be longer than the 255 bytes that fit in one part of it.

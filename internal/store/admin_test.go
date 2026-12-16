@@ -30,7 +30,10 @@ func TestDomains(t *testing.T) {
 	}
 	f.forward("sales@example.net", "ada@example.com")
 	f.add(f.account, f.put("12345"), f.inbox)
-	all := []Domain{{"example.com", f.clock, 1, 2, 5}, {"example.net", f.clock, 0, 2, 0}, {"example.org", f.clock, 0, 0, 0}}
+	if err := f.SetCatchAll(f.ctx, "example.org", f.account); err != nil {
+		t.Fatal(err)
+	}
+	all := []Domain{{"example.com", f.clock, 1, 2, 5, ""}, {"example.net", f.clock, 0, 2, 0, ""}, {"example.org", f.clock, 0, 0, 0, "ada@example.com"}}
 	for _, test := range []struct {
 		after string
 		limit int
