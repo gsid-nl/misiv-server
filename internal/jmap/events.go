@@ -70,6 +70,34 @@ const (
 	minPing, maxPing = 15, 900
 )
 
+// typeNames are the names of the types that can change.
+var typeNames = []struct {
+	kind store.Kind
+	name string
+}{
+	{store.KindMessage, "Email"}, {store.KindMailbox, "Mailbox"}, {store.KindThread, "Thread"}, {store.KindDelivery, "EmailDelivery"},
+	{store.KindIdentity, "Identity"}, {store.KindSubmission, "EmailSubmission"},
+}
+
+// changedTypes gives the names of kinds, as far as somebody wants to hear about them.
+func changedTypes(kinds []store.Kind, all bool, wanted []string) (names []string) {
+	for _, t := range typeNames {
+		if slices.Contains(kinds, t.kind) && (all || slices.Contains(wanted, t.name)) {
+			names = append(names, t.name)
+		}
+	}
+	return names
+}
+
+// stateChange is what a client gets when something changed (RFC 8620, section 7.1).
+func stateChange(account uint64, types []string, state store.State) object {
+	changed := object{}
+	for _, name := range types {
+		changed[name] = state.String()
+	}
+	return object{"@type": "StateChange", "changed": object{formatID(accountPrefix, account): changed}}
+}
+
 // serveEvents tells a client when something changed, as long as it stays (RFC 8620,
 // section 7.3).
 func (h *Handler) serveEvents(w http.ResponseWriter, r *http.Request, user auth.User) {
@@ -126,18 +154,8 @@ func (h *Handler) serveEvents(w http.ResponseWriter, r *http.Request, user auth.
 			return
 		}
 		state = now
-		changed := object{}
-		for _, kind := range kinds {
-			name := map[store.Kind]string{
-				store.KindMessage: "Email", store.KindMailbox: "Mailbox", store.KindThread: "Thread", store.KindDelivery: "EmailDelivery",
-				store.KindIdentity: "Identity", store.KindSubmission: "EmailSubmission",
-			}[kind]
-			if all || slices.Contains(types, name) {
-				changed[name] = state.String()
-			}
-		}
-		if len(changed) > 0 {
-			data := encode(object{"@type": "StateChange", "changed": object{formatID(accountPrefix, user.Account): changed}})
+		if changed := changedTypes(kinds, all, types); len(changed) > 0 {
+			data := encode(stateChange(user.Account, changed, state))
 			if _, err := fmt.Fprintf(out, "event: state\nid: %s\ndata: %s\n\n", state, data); err != nil || flush() != nil {
 				return
 			}

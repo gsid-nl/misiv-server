@@ -22,6 +22,8 @@ const (
 	submissionCapability = "urn:ietf:params:jmap:submission"
 	// openpgpCapability is of this server: people can publish the OpenPGP keys of their addresses.
 	openpgpCapability = "https://misiv.dev/jmap/openpgp"
+	// vapidCapability has the key that push messages are signed with (RFC 9749).
+	vapidCapability = "urn:ietf:params:jmap:webpush-vapid"
 )
 
 // The limits a client gets to know.
@@ -56,6 +58,7 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 				"collationAlgorithms": []string{collation},
 			},
 			mailCapability:    object{},
+			vapidCapability:   object{"applicationServerKey": h.PushKey},
 			openpgpCapability: object{"keyUrl": base + "/jmap/openpgp/{address}", "maxSizeKey": openpgp.MaxKey},
 		},
 		"accounts": object{account: object{

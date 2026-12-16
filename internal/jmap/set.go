@@ -46,17 +46,22 @@ type setArgs struct {
 	Destroy   []string                              `json:"destroy"`
 }
 
-// setResult is the answer to every /set. What is empty is null.
-type setResult struct {
-	AccountID    string               `json:"accountId"`
-	OldState     string               `json:"oldState"`
-	NewState     string               `json:"newState"`
+// outcome is what became of every object in a /set. What is empty is null.
+type outcome struct {
 	Created      map[string]object    `json:"created"`
 	Updated      map[string]object    `json:"updated"`
 	Destroyed    []string             `json:"destroyed"`
 	NotCreated   map[string]*setError `json:"notCreated"`
 	NotUpdated   map[string]*setError `json:"notUpdated"`
 	NotDestroyed map[string]*setError `json:"notDestroyed"`
+}
+
+// setResult is the answer to every /set of an account.
+type setResult struct {
+	AccountID string `json:"accountId"`
+	OldState  string `json:"oldState"`
+	NewState  string `json:"newState"`
+	outcome
 
 	old store.State
 	own *store.Own
@@ -69,11 +74,19 @@ func put[T any](m *map[string]T, id string, v T) {
 	(*m)[id] = v
 }
 
+// checkCount gives an error when one /set has too much to do.
+func checkCount(count int) error {
+	if count > maxObjectsInSet {
+		return &methodError{"requestTooLarge", fmt.Sprintf("At most %d at a time.", maxObjectsInSet)}
+	}
+	return nil
+}
+
 // begin starts the answer to a call that changes something. The changes must be made with
 // the context it gives.
 func (c *call) begin(ctx context.Context, count int, ifInState *string) (context.Context, *setResult, error) {
-	if count > maxObjectsInSet {
-		return nil, nil, &methodError{"requestTooLarge", fmt.Sprintf("At most %d at a time.", maxObjectsInSet)}
+	if err := checkCount(count); err != nil {
+		return nil, nil, err
 	}
 	state, err := c.h.Store.State(ctx, c.user.Account)
 	if err != nil {
@@ -104,7 +117,7 @@ func (q *request) real(id string) (string, bool) {
 
 // resolveDestroy gives the IDs to destroy, each once, and puts those that were never made in
 // the answer.
-func (c *call) resolveDestroy(ids []string, r *setResult) (list []string) {
+func (c *call) resolveDestroy(ids []string, r *outcome) (list []string) {
 	for _, id := range ids {
 		if found, ok := c.real(id); !ok {
 			put(&r.NotDestroyed, id, &setError{Type: "notFound"})
@@ -282,7 +295,7 @@ func mailboxSet(ctx context.Context, c *call) (any, error) {
 	}
 
 	// The deepest first, so a mailbox can go together with the ones in it.
-	destroy := c.resolveDestroy(args.Destroy, result)
+	destroy := c.resolveDestroy(args.Destroy, &result.outcome)
 	list, err := c.h.Store.Mailboxes(ctx, c.user.Account)
 	if err != nil {
 		return nil, err
@@ -503,7 +516,7 @@ func emailSet(ctx context.Context, c *call) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.putCreated(result, id, made, failed)
+		c.putCreated(&result.outcome, id, made, failed)
 	}
 
 	// All of them are one change in the database.
@@ -543,7 +556,7 @@ func emailSet(ctx context.Context, c *call) (any, error) {
 		}
 	}
 
-	if destroy := c.resolveDestroy(args.Destroy, result); len(destroy) > 0 {
+	if destroy := c.resolveDestroy(args.Destroy, &result.outcome); len(destroy) > 0 {
 		gone, err := c.h.Store.DestroyMessages(ctx, c.user.Account, numbers(emailPrefix, destroy))
 		if err != nil {
 			return nil, err
@@ -559,7 +572,7 @@ func emailSet(ctx context.Context, c *call) (any, error) {
 	return result.end(), nil
 }
 
-func (c *call) putCreated(result *setResult, id string, made object, failed *setError) {
+func (c *call) putCreated(result *outcome, id string, made object, failed *setError) {
 	if failed != nil {
 		put(&result.NotCreated, id, failed)
 		return
@@ -698,7 +711,7 @@ func emailImport(ctx context.Context, c *call) (any, error) {
 				return nil, err
 			}
 		}
-		c.putCreated(result, id, made, failed)
+		c.putCreated(&result.outcome, id, made, failed)
 	}
 	result.end()
 	return importResult{result.AccountID, result.OldState, result.NewState, result.Created, result.NotCreated}, nil

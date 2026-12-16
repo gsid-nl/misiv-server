@@ -190,7 +190,7 @@ func identitySet(ctx context.Context, c *call) (any, error) {
 				}
 			}
 		}
-		c.putCreated(result, id, made, failed)
+		c.putCreated(&result.outcome, id, made, failed)
 	}
 
 	if len(args.Update) > 0 {
@@ -221,7 +221,7 @@ func identitySet(ctx context.Context, c *call) (any, error) {
 		}
 	}
 
-	for _, id := range c.resolveDestroy(args.Destroy, result) {
+	for _, id := range c.resolveDestroy(args.Destroy, &result.outcome) {
 		number, _ := parseID(identityPrefix, id)
 		switch err := c.h.Store.DestroyIdentity(ctx, c.user.Account, number); {
 		case isNotFound(err):

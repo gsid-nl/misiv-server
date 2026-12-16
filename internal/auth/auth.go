@@ -52,6 +52,9 @@ type User struct {
 	hash string
 }
 
+// PasswordHash gives the hash of the password that somebody logged in with.
+func (u User) PasswordHash() string { return u.hash }
+
 // key stands for an address, a password and the hash it was compared with. So a new
 // password makes the old answers useless at once.
 type key [sha256.Size]byte

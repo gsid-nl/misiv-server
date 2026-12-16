@@ -75,7 +75,7 @@ func newFixture(t *testing.T) *fixture {
 		f.roles[m.Role] = formatID(mailboxPrefix, m.ID)
 	}
 	log := slog.New(slog.NewTextHandler(t.Output(), nil))
-	f.handler = New(Options{Store: f.store, Hub: hub, Auth: auth.New(f.store, log), Spooler: spooler, MaxUploadBytes: 1 << 20, Log: log})
+	f.handler = New(Options{Store: f.store, Hub: hub, Auth: auth.New(f.store, log), Spooler: spooler, PushKey: "the public key", MaxUploadBytes: 1 << 20, Log: log})
 	f.server = httptest.NewServer(f.handler)
 	t.Cleanup(f.server.Close)
 	t.Cleanup(f.handler.stop)

@@ -45,13 +45,13 @@ type Store struct {
 	now   func() time.Time
 
 	mu sync.Mutex
-	// srs is the key of srsKey, once it was read.
-	srs []byte
+	// secrets are those of secret that were read, by their name.
+	secrets map[string][]byte
 }
 
 // New makes a store. Every change is signalled on hub after it is committed.
 func New(database *sql.DB, blobs blob.Store, hub *changes.Hub) *Store {
-	return &Store{db: database, blobs: blobs, hub: hub, now: func() time.Time { return time.Now().UTC() }}
+	return &Store{db: database, blobs: blobs, hub: hub, secrets: map[string][]byte{}, now: func() time.Time { return time.Now().UTC() }}
 }
 
 // Check tells whether the store can accept a message now.

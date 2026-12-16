@@ -201,7 +201,14 @@ func (s *Store) UpdateAccount(ctx context.Context, account uint64, u AccountUpda
 		if err := lockAccount(ctx, tx, account); err != nil || len(set) == 0 {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "UPDATE accounts SET "+strings.Join(set, ", ")+" WHERE id = ?", append(args, account)...)
+		if _, err := tx.ExecContext(ctx, "UPDATE accounts SET "+strings.Join(set, ", ")+" WHERE id = ?", append(args, account)...); err != nil {
+			return err
+		}
+		// The devices that hear about changes do so with the login that ends here.
+		if u.PasswordHash == nil && (u.Suspended == nil || !*u.Suspended) {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM push_subscriptions WHERE account_id = ?", account)
 		return err
 	})
 }
@@ -280,8 +287,12 @@ func (s *Store) RemoveAccount(ctx context.Context, account uint64) error {
 		if _, err := tx.ExecContext(ctx, "UPDATE accounts SET removed_at = ? WHERE id = ?", s.now(), account); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "DELETE FROM addresses WHERE account_id = ?", account)
-		return err
+		for _, table := range []string{"addresses", "push_subscriptions"} {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id = ?", account); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err == nil {
 		s.hub.Changed(account)

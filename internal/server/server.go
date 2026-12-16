@@ -44,6 +44,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/submission"
 	"github.com/gsid-nl/misiv-server/internal/systemd"
+	"github.com/gsid-nl/misiv-server/internal/webpush"
 	"github.com/gsid-nl/misiv-server/internal/worker"
 )
 
@@ -59,6 +60,8 @@ type Server struct {
 	auth func() *auth.Authenticator
 	// issuer is nil on a server that does not get its certificate by itself.
 	issuer *certs.Issuer
+	// pushKey is what this installation signs push messages with.
+	pushKey *webpush.Key
 	// queue and outbox are nil on a server that does not send mail.
 	queue  *queue.Queue
 	outbox *outbox.Outbox
@@ -83,10 +86,7 @@ var roles = []role{
 	{name: "imap", start: startIMAP},
 	{name: "admin", start: startAdmin},
 	{name: "delivery", start: startDelivery, sends: true},
-	{name: "worker", start: func(s *Server) (func(context.Context) error, error) {
-		other, err := s.filter()
-		return func(ctx context.Context) error { return worker.Run(ctx, s.Store, other, s.log) }, err
-	}},
+	{name: "worker", start: startWorker},
 }
 
 // watchOthers is how often the server looks for changes by the other servers that use the
@@ -168,6 +168,24 @@ func (s *Server) filter() (*filter.Client, error) {
 		err = fmt.Errorf("MISIV_FILTER_URL: %w", err)
 	}
 	return c, err
+}
+
+func startWorker(s *Server) (func(context.Context) error, error) {
+	other, err := s.filter()
+	if err != nil {
+		return nil, err
+	}
+	options := webpush.Options{Key: s.pushKey}
+	if s.config.Hostname != "" {
+		options.Contact = "https://" + s.config.Hostname
+	}
+	pusher := jmap.Pusher{Store: s.Store, Client: webpush.New(options), Log: s.log.With("role", "worker")}
+	return func(ctx context.Context) error {
+		group, ctx := errgroup.WithContext(ctx)
+		group.Go(func() error { return worker.Run(ctx, s.Store, other, s.log) })
+		group.Go(func() error { return pusher.Run(ctx) })
+		return group.Wait()
+	}, nil
 }
 
 func loopback(listener net.Listener) bool {
@@ -323,7 +341,8 @@ func startJMAP(s *Server) (func(context.Context) error, error) {
 		}
 	}
 	handler := jmap.New(jmap.Options{
-		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
+		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, PushKey: s.pushKey.Public(),
+		MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
 	})
 	return func(ctx context.Context) error { return jmap.Serve(ctx, listener, encryption, handler) }, nil
 }
@@ -388,6 +407,13 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	}
 	defer s.Close()
 	s.version = version
+	key, err := s.Store.PushKey(ctx)
+	if err != nil {
+		return err
+	}
+	if s.pushKey, err = webpush.ParseKey(key); err != nil {
+		return err
+	}
 	if c.ACME != "" {
 		s.issuer = certs.NewIssuer(c.Hostname, c.ACME, acmeCache{s.Store}, log)
 	}

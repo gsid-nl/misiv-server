@@ -25,6 +25,7 @@ const (
 	threadPrefix     = 't'
 	identityPrefix   = 'i'
 	submissionPrefix = 's'
+	devicePrefix     = 'd' // a push subscription
 	// The ID of a blob is this and its SHA-256. A part of a message is a blob as well: then
 	// it is partPrefix, the SHA-256 of the message, where the part starts and ends in it, and
 	// the letter of its encoding.

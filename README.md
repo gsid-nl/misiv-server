@@ -7,7 +7,7 @@ SPF, DKIM, DMARC and ARC. Mail programs read and file it over IMAP, and send thr
 ports 465 and 587). A JMAP client can do all of that too. Both see at once what is new. Addresses
 can forward their mail to other servers. Every account has a spam filter that learns from what
 is moved to Junk. Who writes to an address here finds its OpenPGP key. A control panel manages all
-of it over HTTP.
+of it over HTTP. Telephones and browsers hear of new mail with Web Push.
 
 ## Why
 
@@ -132,6 +132,14 @@ A JMAP client needs the name of the server, the address of the account and its p
 starts at `https://mail.example.com/.well-known/jmap`. With a DNS record
 `_jmap._tcp.example.com. SRV 0 1 443 mail.example.com.` the address and the password are enough.
 Searching looks in the subject and the addresses, not yet in the text of the messages.
+
+A client can keep a connection open to hear at once that something changed, or have it sent to a
+telephone or a browser that is closed, with Web Push (`PushSubscription` in JMAP). Then the server
+calls the push service of the device, such as that of Google, Apple or Mozilla, on port 443. The
+message says only which things changed, not who wrote or what. It is encrypted for the device and
+signed with a key of this server (VAPID), which the server makes by itself. The role `worker` sends
+them, and calls only public addresses, because it is the client that says where the push service is.
+A new password ends all of them, and a client has to say once in 30 days that it is still there.
 
 People can publish the public OpenPGP key of their address here, and then GnuPG, Thunderbird and
 Misiv find it when somebody writes to them: see [docs/openpgp.md](docs/openpgp.md).

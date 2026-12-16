@@ -275,13 +275,13 @@ func submissionSet(ctx context.Context, c *call) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if c.putCreated(result, id, made, failed); failed == nil {
+		if c.putCreated(&result.outcome, id, made, failed); failed == nil {
 			emails["#"+id], emails[made["id"].(string)] = email, email
 		}
 	}
 
 	known := map[string]store.Submission{}
-	if destroy := c.resolveDestroy(args.Destroy, result); len(args.Update)+len(destroy) > 0 {
+	if destroy := c.resolveDestroy(args.Destroy, &result.outcome); len(args.Update)+len(destroy) > 0 {
 		var ids []string
 		for id := range args.Update {
 			found, _ := c.real(id)

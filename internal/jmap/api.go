@@ -50,6 +50,9 @@ func init() {
 		"Blob/copy":            {coreCapability, copyFrom},
 		"SearchSnippet/get":    {mailCapability, snippetGet},
 
+		"PushSubscription/get": {coreCapability, pushGet},
+		"PushSubscription/set": {coreCapability, pushSet},
+
 		"Identity/get":                 {submissionCapability, identityGet},
 		"Identity/changes":             {submissionCapability, identityChanges},
 		"Identity/set":                 {submissionCapability, identitySet},
@@ -151,8 +154,10 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request, user auth.Use
 		return
 	}
 	q := &request{h: h, user: user, using: map[string]bool{}, created: map[string]string{}}
+	session, state := h.session(r, user)
+	capabilities := session["capabilities"].(object)
 	for _, capability := range parsed.Using {
-		if capability != coreCapability && capability != mailCapability && (capability != submissionCapability || h.Outbox == nil) {
+		if _, has := capabilities[capability]; !has {
 			h.problem(w, http.StatusBadRequest, problem{Type: errorURN + "unknownCapability", Detail: "The server does not have " + strconv.Quote(capability) + "."})
 			return
 		}
@@ -165,7 +170,6 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request, user auth.Use
 		q.run(r.Context(), i)
 	}
 
-	_, state := h.session(r, user)
 	out := bytes.NewBufferString(`{"methodResponses":[`)
 	for i, response := range q.responses {
 		if i > 0 {
@@ -251,8 +255,8 @@ type accountArgs struct {
 
 func (a accountArgs) account() *string { return a.AccountID }
 
-// decode reads the arguments of a call. Someone who logs in has one account.
-func (c *call) decode(args interface{ account() *string }) error {
+// read reads the arguments of a call.
+func (c *call) read(args any) error {
 	d := json.NewDecoder(bytes.NewReader(c.args))
 	d.DisallowUnknownFields()
 	if err := d.Decode(args); err != nil {
@@ -261,6 +265,14 @@ func (c *call) decode(args interface{ account() *string }) error {
 			return known
 		}
 		return invalidArguments("%s", strings.TrimPrefix(err.Error(), "json: "))
+	}
+	return nil
+}
+
+// decode is read for a method that is about an account. Someone who logs in has one account.
+func (c *call) decode(args interface{ account() *string }) error {
+	if err := c.read(args); err != nil {
+		return err
 	}
 	id := args.account()
 	if id == nil {

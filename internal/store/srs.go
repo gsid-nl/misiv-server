@@ -72,27 +72,43 @@ func (s *Store) bouncesTo(ctx context.Context, a address.Address) (address.Addre
 	return to, nil
 }
 
-// srsKey gives the key that signs these addresses, the same one for all servers of an
-// installation.
+// srsKey gives the key that signs these addresses.
 func (s *Store) srsKey(ctx context.Context) ([]byte, error) {
+	return s.secret(ctx, "srs", func() ([]byte, error) {
+		key := make([]byte, 32)
+		rand.Read(key)
+		return key, nil
+	})
+}
+
+// secret gives a secret of this installation, the same one for all its servers. It is made when it
+// is first needed.
+func (s *Store) secret(ctx context.Context, name string, create func() ([]byte, error)) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.srs != nil {
-		return s.srs, nil
+	if known, ok := s.secrets[name]; ok {
+		return known, nil
 	}
-	const name = "srs"
+	var value []byte
 	read := func() error {
-		return s.db.QueryRowContext(ctx, "SELECT value FROM secrets WHERE name = ?", name).Scan(&s.srs)
+		return s.db.QueryRowContext(ctx, "SELECT value FROM secrets WHERE name = ?", name).Scan(&value)
 	}
 	err := read()
 	if errors.Is(err, sql.ErrNoRows) {
-		key := make([]byte, 32)
-		rand.Read(key)
-		// Another server can be doing the same: the first one wins.
-		if _, err := s.exec(ctx, "INSERT INTO secrets (name, value, created_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = name", name, key, s.now()); err != nil {
-			return nil, fmt.Errorf("making the key for forwarded mail: %w", err)
+		made, err := create()
+		if err != nil {
+			return nil, err
 		}
-		err = read()
+		// Another server can be doing the same: the first one wins.
+		if _, err := s.exec(ctx, "INSERT INTO secrets (name, value, created_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = name", name, made, s.now()); err != nil {
+			return nil, fmt.Errorf("making the secret %s: %w", name, err)
+		}
+		if err := read(); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
 	}
-	return s.srs, err
+	s.secrets[name] = value
+	return value, nil
 }
