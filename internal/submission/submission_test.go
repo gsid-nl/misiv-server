@@ -22,19 +22,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-msgauth/dkim"
-
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
+	"github.com/gsid-nl/misiv-server/internal/testdns"
 )
 
 // fakeQueue remembers what it is told.
@@ -246,21 +246,25 @@ func (f *fixture) content(d store.Delivery) string {
 
 func (f *fixture) checkSignatures(content string) {
 	f.t.Helper()
-	found, err := dkim.VerifyWithOptions(strings.NewReader(content), &dkim.VerifyOptions{LookupTXT: func(name string) ([]string, error) {
-		for _, key := range f.keys {
-			if name == key.Selector+"._domainkey.example.com" {
-				record, err := key.Record()
-				return []string{record}, err
-			}
+	records := testdns.Records{}
+	for _, key := range f.keys {
+		record, err := key.Record()
+		if err != nil {
+			f.t.Fatal(err)
 		}
-		return nil, errors.New("no such record: " + name)
-	}})
+		records[key.Selector+"._domainkey.example.com"] = []string{record}
+	}
+	header, start, err := message.ReadHeader(strings.NewReader(content))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	found, _, err := arc.Verify(f.t.Context(), header, strings.NewReader(content[start:]), records.LookupTXT, time.Now())
 	if err != nil || len(found) != 2 {
 		f.t.Fatalf("%d signatures, %v", len(found), err)
 	}
-	for _, v := range found {
-		if v.Err != nil || v.Domain != "example.com" {
-			f.t.Errorf("%s: %v", v.Domain, v.Err)
+	for _, d := range found {
+		if d.Result != arc.Pass || d.Domain != "example.com" {
+			f.t.Errorf("%s: %s (%s)", d.Domain, d.Result, d.Reason)
 		}
 	}
 }

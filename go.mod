@@ -3,8 +3,6 @@ module github.com/gsid-nl/misiv-server
 go 1.26.0
 
 require (
-	blitiri.com.ar/go/spf v1.6.0
-	github.com/emersion/go-msgauth v0.7.1
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gsid-nl/lessormq-go v0.4.12
 	golang.org/x/crypto v0.59.0

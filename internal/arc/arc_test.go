@@ -4,7 +4,6 @@
 package arc
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -19,8 +18,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/emersion/go-msgauth/dkim"
 
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/testdns"
@@ -51,15 +48,21 @@ func rsaKey(t testing.TB) crypto.Signer {
 
 func verify(t testing.TB, dns testdns.Records, content string) Chain {
 	t.Helper()
+	_, chain := verifyAll(t, dns, content)
+	return chain
+}
+
+func verifyAll(t testing.TB, dns testdns.Records, content string) ([]DKIM, Chain) {
+	t.Helper()
 	header, size, err := message.ReadHeader(strings.NewReader(content))
 	if err != nil {
 		t.Fatal(err)
 	}
-	chain, err := Verify(context.Background(), header, strings.NewReader(content[size:]), dns.LookupTXT, now)
+	signatures, chain, err := Verify(context.Background(), header, strings.NewReader(content[size:]), dns.LookupTXT, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return chain
+	return signatures, chain
 }
 
 // forward does what a server does that forwards a message: check the chain, change the
@@ -151,37 +154,6 @@ func TestChain(t *testing.T) {
 	}
 }
 
-// The body hash is the one of DKIM, so it must be what go-msgauth makes of a body.
-func TestBodyHash(t *testing.T) {
-	_, key, _ := ed25519.GenerateKey(nil)
-	for n := range 3000 {
-		body := randomBody(n)
-		for _, form := range []string{"simple", "relaxed"} {
-			var signed bytes.Buffer
-			if err := dkim.Sign(&signed, strings.NewReader("From: a@example.org\r\n\r\n"+body), &dkim.SignOptions{
-				Domain: "example.org", Selector: "s1", Signer: key, BodyCanonicalization: dkim.Canonicalization(form),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			header, _, err := message.ReadHeader(&signed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			theirs, err := parseTags(header.All("DKIM-Signature")[0].Value())
-			if err != nil {
-				t.Fatal(err)
-			}
-			ours, err := (&signature{tags: map[string]string{"c": "simple/" + form}}).bodyHash(strings.NewReader(body))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := base64.StdEncoding.EncodeToString(ours); got != withoutSpace(theirs["bh"]) {
-				t.Fatalf("%s, %q: got %s, want %s", form, body, got, theirs["bh"])
-			}
-		}
-	}
-}
-
 func randomBody(seed int) string {
 	r := mathrand.New(mathrand.NewPCG(uint64(seed), 1))
 	var b strings.Builder
@@ -194,14 +166,18 @@ func randomBody(seed int) string {
 	return b.String()
 }
 
-// TestOtherImplementation writes chains, changed and not, with the result they have here
+// TestOtherImplementation writes signed chains, changed and not, with the results they have here
 // to MISIV_ARC_OUT, for testdata/check.py to compare with dkimpy.
 func TestOtherImplementation(t *testing.T) {
 	out := os.Getenv("MISIV_ARC_OUT")
 	if out == "" {
 		t.Skip("MISIV_ARC_OUT is not set")
 	}
-	dns, results := testdns.Records{}, map[string]string{}
+	type expected struct {
+		ARC  string   `json:"arc"`
+		DKIM []string `json:"dkim"`
+	}
+	dns, results := testdns.Records{}, map[string]expected{}
 	keys := []*Sealer{forwarder(t, dns, "one.example", rsaKey(t)), forwarder(t, dns, "two.example", rsaKey(t))}
 	for n := range 400 {
 		r := mathrand.New(mathrand.NewPCG(uint64(n), 2))
@@ -212,7 +188,11 @@ func TestOtherImplementation(t *testing.T) {
 		if !strings.HasSuffix(content, "\r\n") {
 			content += "\r\n"
 		}
-		for i := range 1 + r.IntN(4) {
+		forms := []string{"simple", "relaxed"}
+		for i := range r.IntN(3) {
+			content = signForms(t, keys[i].Key, forms[r.IntN(2)], forms[r.IntN(2)], content)
+		}
+		for i := range r.IntN(4) {
 			content = forward(t, dns, keys[i%2], content)
 		}
 		if r.IntN(2) == 0 {
@@ -229,7 +209,12 @@ func TestOtherImplementation(t *testing.T) {
 			continue
 		}
 		name := fmt.Sprintf("%03d.eml", n)
-		results[name] = verify(t, dns, content).Result
+		signatures, chain := verifyAll(t, dns, content)
+		result := expected{ARC: chain.Result, DKIM: []string{}}
+		for _, s := range signatures {
+			result.DKIM = append(result.DKIM, s.Result)
+		}
+		results[name] = result
 		if err := os.WriteFile(filepath.Join(out, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -238,6 +223,33 @@ func TestOtherImplementation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(out, "expected.json"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// signForms adds a DKIM signature with any forms of the header and the body.
+func signForms(t *testing.T, key Key, headerForm, bodyForm, content string) string {
+	t.Helper()
+	header, size, err := message.ReadHeader(strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := fmt.Sprintf("DKIM-Signature: v=1; a=%s; c=%s/%s;\r\n\td=%s; s=%s; h=From:Subject:Subject:To:X-A; bh=", key.algorithm(), headerForm, bodyForm, key.Domain, key.Selector)
+	bodies, err := hashBody(strings.NewReader(content[size:]), []*signature{{tags: map[string]string{"c": "simple/" + bodyForm}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsigned, err := newSignature(tags+base64.StdEncoding.EncodeToString(bodies[bodyForm].sum), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := unsigned.messageDigest(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := sign(key.Signer, unsigned, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(signed.raw) + content
 }
 
 func BenchmarkVerify(b *testing.B) {

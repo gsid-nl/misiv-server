@@ -4,7 +4,6 @@
 package arc
 
 import (
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -50,16 +49,12 @@ func (s *Sealer) Seal(header message.Header, body io.Reader, before Chain, resul
 	names = append(names, "from", "subject")
 
 	set := set{resultRaw: fmt.Appendf(nil, "ARC-Authentication-Results: i=%d; %s;\r\n\t%s\r\n", instance, s.Hostname, results)}
-	signature, err := newSignature(fmt.Sprintf("ARC-Message-Signature: i=%d; a=%s; c=relaxed/relaxed;\r\n\td=%s; s=%s; t=%d;\r\n\th=%s;\r\n\tbh=",
-		instance, algorithm, s.Key.Domain, s.Key.Selector, now.Unix(), strings.Join(names, ":\r\n\t ")), "")
+	hash, err := relaxedBodyHash(body)
 	if err != nil {
 		return "", err
 	}
-	hash, err := signature.bodyHash(body)
-	if err != nil {
-		return "", err
-	}
-	if set.signature, err = newSignature(strings.TrimSuffix(string(signature.raw), ";\r\n\tb=\r\n")+base64.StdEncoding.EncodeToString(hash), ""); err != nil {
+	if set.signature, err = newSignature(fmt.Sprintf("ARC-Message-Signature: i=%d; a=%s; c=relaxed/relaxed;\r\n\td=%s; s=%s; t=%d;\r\n\th=%s;\r\n\tbh=%s",
+		instance, algorithm, s.Key.Domain, s.Key.Selector, now.Unix(), strings.Join(names, ":\r\n\t "), hash), ""); err != nil {
 		return "", err
 	}
 	digest, err := set.signature.messageDigest(header)

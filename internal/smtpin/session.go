@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -45,7 +45,7 @@ type session struct {
 	*Options
 	ctx  context.Context
 	conn *smtpserver.Conn
-	ip   net.IP
+	ip   netip.Addr
 	log  *slog.Logger
 
 	refused int
@@ -121,6 +121,9 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 	log = log.With("size", size)
 	if result != nil {
 		log = log.With("spf", result.SPF.Result, "dkim", dkimResults(result.DKIM), "dmarc", result.DMARC.Result, "arc", result.ARC.Result)
+		if result.SPF.Reason != "" {
+			log = log.With("spf_reason", result.SPF.Reason)
+		}
 		if result.ARC.Reason != "" {
 			log = log.With("arc_reason", result.ARC.Reason)
 		}
@@ -146,6 +149,9 @@ func dkimResults(list []mailauth.DKIM) []string {
 	results := make([]string, len(list))
 	for i, s := range list {
 		results[i] = s.Domain + "=" + s.Result
+		if s.Reason != "" {
+			results[i] += " (" + s.Reason + ")"
+		}
 	}
 	return results
 }
@@ -246,7 +252,7 @@ func (s *session) forged(f message.Field) bool {
 
 func (s *session) receivedField(id string, at time.Time) string {
 	ip := s.ip.String()
-	if s.ip.To4() == nil {
+	if s.ip.Is6() {
 		ip = "IPv6:" + ip
 	}
 	protocol := "ESMTP"

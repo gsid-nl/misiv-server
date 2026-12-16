@@ -4,16 +4,13 @@
 package mailauth
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
-	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/emersion/go-msgauth/dkim"
 
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/message"
@@ -30,11 +27,12 @@ func sign(t *testing.T, dns testdns.Records, domain string) string {
 		t.Fatal(err)
 	}
 	dns["s1._domainkey."+domain] = []string{"v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(public)}
-	var out bytes.Buffer
-	if err := dkim.Sign(&out, strings.NewReader(content), &dkim.SignOptions{Domain: domain, Selector: "s1", Signer: private}); err != nil {
+	m := incoming(t, content)
+	field, err := arc.SignDKIM(m.Header, strings.NewReader(content[m.BodyStart:]), []arc.Key{{Domain: domain, Selector: "s1", Signer: private}}, time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
-	return out.String()
+	return field + content
 }
 
 func TestCheck(t *testing.T) {
@@ -127,7 +125,7 @@ func incoming(t *testing.T, content string) Message {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Message{IP: net.ParseIP("192.0.2.1"), Helo: "mail.example.org", MailFrom: "ada@example.org", Author: "ada@example.org",
+	return Message{IP: netip.MustParseAddr("192.0.2.1"), Helo: "mail.example.org", MailFrom: "ada@example.org", Author: "ada@example.org",
 		Header: header, Content: strings.NewReader(content), BodyStart: start}
 }
 
@@ -157,7 +155,7 @@ func TestForwarded(t *testing.T) {
 				public, private, _ := ed25519.GenerateKey(nil)
 				dns["s1._domainkey."+domain] = []string{"v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(public)}
 				m := incoming(t, body)
-				chain, err := arc.Verify(context.Background(), m.Header, strings.NewReader(body[m.BodyStart:]), dns.LookupTXT, time.Now())
+				_, chain, err := arc.Verify(context.Background(), m.Header, strings.NewReader(body[m.BodyStart:]), dns.LookupTXT, time.Now())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -198,4 +196,19 @@ func TestHeader(t *testing.T) {
 	if got := r.Header("mx.example.com"); got != want {
 		t.Errorf("got\n%s", got)
 	}
+}
+
+// badResolver is a DNS with a bug.
+type badResolver struct{ testdns.Records }
+
+func (badResolver) LookupTXT(context.Context, string) ([]string, error) { panic("a bug") }
+
+// A bug in a check must end the connection, so it must be where the server can catch it.
+func TestPanic(t *testing.T) {
+	defer func() {
+		if p := recover(); p == nil || !strings.Contains(p.(error).Error(), "a bug") {
+			t.Errorf("got %v", p)
+		}
+	}()
+	New(badResolver{}).Check(t.Context(), incoming(t, content))
 }

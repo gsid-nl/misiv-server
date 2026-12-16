@@ -7,6 +7,7 @@ package testdns
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -32,7 +33,7 @@ func (Records) LookupMX(_ context.Context, name string) ([]*net.MX, error) {
 	return nil, notFound(name)
 }
 
-func (Records) LookupIPAddr(_ context.Context, name string) ([]net.IPAddr, error) {
+func (Records) LookupNetIP(_ context.Context, _, name string) ([]netip.Addr, error) {
 	return nil, notFound(name)
 }
 

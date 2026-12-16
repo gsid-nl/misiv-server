@@ -112,11 +112,11 @@ wherever the other server can, and insists on it, with a certificate that is rig
 server's domain asks for that with DANE or MTA-STS. DANE needs a resolver that checks DNSSEC. With
 JMAP a message can also wait up to 30 days, and be taken back until it goes.
 
-What it refuses from other servers, besides unknown addresses and full mailboxes: a message that fails DMARC when
-the domain in From asks for that (`p=reject`; with `p=quarantine` it goes to Junk), one without
-exactly one valid address in From, one with a malformed header, and one that passed more than
-100 servers. Every check is in the log, as JSON. A caching DNS resolver on the same machine is
-recommended: each message takes several lookups.
+What it refuses from other servers, besides unknown addresses and full mailboxes: a message that
+fails DMARC (RFC 9989) when the domain in From asks for that (`p=reject`; with `p=quarantine` it
+goes to Junk), one without exactly one valid address in From, one with a malformed header, and
+one that passed more than 100 servers. Every check is in the log, as JSON. A caching DNS
+resolver on the same machine is recommended: each message takes several lookups.
 
 ## License
 

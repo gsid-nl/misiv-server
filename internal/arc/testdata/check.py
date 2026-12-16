@@ -1,6 +1,6 @@
 # Copyright 2026 GSID
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Compares the ARC results of this server with those of dkimpy (pip install dkimpy).
+"""Compares the DKIM and ARC results of this server with those of dkimpy (pip install dkimpy).
 
     MISIV_ARC_OUT=/tmp/arc go test -run TestOtherImplementation ./internal/arc
     python3 internal/arc/testdata/check.py /tmp/arc
@@ -24,11 +24,19 @@ def txt(name, timeout=5):
 
 count, wrong = collections.Counter(), 0
 for name, ours in sorted(expected["results"].items()):
-    theirs, _, reason = dkim.arc_verify((out / name).read_bytes(), dnsfunc=txt)
-    theirs = (theirs or b"fail").decode()
-    count[ours, theirs] += 1
-    if ours != theirs:
-        wrong += 1
-        print(f"{name}: here {ours}, dkimpy {theirs} ({reason})")
+    message = (out / name).read_bytes()
+    theirs, _, reason = dkim.arc_verify(message, dnsfunc=txt)
+    compared = [("arc", ours["arc"], (theirs or b"fail").decode(), reason)]
+    for i, result in enumerate(ours["dkim"]):
+        try:
+            valid = dkim.DKIM(message).verify(idx=i, dnsfunc=txt)
+        except dkim.DKIMException as e:
+            valid, reason = False, e
+        compared.append(("dkim", "pass" if result == "pass" else "fail", "pass" if valid else "fail", reason))
+    for what, here, there, reason in compared:
+        count[what, here, there] += 1
+        if here != there:
+            wrong += 1
+            print(f"{name}: {what} here {here}, dkimpy {there} ({reason})")
 print(dict(count))
 sys.exit(1 if wrong else 0)

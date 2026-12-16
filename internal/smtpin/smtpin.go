@@ -50,7 +50,7 @@ func Serve(ctx context.Context, listener net.Listener, o Options) error {
 		MaxConnections: o.MaxConnections, MaxConnectionsPerIP: o.MaxConnectionsPerIP,
 	}, func(c *smtpserver.Conn) smtpserver.Session {
 		return &session{
-			Options: &o, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP().AsSlice(), log: o.Log.With("ip", c.IP().String()),
+			Options: &o, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP(), log: o.Log.With("ip", c.IP().String()),
 		}
 	})
 }

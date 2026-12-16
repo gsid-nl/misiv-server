@@ -4,10 +4,12 @@
 package arc
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
@@ -19,6 +21,96 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/message"
 )
+
+// maxSignatures is how many signatures of one message are checked, from the top.
+const maxSignatures = 8
+
+// DKIM is the result for one DKIM signature.
+type DKIM struct {
+	Result string
+	// Reason says why the result is not pass.
+	Reason string
+	// Domain and Selector are d= and s=, as they are in the signature.
+	Domain, Selector string
+}
+
+// dkimSignatures gives the signatures of a message. One with malformed tags has none.
+func dkimSignatures(header message.Header) []*signature {
+	var list []*signature
+	for _, f := range header.All("DKIM-Signature") {
+		if len(list) == maxSignatures {
+			break
+		}
+		tags, err := parseTags(string(f.Raw[bytes.IndexByte(f.Raw, ':')+1:]))
+		if err != nil {
+			tags = nil
+		}
+		list = append(list, &signature{f.Raw, tags})
+	}
+	return list
+}
+
+func (s *signature) verifyDKIM(header message.Header, bodies bodies, keys *keys, now time.Time) DKIM {
+	d := DKIM{Result: Pass, Domain: s.tags["d"], Selector: s.tags["s"]}
+	err := s.checkTags()
+	if err == nil {
+		err = s.verifyMessage(header, bodies, keys, now)
+	}
+	if err == nil {
+		// The key is known by now.
+		if key, _ := keys.get(d.Selector + "._domainkey." + d.Domain); key.strict && !strings.EqualFold(s.identity(), d.Domain) {
+			err = errors.New("the key is not for a domain below " + d.Domain)
+		}
+	}
+	if err == nil {
+		return d
+	}
+	d.Reason, d.Result = err.Error(), PermError
+	var wrong mismatch
+	if errors.Is(err, errDNS) {
+		d.Result = TempError
+	} else if errors.As(err, &wrong) {
+		d.Result = Fail
+	}
+	return d
+}
+
+// checkTags looks at what a DKIM signature must have, and one of ARC does not.
+func (s *signature) checkTags() error {
+	if s.tags == nil {
+		return errors.New("malformed tags")
+	}
+	if s.tags["v"] != "1" {
+		return errors.New("another version")
+	}
+	for _, name := range []string{"a", "b", "bh", "d", "h", "s"} {
+		if s.tags[name] == "" {
+			return errors.New("there is no " + name + "=")
+		}
+	}
+	// SHA-1 does not count any more (RFC 8301).
+	if a := strings.ToLower(s.tags["a"]); a != "rsa-sha256" && a != "ed25519-sha256" {
+		return fmt.Errorf("unknown algorithm %.20q", a)
+	}
+	if q, ok := s.tags["q"]; ok && !slices.Contains(strings.Split(strings.ToLower(withoutSpace(q)), ":"), "dns/txt") {
+		return errors.New("the key is not in DNS")
+	}
+	domain, signer := strings.ToLower(s.tags["d"]), strings.ToLower(s.identity())
+	if signer != domain && !strings.HasSuffix(signer, "."+domain) {
+		return errors.New("i= is not of the domain in d=")
+	}
+	return nil
+}
+
+// identity gives the domain of who signed (i=), which is d= when it is not there.
+func (s *signature) identity() string {
+	i, ok := s.tags["i"]
+	if !ok {
+		return s.tags["d"]
+	}
+	i = withoutSpace(i)
+	return i[strings.LastIndexByte(i, '@')+1:]
+}
 
 // Key signs for a domain. DNS has its public half, at <Selector>._domainkey.<Domain>.
 type Key struct {
@@ -73,20 +165,15 @@ func SignDKIM(header message.Header, body io.Reader, keys []Key, now time.Time) 
 	list := foldNames(names)
 
 	var fields strings.Builder
-	var hash string
+	hash := ""
 	for _, key := range keys {
 		field := fmt.Sprintf("DKIM-Signature: v=1; a=%s; c=relaxed/relaxed;\r\n\td=%s; s=%s; t=%d;\r\n\th=%s;\r\n\tbh=",
 			key.algorithm(), key.Domain, key.Selector, now.Unix(), list)
 		if hash == "" {
-			unsigned, err := newSignature(field, "")
-			if err != nil {
+			var err error
+			if hash, err = relaxedBodyHash(body); err != nil {
 				return "", err
 			}
-			sum, err := unsigned.bodyHash(body)
-			if err != nil {
-				return "", err
-			}
-			hash = base64.StdEncoding.EncodeToString(sum)
 		}
 		unsigned, err := newSignature(field+hash, "")
 		if err != nil {
@@ -103,6 +190,16 @@ func SignDKIM(header message.Header, body io.Reader, keys []Key, now time.Time) 
 		fields.Write(signed.raw)
 	}
 	return fields.String(), nil
+}
+
+// relaxedBodyHash gives the hash of a body for a signature of this server.
+func relaxedBodyHash(body io.Reader) (string, error) {
+	w := &bodyWriter{h: sha256.New(), relaxed: true}
+	if _, err := io.Copy(w, body); err != nil {
+		return "", err
+	}
+	w.end()
+	return base64.StdEncoding.EncodeToString(w.h.Sum(nil)), nil
 }
 
 // foldNames writes the list of signed fields on lines of at most 78 characters.

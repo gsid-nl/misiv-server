@@ -2,39 +2,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package mailauth checks whether a message comes from the domain it says: SPF, DKIM and
-// DMARC, and ARC for a message that was forwarded.
+// DMARC (RFC 9989), and ARC for a message that was forwarded.
 package mailauth
 
 import (
 	"context"
-	"crypto/rand"
-	"errors"
 	"fmt"
 	"io"
-	"math/big"
-	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
-	"blitiri.com.ar/go/spf"
-	"github.com/emersion/go-msgauth/authres"
-	"github.com/emersion/go-msgauth/dkim"
-	"github.com/emersion/go-msgauth/dmarc"
 	"golang.org/x/net/idna"
-	"golang.org/x/net/publicsuffix"
 
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/message"
+	"github.com/gsid-nl/misiv-server/internal/spf"
 )
 
 // Resolver is what the checks ask DNS; *net.Resolver has it all.
-type Resolver interface {
-	LookupTXT(ctx context.Context, name string) ([]string, error)
-	LookupMX(ctx context.Context, name string) ([]*net.MX, error)
-	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
-	LookupAddr(ctx context.Context, addr string) ([]string, error)
-}
+type Resolver = spf.Resolver
 
 // The results, with the names of RFC 8601.
 const (
@@ -44,9 +32,6 @@ const (
 	TempError = "temperror"
 	PermError = "permerror"
 )
-
-// maxSignatures is how many DKIM signatures of one message are checked, from the top.
-const maxSignatures = 8
 
 // timeout is for all checks of a message together.
 const timeout = 30 * time.Second
@@ -68,7 +53,7 @@ const (
 // Message is what the checks need to know of a message.
 type Message struct {
 	// IP is the address of the server that sent it.
-	IP net.IP
+	IP netip.Addr
 	// Helo is the name that server gave.
 	Helo string
 	// MailFrom is the envelope sender; empty for a bounce.
@@ -85,6 +70,8 @@ type Message struct {
 // SPF is the result for the envelope sender, or for Helo when there is none.
 type SPF struct {
 	Result string
+	// Reason says why the result is temperror or permerror.
+	Reason string
 	Domain string
 	// Helo tells that Domain is the name the server gave, not the envelope sender.
 	Helo bool
@@ -93,6 +80,8 @@ type SPF struct {
 // DKIM is the result for one signature.
 type DKIM struct {
 	Result string
+	// Reason says why the result is not pass.
+	Reason string
 	Domain string
 }
 
@@ -130,20 +119,36 @@ func New(dns Resolver, trusted ...string) *Checker { return &Checker{dns: dns, t
 func (c *Checker) Check(ctx context.Context, m Message) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var r Result
-	r.SPF = c.spf(ctx, m)
-	var err error
-	if r.DKIM, err = c.dkim(ctx, m.Content); err != nil {
-		return r, err
-	}
 	if _, err := m.Content.Seek(m.BodyStart, io.SeekStart); err != nil {
-		return r, err
+		return Result{}, err
 	}
-	if r.ARC, err = arc.Verify(ctx, m.Header, m.Content, c.dns.LookupTXT, time.Now()); err != nil {
-		return r, err
+
+	// Most of the time goes to waiting for DNS, so what can be asked at the same time is.
+	var r Result
+	var wait group
+	wait.Go(func() { r.SPF = c.spf(ctx, m) })
+	author, authorErr := asciiDomain(m.Author[strings.LastIndexByte(m.Author, '@')+1:])
+	records := finder{ctx: ctx, dns: c.dns, known: map[string]found{}}
+	var wish wish
+	if authorErr == nil {
+		wait.Go(func() { wish = records.wish(author) })
 	}
-	r.DMARC = c.dmarc(ctx, m.Author, r)
-	if r.DMARC.Action != Accept && c.vouched(r.ARC, r.DMARC.Domain) {
+	signatures, chain, err := arc.Verify(ctx, m.Header, m.Content, c.txt, time.Now())
+	if err != nil {
+		cancel()
+	}
+	wait.Wait()
+	if err != nil {
+		return Result{}, err
+	}
+
+	r.DKIM, r.ARC = dkim(signatures), chain
+	if authorErr != nil {
+		r.DMARC = DMARC{Result: PermError, Action: Quarantine}
+		return r, nil
+	}
+	r.DMARC = records.dmarc(author, wish, r.SPF, r.DKIM)
+	if r.DMARC.Action != Accept && c.vouched(r.ARC, author) {
 		if r.ARC.Result == arc.TempError {
 			r.DMARC.Action = Defer
 		} else {
@@ -162,150 +167,57 @@ func (c *Checker) vouched(chain arc.Chain, domain string) bool {
 		if !slices.ContainsFunc(c.trusted, func(t string) bool { return strings.EqualFold(set.Sealer, t) }) {
 			return false
 		}
-		_, results, err := authres.Parse(set.Results)
+		results, err := parseResults(set.Results)
 		if err != nil {
 			continue
 		}
-		for _, r := range results {
-			if d, ok := r.(*authres.DMARCResult); ok && d.Value == authres.ResultPass && strings.EqualFold(d.From, domain) {
-				passed = true
-			}
+		results = slices.DeleteFunc(results, func(r methodResult) bool { return r.method != "dmarc" })
+		// Servers say one thing about DMARC. Two is somebody who got something past them.
+		if len(results) == 1 && results[0].result == Pass && strings.EqualFold(results[0].properties["header.from"], domain) {
+			passed = true
 		}
 	}
 	return passed
 }
 
 func (c *Checker) spf(ctx context.Context, m Message) SPF {
-	domain, helo := m.Helo, true
+	name, sender, helo := m.Helo, "", true
 	if at := strings.LastIndexByte(m.MailFrom, '@'); at >= 0 {
-		domain, helo = m.MailFrom[at+1:], false
+		name, sender, helo = m.MailFrom[at+1:], m.MailFrom[:at+1], false
 	}
-	domain, err := asciiDomain(domain)
+	domain, err := asciiDomain(name)
 	if err != nil {
 		return SPF{Result: None}
 	}
-	result, _ := spf.CheckHostWithSender(m.IP, m.Helo, m.MailFrom, spf.WithContext(ctx), spf.WithResolver(c.dns))
-	return SPF{Result: string(result), Domain: domain, Helo: helo}
+	server := m.Helo
+	if helo {
+		server = domain
+	} else {
+		sender += domain
+	}
+	r := SPF{Domain: domain, Helo: helo}
+	if r.Result, err = spf.Check(ctx, c.dns, m.IP, server, sender); err != nil {
+		r.Reason = err.Error()
+	}
+	return r
 }
 
-func (c *Checker) dkim(ctx context.Context, content io.Reader) ([]DKIM, error) {
-	signatures, err := dkim.VerifyWithOptions(content, &dkim.VerifyOptions{
-		LookupTXT:        c.txt(ctx),
-		MaxVerifications: maxSignatures,
-	})
-	if err != nil && !errors.Is(err, dkim.ErrTooManySignatures) {
-		return nil, err
-	}
+// dkim gives the results with domains that can be compared.
+func dkim(signatures []arc.DKIM) []DKIM {
 	var list []DKIM
 	for _, s := range signatures {
-		result := DKIM{Result: Pass}
-		switch {
-		case dkim.IsTempFail(s.Err):
-			result.Result = TempError
-		case dkim.IsPermFail(s.Err):
-			result.Result = PermError
-		case s.Err != nil:
-			result.Result = Fail
+		domain, err := asciiDomain(s.Domain)
+		if err != nil && s.Result == Pass {
+			s.Result, s.Reason = PermError, err.Error()
 		}
-		if domain, err := asciiDomain(s.Domain); err == nil {
-			result.Domain = domain
-		} else if result.Result == Pass {
-			result.Result = PermError
-		}
-		list = append(list, result)
+		list = append(list, DKIM{Result: s.Result, Reason: s.Reason, Domain: domain})
 	}
-	return list, nil
+	return list
 }
 
-func (c *Checker) txt(ctx context.Context) func(string) ([]string, error) {
-	return func(name string) ([]string, error) { return c.dns.LookupTXT(ctx, name) }
-}
-
-// dmarc follows RFC 7489: one of SPF and DKIM must pass for the domain in From, or for one
-// of the same organisation.
-func (c *Checker) dmarc(ctx context.Context, author string, r Result) DMARC {
-	domain, err := asciiDomain(author[strings.LastIndexByte(author, '@')+1:])
-	if err != nil {
-		return DMARC{Result: PermError, Action: Quarantine}
-	}
-	result := DMARC{Domain: domain}
-	record, policy, err := c.policy(ctx, domain)
-	switch {
-	case errors.Is(err, dmarc.ErrNoPolicy):
-		result.Result = None
-		return result
-	case dmarc.IsTempFail(err):
-		result.Result = TempError
-		return result
-	case err != nil:
-		result.Result = PermError
-		return result
-	}
-
-	unsure := r.SPF.Result == TempError && aligned(domain, r.SPF.Domain, record.SPFAlignment)
-	pass := r.SPF.Result == Pass && aligned(domain, r.SPF.Domain, record.SPFAlignment)
-	for _, s := range r.DKIM {
-		if aligned(domain, s.Domain, record.DKIMAlignment) {
-			pass = pass || s.Result == Pass
-			unsure = unsure || s.Result == TempError
-		}
-	}
-	if pass {
-		result.Result = Pass
-		return result
-	}
-	result.Result = Fail
-	// pct asks for the policy on a part of the messages, and one step less on the others.
-	full := record.Percent == nil || percent() < *record.Percent
-	switch {
-	case policy != dmarc.PolicyNone && full && unsure:
-		result.Result = TempError
-		if policy == dmarc.PolicyReject {
-			result.Action = Defer
-		}
-	case policy == dmarc.PolicyReject && full:
-		result.Action = Reject
-	case policy == dmarc.PolicyReject, policy == dmarc.PolicyQuarantine && full:
-		result.Action = Quarantine
-	}
-	return result
-}
-
-// policy gives the record of a domain, or the one of its organisation, and the policy in
-// it that is for this domain.
-func (c *Checker) policy(ctx context.Context, domain string) (*dmarc.Record, dmarc.Policy, error) {
-	options := &dmarc.LookupOptions{LookupTXT: c.txt(ctx)}
-	record, err := dmarc.LookupWithOptions(domain, options)
-	if err == nil {
-		return record, record.Policy, nil
-	}
-	organisation := organisation(domain)
-	if !errors.Is(err, dmarc.ErrNoPolicy) || organisation == domain {
-		return nil, "", err
-	}
-	record, err = dmarc.LookupWithOptions(organisation, options)
-	if err != nil {
-		return nil, "", err
-	}
-	if record.SubdomainPolicy != "" {
-		return record, record.SubdomainPolicy, nil
-	}
-	return record, record.Policy, nil
-}
-
-func aligned(author, other string, mode dmarc.AlignmentMode) bool {
-	if other == "" {
-		return false
-	}
-	return author == other || mode != dmarc.AlignmentStrict && organisation(author) == organisation(other)
-}
-
-// organisation gives example.co.uk for mail.example.co.uk.
-func organisation(domain string) string {
-	if o, err := publicsuffix.EffectiveTLDPlusOne(domain); err == nil {
-		return o
-	}
-	return domain
+// txt asks for exactly this name, and not also for one in the domain of this server.
+func (c *Checker) txt(ctx context.Context, name string) ([]string, error) {
+	return c.dns.LookupTXT(ctx, strings.TrimSuffix(name, ".")+".")
 }
 
 // The names of hosts are strict, the names of domains that send mail are not: they have
@@ -322,14 +234,6 @@ func asciiDomain(s string) (string, error) {
 		return "", fmt.Errorf("%q is not a domain", s)
 	}
 	return name, nil
-}
-
-func percent() int {
-	n, err := rand.Int(rand.Reader, big.NewInt(100))
-	if err != nil {
-		return 0
-	}
-	return int(n.Int64())
 }
 
 // Header gives the Authentication-Results field (RFC 8601) of the server with this name,

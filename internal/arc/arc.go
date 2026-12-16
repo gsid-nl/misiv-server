@@ -1,9 +1,9 @@
 // Copyright 2026 GSID
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Package arc checks the ARC chain of a message (RFC 8617): what the servers that
-// forwarded it say about SPF, DKIM and DMARC as they received it, each sealed with a
-// signature.
+// Package arc signs messages and checks their signatures: those of DKIM (RFC 6376), and the
+// ARC chain (RFC 8617) with what the servers that forwarded a message say about SPF, DKIM and
+// DMARC as they received it, each sealed with a signature.
 //
 // A chain that passes only proves who wrote it, not that they tell the truth: whoever
 // makes the first set can write what they like in it. So its results count only when every
@@ -43,6 +43,7 @@ const (
 	Pass      = "pass"
 	Fail      = "fail"
 	TempError = "temperror"
+	PermError = "permerror"
 )
 
 // Set is what one server in the chain added.
@@ -66,18 +67,42 @@ type Chain struct {
 // LookupTXT asks DNS for TXT records.
 type LookupTXT func(ctx context.Context, name string) ([]string, error)
 
-// errDNS: DNS did not answer, so the chain can be good.
+// errDNS: DNS did not answer, so the signature can be good.
 var errDNS = errors.New("DNS does not answer")
 
-// Verify checks the chain of a message: its header, and its body with CRLF line ends. The
-// body is only read when there is a chain. An error means that reading it failed.
-func Verify(ctx context.Context, header message.Header, body io.Reader, lookup LookupTXT, now time.Time) (Chain, error) {
-	sets, err := collect(header)
-	if err != nil {
-		return Chain{Result: Fail, Reason: err.Error()}, nil
+// mismatch is an error of a signature that can be checked, but is not of this message.
+type mismatch string
+
+func (m mismatch) Error() string { return string(m) }
+
+// Verify checks the signatures and the chain of a message: its header, and its body with
+// CRLF line ends. The body is read once, and not at all when nothing is signed. An error
+// means that reading it failed.
+func Verify(ctx context.Context, header message.Header, body io.Reader, lookup LookupTXT, now time.Time) ([]DKIM, Chain, error) {
+	signatures := dkimSignatures(header)
+	sets, broken := collect(header)
+	toHash := slices.Clone(signatures)
+	if len(sets) > 0 {
+		toHash = append(toHash, sets[len(sets)-1].signature)
 	}
+	bodies, err := hashBody(body, toHash)
+	if err != nil {
+		return nil, Chain{}, err
+	}
+	keys := &keys{ctx: ctx, lookup: lookup, known: map[string]result{}}
+	list := make([]DKIM, 0, len(signatures))
+	for _, s := range signatures {
+		list = append(list, s.verifyDKIM(header, bodies, keys, now))
+	}
+	if broken != nil {
+		return list, Chain{Result: Fail, Reason: broken.Error()}, nil
+	}
+	return list, verifyChain(sets, header, bodies, keys, now), nil
+}
+
+func verifyChain(sets []set, header message.Header, bodies bodies, keys *keys, now time.Time) Chain {
 	if len(sets) == 0 {
-		return Chain{Result: None}, nil
+		return Chain{Result: None}
 	}
 	chain := Chain{Result: Pass}
 	for _, s := range sets {
@@ -86,15 +111,16 @@ func Verify(ctx context.Context, header message.Header, body io.Reader, lookup L
 
 	// The last server signed the message as it came here. The signatures of the ones before
 	// it may be broken: that is what forwarding does.
-	last := sets[len(sets)-1]
-	canonical, err := last.signature.bodyHash(body)
-	if err != nil {
-		return Chain{}, err
+	last := sets[len(sets)-1].signature
+	err := errors.New("the list of signed fields is not valid")
+	if !slices.Contains(last.names(), "arc-seal") {
+		err = last.verifyMessage(header, bodies, keys, now)
 	}
-	keys := keys{ctx: ctx, lookup: lookup, known: map[string]result{}}
-	err = last.signature.verifyMessage(header, canonical, &keys, now)
+	if err != nil {
+		err = fmt.Errorf("the last message signature: %w", err)
+	}
 	for i := len(sets) - 1; i >= 0 && (err == nil || errors.Is(err, errDNS)); i-- {
-		if e := verifySeal(sets[:i+1], &keys); e != nil && (err == nil || !errors.Is(e, errDNS)) {
+		if e := verifySeal(sets[:i+1], keys); e != nil && (err == nil || !errors.Is(e, errDNS)) {
 			err = e
 		}
 	}
@@ -102,9 +128,9 @@ func Verify(ctx context.Context, header message.Header, body io.Reader, lookup L
 	case errors.Is(err, errDNS):
 		chain.Result, chain.Reason = TempError, err.Error()
 	case err != nil:
-		return Chain{Result: Fail, Reason: err.Error()}, nil
+		return Chain{Result: Fail, Reason: err.Error()}
 	}
-	return chain, nil
+	return chain
 }
 
 // set is the three fields of one server.
@@ -224,26 +250,56 @@ func (s *signature) canonicalization() (header, body string) {
 	return header, body
 }
 
-// bodyHash reads the body in the form the signature asks for.
-func (s *signature) bodyHash(body io.Reader) ([]byte, error) {
-	_, form := s.canonicalization()
-	h := sha256.New()
-	c := &bodyWriter{h: h, relaxed: form == "relaxed"}
-	if _, err := io.Copy(c, body); err != nil {
-		return nil, err
-	}
-	c.end()
-	return h.Sum(nil), nil
+// names gives the signed fields in h=.
+func (s *signature) names() []string {
+	return strings.Split(strings.ToLower(withoutSpace(s.tags["h"])), ":")
 }
 
-func (s *signature) verifyMessage(header message.Header, body []byte, keys *keys, now time.Time) error {
+// bodies are the hashes of a body by form: simple and relaxed.
+type bodies map[string]hashed
+
+type hashed struct {
+	sum  []byte
+	size int64
+}
+
+// hashBody reads a body once, in the forms that the signatures ask for.
+func hashBody(body io.Reader, signatures []*signature) (bodies, error) {
+	writers := map[string]*bodyWriter{}
+	var all []io.Writer
+	for _, s := range signatures {
+		_, form := s.canonicalization()
+		if writers[form] == nil && (form == "simple" || form == "relaxed") {
+			writers[form] = &bodyWriter{h: sha256.New(), relaxed: form == "relaxed"}
+			all = append(all, writers[form])
+		}
+	}
+	if len(all) == 0 {
+		return nil, nil
+	}
+	if _, err := io.Copy(io.MultiWriter(all...), body); err != nil {
+		return nil, err
+	}
+	found := bodies{}
+	for form, w := range writers {
+		w.end()
+		found[form] = hashed{w.h.Sum(nil), w.size}
+	}
+	return found, nil
+}
+
+// verifyMessage checks a signature over the header and the body.
+func (s *signature) verifyMessage(header message.Header, bodies bodies, keys *keys, now time.Time) error {
 	form, bodyForm := s.canonicalization()
-	if form != "simple" && form != "relaxed" || bodyForm != "simple" && bodyForm != "relaxed" {
+	body, ok := bodies[bodyForm]
+	if form != "simple" && form != "relaxed" || !ok {
 		return fmt.Errorf("unknown canonicalization %.20q", s.tags["c"])
 	}
-	// With l= anybody can add text below what was signed.
-	if _, ok := s.tags["l"]; ok {
-		return errors.New("only a part of the body is signed")
+	// With l= anybody can add text below what was signed, unless it is all of the body.
+	if l, ok := s.tags["l"]; ok {
+		if size, err := strconv.ParseInt(l, 10, 64); err != nil || size != body.size {
+			return mismatch("only a part of the body is signed")
+		}
 	}
 	if x, ok := s.tags["x"]; ok {
 		if expires, err := strconv.ParseInt(x, 10, 64); err != nil || now.Unix() > expires {
@@ -251,36 +307,40 @@ func (s *signature) verifyMessage(header message.Header, body []byte, keys *keys
 		}
 	}
 	want, err := base64.StdEncoding.DecodeString(withoutSpace(s.tags["bh"]))
-	if err != nil || subtle.ConstantTimeCompare(want, body) != 1 {
-		return errors.New("the body was changed after the last seal")
+	if err != nil {
+		return errors.New("malformed hash of the body")
+	}
+	if subtle.ConstantTimeCompare(want, body.sum) != 1 {
+		return mismatch("the body was changed")
 	}
 	digest, err := s.messageDigest(header)
 	if err != nil {
 		return err
 	}
-	if err := s.verify(digest, keys); err != nil {
-		return fmt.Errorf("the last message signature: %w", err)
-	}
-	return nil
+	return s.verify(digest, keys)
 }
 
-// messageDigest gives the hash of the fields that a message signature is over.
+// messageDigest is the hash that a signature over the fields in h= signs.
 func (s *signature) messageDigest(header message.Header) ([]byte, error) {
 	canonical := relaxed
 	if form, _ := s.canonicalization(); form == "simple" {
 		canonical = func(raw []byte) []byte { return raw }
 	}
 	signed := sha256.New()
+	names := s.names()
+	if !slices.Contains(names, "from") {
+		return nil, errors.New("From is not signed")
+	}
 	// A name that is in the list twice is the field and the one above it.
-	used := map[string]int{}
-	names := strings.Split(strings.ToLower(withoutSpace(s.tags["h"])), ":")
-	if !slices.Contains(names, "from") || slices.Contains(names, "arc-seal") {
-		return nil, errors.New("the list of signed fields is not valid")
+	fields := map[string][][]byte{}
+	for _, f := range header {
+		name := strings.ToLower(f.Name)
+		fields[name] = append(fields[name], f.Raw)
 	}
 	for _, name := range names {
-		fields := header.All(name)
-		if used[name]++; used[name] <= len(fields) {
-			signed.Write(canonical(fields[len(fields)-used[name]].Raw))
+		if left := fields[name]; len(left) > 0 {
+			signed.Write(canonical(left[len(left)-1]))
+			fields[name] = left[:len(left)-1]
 		}
 	}
 	signed.Write(bytes.TrimSuffix(canonical(withoutValue(s.raw)), []byte("\r\n")))
@@ -322,15 +382,15 @@ func (s *signature) verify(digest []byte, keys *keys) error {
 	if err != nil {
 		return err
 	}
-	switch key := key.(type) {
+	valid := false
+	switch algorithm := strings.ToLower(s.tags["a"]); public := key.public.(type) {
 	case *rsa.PublicKey:
-		if strings.ToLower(s.tags["a"]) != "rsa-sha256" || rsa.VerifyPKCS1v15(key, crypto.SHA256, digest, value) != nil {
-			return errors.New("not signed with the key of " + s.tags["d"])
-		}
+		valid = algorithm == "rsa-sha256" && rsa.VerifyPKCS1v15(public, crypto.SHA256, digest, value) == nil
 	case ed25519.PublicKey:
-		if strings.ToLower(s.tags["a"]) != "ed25519-sha256" || !ed25519.Verify(key, digest, value) {
-			return errors.New("not signed with the key of " + s.tags["d"])
-		}
+		valid = algorithm == "ed25519-sha256" && ed25519.Verify(public, digest, value)
+	}
+	if !valid {
+		return mismatch("not signed with the key of " + s.tags["d"])
 	}
 	return nil
 }
@@ -343,11 +403,19 @@ type keys struct {
 }
 
 type result struct {
-	key any
+	key publicKey
 	err error
 }
 
-func (k *keys) get(name string) (any, error) {
+// publicKey is a key in DNS.
+type publicKey struct {
+	// public is a *rsa.PublicKey or an ed25519.PublicKey.
+	public any
+	// strict: i= must have the domain itself, and not one below it (t=s).
+	strict bool
+}
+
+func (k *keys) get(name string) (publicKey, error) {
 	r, ok := k.known[name]
 	if !ok {
 		r.key, r.err = k.fetch(name)
@@ -356,68 +424,80 @@ func (k *keys) get(name string) (any, error) {
 	return r.key, r.err
 }
 
-func (k *keys) fetch(name string) (any, error) {
+func (k *keys) fetch(name string) (publicKey, error) {
 	records, err := k.lookup(k.ctx, name)
 	if err != nil {
 		var dns *net.DNSError
 		if errors.As(err, &dns) && dns.IsNotFound {
-			return nil, errors.New("there is no key")
+			return publicKey{}, errors.New("there is no key")
 		}
-		return nil, fmt.Errorf("%w: %s", errDNS, name)
+		return publicKey{}, fmt.Errorf("%w: %s", errDNS, name)
 	}
-	if len(records) != 1 {
-		return nil, errors.New("there is not one key")
+	// Something else can be there too, such as a record for all names of the domain.
+	var found []map[string]string
+	for _, record := range records {
+		tags, err := parseTags(record)
+		if err != nil && len(records) == 1 {
+			return publicKey{}, fmt.Errorf("the key: %w", err)
+		}
+		if _, ok := tags["p"]; ok {
+			found = append(found, tags)
+		}
 	}
-	return parseKey(records[0])
+	if len(found) != 1 {
+		return publicKey{}, errors.New("there is not one key")
+	}
+	return parseKey(found[0])
 }
 
-// parseKey reads a key record (RFC 6376, 3.6.1).
-func parseKey(record string) (any, error) {
-	tags, err := parseTags(record)
-	if err != nil {
-		return nil, fmt.Errorf("the key: %w", err)
-	}
+// The sizes of RSA keys that count: a shorter one can be broken (RFC 8301), and a longer one
+// costs too much time.
+const minKeyBits, maxKeyBits = 1024, 8192
+
+// parseKey reads the tags of a key record (RFC 6376, 3.6.1).
+func parseKey(tags map[string]string) (publicKey, error) {
+	fail := func(text string) (publicKey, error) { return publicKey{}, errors.New(text) }
+	list := func(name string) []string { return strings.Split(strings.ToLower(withoutSpace(tags[name])), ":") }
 	if v, ok := tags["v"]; ok && v != "DKIM1" {
-		return nil, errors.New("the key has another version")
+		return fail("the key has another version")
 	}
-	if h, ok := tags["h"]; ok && !slices.Contains(strings.Split(withoutSpace(h), ":"), "sha256") {
-		return nil, errors.New("the key is not for sha256")
+	if _, ok := tags["h"]; ok && !slices.Contains(list("h"), "sha256") {
+		return fail("the key is not for sha256")
 	}
-	if s, ok := tags["s"]; ok {
-		if services := strings.Split(withoutSpace(s), ":"); !slices.Contains(services, "*") && !slices.Contains(services, "email") {
-			return nil, errors.New("the key is not for mail")
-		}
+	if _, ok := tags["s"]; ok && !slices.Contains(list("s"), "*") && !slices.Contains(list("s"), "email") {
+		return fail("the key is not for mail")
 	}
 	der, err := base64.StdEncoding.DecodeString(withoutSpace(tags["p"]))
 	if err != nil {
-		return nil, errors.New("the key is malformed")
+		return fail("the key is malformed")
 	}
 	if len(der) == 0 {
-		return nil, errors.New("the key was revoked")
+		return fail("the key was revoked")
 	}
+	key := publicKey{strict: slices.Contains(list("t"), "s")}
 	switch strings.ToLower(tags["k"]) {
 	case "", "rsa":
-		public, err := x509.ParsePKIXPublicKey(der)
-		if err != nil {
-			if public, err = x509.ParsePKCS1PublicKey(der); err != nil {
-				return nil, errors.New("the key is malformed")
+		if key.public, err = x509.ParsePKIXPublicKey(der); err != nil {
+			if key.public, err = x509.ParsePKCS1PublicKey(der); err != nil {
+				return fail("the key is malformed")
 			}
 		}
-		key, ok := public.(*rsa.PublicKey)
+		public, ok := key.public.(*rsa.PublicKey)
 		if !ok {
-			return nil, errors.New("the key is not an RSA key")
+			return fail("the key is not an RSA key")
 		}
-		if key.N.BitLen() < 1024 {
-			return nil, errors.New("the key is too short")
+		if bits := public.N.BitLen(); bits < minKeyBits || bits > maxKeyBits {
+			return fail("the key is too short or too long")
 		}
-		return key, nil
 	case "ed25519":
 		if len(der) != ed25519.PublicKeySize {
-			return nil, errors.New("the key is malformed")
+			return fail("the key is malformed")
 		}
-		return ed25519.PublicKey(der), nil
+		key.public = ed25519.PublicKey(der)
+	default:
+		return fail("the key is of an unknown kind")
 	}
-	return nil, errors.New("the key is of an unknown kind")
+	return key, nil
 }
 
 // relaxed gives a field in the relaxed form (RFC 6376, 3.4.2), with its CRLF.
@@ -457,6 +537,7 @@ type bodyWriter struct {
 	h       hash.Hash
 	relaxed bool
 	out     []byte
+	size    int64
 	lines   int  // line ends that are not written yet
 	space   bool // a space that is not written yet
 	inLine  bool // the last part stopped in a line
@@ -528,6 +609,7 @@ func (w *bodyWriter) bytes(p []byte) {
 
 func (w *bodyWriter) flush() {
 	w.h.Write(w.out)
+	w.size += int64(len(w.out))
 	w.out = w.out[:0]
 }
 
