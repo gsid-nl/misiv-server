@@ -160,3 +160,52 @@ func TestImportMaildir(t *testing.T) {
 		t.Errorf("another UIDVALIDITY: %v: %s", err, out.String())
 	}
 }
+
+// The scripts of Pigeonhole, with the link to the active one in the home folder.
+func TestImportSieve(t *testing.T) {
+	ctx := context.Background()
+	disk, err := blob.NewDisk(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(testdb.New(t), disk, changes.NewHub())
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	account, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "ada", Domain: "example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	dir := filepath.Join(home, "sieve")
+	writeFile(t, filepath.Join(dir, "main.sieve"), "require \"fileinto\";\nif header :contains \"subject\" \"news\" { fileinto \"News\"; }\n")
+	writeFile(t, filepath.Join(dir, "other.sieve"), "keep;\n")
+	writeFile(t, filepath.Join(dir, "debug.sieve"), "require \"vnd.dovecot.debug\";\ndebug_log \"hi\";\n")
+	writeFile(t, filepath.Join(dir, "main.svbin"), "compiled")
+	if err := os.Symlink("sieve/main.sieve", filepath.Join(home, ".dovecot.sieve")); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := importSieve(ctx, s, "ada@example.com", dir, &out); err == nil || !strings.Contains(out.String(), "debug: skipped") {
+		t.Errorf("%v: %s", err, out.String())
+	}
+	writeFile(t, filepath.Join(dir, "other.sieve"), "discard;\n")
+	if err := importSieve(ctx, s, "ada@example.com", dir, &out); err == nil {
+		t.Error("the script that is skipped is not said")
+	}
+	scripts, err := s.SieveScripts(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, sc := range scripts {
+		names = append(names, fmt.Sprintf("%s %v", sc.Name, sc.Active))
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"main true", "other false"}) {
+		t.Errorf("scripts: %v", names)
+	}
+	if other, err := s.SieveScriptNamed(ctx, account, "other"); err != nil || string(other.Content) != "discard;\n" {
+		t.Errorf("other: %q, %v", other.Content, err)
+	}
+}

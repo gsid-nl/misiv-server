@@ -28,6 +28,7 @@
 //	misiv-server [--config FILE] key:list                   show the names of the keys
 //	misiv-server [--config FILE] stats [DOMAIN]             show what the server did
 //	misiv-server [--config FILE] import:maildir ADDRESS DIR copy the mail of a maildir into an account
+//	misiv-server [--config FILE] import:sieve ADDRESS DIR   copy the Sieve scripts of Dovecot into an account
 //	misiv-server version
 //
 // Under the name sendmail it is the command that programs on the machine send mail with.
@@ -98,6 +99,8 @@ const usage = `misiv-server [--config FILE] COMMAND
   import:maildir ADDRESS DIR  copy the mail in the maildir DIR of another mail server (Dovecot, Courier) into the
                               account of ADDRESS, with its folders, flags and UIDs. Again: what is new, changed or
                               gone there since. Not any more once the account gets mail here
+  import:sieve ADDRESS DIR    copy the Sieve scripts in DIR (NAME.sieve) into the account of ADDRESS, and make the one
+                              active that .dovecot.sieve in DIR or the folder above it points to
   version
 `
 
@@ -137,7 +140,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1}, "import:maildir": {2, 2},
+		"stats": {0, 1}, "import:maildir": {2, 2}, "import:sieve": {2, 2},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -257,6 +260,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return err
 		}
 		return importMaildir(ctx, s.Store, spooler, args[0], args[1], out)
+	case "import:sieve":
+		return importSieve(ctx, s.Store, args[0], args[1], out)
 	}
 	return nil // migrate: Open did it
 }

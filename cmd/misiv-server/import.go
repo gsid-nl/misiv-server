@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/maildir"
+	"github.com/gsid-nl/misiv-server/internal/sieve"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/uidset"
 )
@@ -375,4 +377,74 @@ func copyCRLF(w io.Writer, name string) error {
 		out.WriteByte(b)
 		last = b
 	}
+}
+
+// importSieve copies the Sieve scripts in a folder (every file NAME.sieve) into an account, and
+// makes the one active that the link .dovecot.sieve or dovecot.sieve points to, in the folder or
+// the one above it, as Pigeonhole of Dovecot has them. A script that this server cannot run is
+// skipped, and said.
+func importSieve(ctx context.Context, s *store.Store, addr, dir string, out io.Writer) error {
+	a, err := address.Parse(addr)
+	if err != nil {
+		return err
+	}
+	account, err := s.FindAccount(ctx, a)
+	if err != nil {
+		return fmt.Errorf("account %s: %w", a, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	active := ""
+	for _, link := range []string{filepath.Join(dir, ".dovecot.sieve"), filepath.Join(dir, "dovecot.sieve"),
+		filepath.Join(dir, "..", ".dovecot.sieve"), filepath.Join(dir, "..", "dovecot.sieve")} {
+		if target, err := filepath.EvalSymlinks(link); err == nil {
+			active = target
+			break
+		}
+	}
+	var activeID uint64
+	skipped := 0
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".sieve")
+		if !ok || name == "" || strings.HasPrefix(name, ".") || !entry.Type().IsRegular() {
+			continue
+		}
+		file := filepath.Join(dir, entry.Name())
+		content, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if _, err := sieve.Compile(string(content), nil); err != nil {
+			fmt.Fprintf(out, "%s: skipped: %v\n", name, err)
+			skipped++
+			continue
+		}
+		id, err := s.AddSieveScript(ctx, account, name, content)
+		if errors.Is(err, store.ErrExists) {
+			// From an import before.
+			var old store.SieveScript
+			if old, err = s.SieveScriptNamed(ctx, account, name); err == nil {
+				id = old.ID
+				err = s.UpdateSieveScript(ctx, account, id, "", content)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if same, _ := filepath.EvalSymlinks(file); active != "" && same == active {
+			activeID = id
+		}
+		fmt.Fprintf(out, "%s: imported\n", name)
+	}
+	if activeID != 0 {
+		if err := s.ActivateSieveScript(ctx, account, activeID); err != nil {
+			return err
+		}
+	}
+	if skipped > 0 {
+		return fmt.Errorf("%d scripts were skipped", skipped)
+	}
+	return nil
 }
