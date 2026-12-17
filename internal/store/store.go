@@ -52,13 +52,18 @@ type Store struct {
 	// shared is what sharedFilter found, until sharedUntil.
 	shared      bool
 	sharedUntil time.Time
+	// synced are the rows for ForgetSynced.
+	synced []synced
+
+	// boot is bootID, see placeBlob.
+	boot string
 }
 
 // New makes a store. Every change is signalled on hub after it is committed.
 func New(database *sql.DB, blobs blob.Store, hub *changes.Hub) *Store {
 	return &Store{
 		db: database, blobs: blobs, hub: hub, now: func() time.Time { return time.Now().UTC() },
-		secrets: map[string][]byte{}, statements: map[string]*sql.Stmt{},
+		secrets: map[string][]byte{}, statements: map[string]*sql.Stmt{}, boot: bootID(),
 	}
 }
 

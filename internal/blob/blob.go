@@ -81,3 +81,15 @@ type Store interface {
 	// Check tells whether the store can be written to now.
 	Check(ctx context.Context) error
 }
+
+// Placer is a Store that can give a blob its place before its bytes are safe. The database can
+// commit the message then while they go to the disk, and the server answers when both are done:
+// one wait for the disk instead of two.
+type Placer interface {
+	// Place makes the blob readable, and sync waits until it survives a power failure, as Put
+	// does. After a power failure before sync returned, the blob can be there without all of its
+	// bytes.
+	Place(ctx context.Context, content *Spool) (sync func() error, err error)
+	// Verify tells whether a blob is there with all of its bytes, and makes it safe when it is.
+	Verify(ctx context.Context, id ID) (bool, error)
+}

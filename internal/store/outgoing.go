@@ -105,6 +105,7 @@ func (s *Store) AddOutgoing(ctx context.Context, o NewOutgoing) (id uint64, due 
 	if err != nil {
 		return 0, nil, err
 	}
+	incoming.early = true
 	if o.Submission != nil {
 		err = s.change(ctx, o.Account, func(tx *sql.Tx, modseq uint64) (err error) {
 			if id, due, err = s.addOutgoing(ctx, tx, o, incoming); err != nil {
@@ -112,13 +113,19 @@ func (s *Store) AddOutgoing(ctx context.Context, o NewOutgoing) (id uint64, due 
 			}
 			return addSubmission(ctx, tx, id, o.Account, modseq, *o.Submission)
 		})
-		return id, due, err
+	} else {
+		err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
+			id, due, err = s.addOutgoing(ctx, tx, o, incoming)
+			return err
+		})
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		id, due, err = s.addOutgoing(ctx, tx, o, incoming)
-		return err
-	})
-	return id, due, err
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := incoming.safe(); err != nil {
+		return 0, nil, fmt.Errorf("blob %s: %w", incoming.ref.ID, err)
+	}
+	return id, due, nil
 }
 
 func (s *Store) outgoingBlob(ctx context.Context, o NewOutgoing) (*incoming, error) {

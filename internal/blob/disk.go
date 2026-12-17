@@ -69,44 +69,71 @@ func (d *Disk) path(id ID) string {
 // get to the disk in one write. So after a power failure a file can be there without all of
 // its bytes, and Put never trusts one it finds.
 func (d *Disk) Put(ctx context.Context, content *Spool) error {
-	ref, err := content.Ref()
+	sync, err := d.Place(ctx, content)
 	if err != nil {
 		return err
 	}
+	return sync()
+}
+
+// Place is Put up to the sync, which it gives: see Placer. A blob that was there already, whole
+// or not, is safe when Place returns.
+func (d *Disk) Place(ctx context.Context, content *Spool) (sync func() error, err error) {
+	ref, err := content.Ref()
+	if err != nil {
+		return nil, err
+	}
+	safe := func() error { return nil }
 	path := d.path(ref.ID)
 	if ok, err := d.keep(ctx, path, ref.ID); ok || err != nil {
-		return err
+		return safe, err
 	}
 	f, name, err := d.temporary(ctx, content)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer f.Close()
-	defer os.Remove(name)
+	done := func() {
+		f.Close()
+		os.Remove(name)
+	}
 	err = os.Link(name, path)
-	exists := errors.Is(err, fs.ErrExist)
-	if err != nil && !exists {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		// Linux reports this once, and then believes that the bytes are on the disk.
-		if ours, _ := f.Stat(); !exists {
-			if there, err := os.Stat(path); err == nil && os.SameFile(ours, there) {
-				os.Remove(path)
-			}
+	if errors.Is(err, fs.ErrExist) {
+		// Somebody else was first, or it is a broken one. This one replaces it when it is
+		// complete and synced, as somebody may count on the one that is there now.
+		defer done()
+		if err := f.Sync(); err != nil {
+			return nil, err
 		}
-		return err
-	}
-	if exists {
-		// Somebody else was first, or it is a broken one: this one is complete and synced.
 		if err := os.Rename(name, path); err != nil {
+			return nil, err
+		}
+		return safe, syncDir(filepath.Dir(path))
+	}
+	if err != nil {
+		done()
+		return nil, err
+	}
+	return func() error {
+		defer done()
+		if err := f.Sync(); err != nil {
+			// Linux reports this once, and then believes that the bytes are on the disk.
+			if ours, _ := f.Stat(); ours != nil {
+				if there, err := os.Stat(path); err == nil && os.SameFile(ours, there) {
+					os.Remove(path)
+				}
+			}
 			return err
 		}
-	}
-	if !exists && !d.syncNames {
-		return nil
-	}
-	return syncDir(filepath.Dir(path))
+		if !d.syncNames {
+			return nil
+		}
+		return syncDir(filepath.Dir(path))
+	}, nil
+}
+
+// Verify is keep: see Placer.
+func (d *Disk) Verify(ctx context.Context, id ID) (bool, error) {
+	return d.keep(ctx, d.path(id), id)
 }
 
 // temporary gives the content a name in tmp/: the file of the spool itself when it has one

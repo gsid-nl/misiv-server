@@ -447,6 +447,12 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	}
 	defer s.Close()
 	s.version = version
+	// Before anybody reads or sends one of those messages.
+	if lost, err := s.Store.CheckUnsynced(ctx); err != nil {
+		return fmt.Errorf("checking the messages that came in before the server stopped: %w", err)
+	} else if lost > 0 {
+		log.Warn("the bytes of messages were lost when the server stopped, and the messages are removed: they were not confirmed, so the senders send them again", "count", lost)
+	}
 	key, err := s.Store.PushKey(ctx)
 	if err != nil {
 		return err
@@ -495,6 +501,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	group.Go(func() error { return serveHTTP(ctx, listener, nil, s.handler(), log) })
 	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers) })
 	group.Go(func() error { stats.Run(ctx, s.Store, log); return nil })
+	group.Go(func() error { s.Store.ForgetSynced(ctx); return nil })
 	if s.issuer != nil {
 		group.Go(func() error { return s.issuer.Run(ctx) })
 	}

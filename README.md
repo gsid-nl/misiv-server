@@ -131,7 +131,11 @@ A message up to 256 KB is first stored in the database, in the transaction that 
 mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. That takes one
 write to the disk for a message, and less when many come in together. So leave
 `innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
-one of the messages. The default of 128 MB for `innodb_buffer_pool_size` is little: with enough
+one of the messages. A larger message goes to `MISIV_DATA_DIR` while the transaction commits, and
+the server answers when both are on the disk. When the machine stops before that, the message
+never got an answer: the server removes it when it starts again, and the sender sends it again
+(on Linux, which tells by its `boot_id` that it stopped; elsewhere the file is synced first).
+The default of 128 MB for `innodb_buffer_pool_size` is little: with enough
 for the mailboxes that people use, opening and searching them does not wait for the disk.
 `bench/run.sh` measures receiving, reading and sending, and compares them with Postfix, Exim and
 Dovecot.

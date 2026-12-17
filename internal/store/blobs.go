@@ -113,6 +113,9 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 		return done, err
 	}
 	data, small := m.content.Bytes()
+	if placer, ok := s.blobs.(blob.Placer); ok && !small && m.early && s.boot != "" {
+		return s.placeBlob(ctx, tx, placer, m)
+	}
 	if !small {
 		result := make(chan error, 1)
 		go func() { result <- group.Try(func() error { return s.blobs.Put(ctx, m.content) }) }()

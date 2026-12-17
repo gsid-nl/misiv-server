@@ -75,6 +75,18 @@ func Run(ctx context.Context, o Options) error {
 		return nil
 	})
 	jobs.Go(func() error {
+		repeat(ctx, time.Minute, time.Minute, func() error {
+			lost, err := s.CheckUnsynced(ctx)
+			if lost > 0 {
+				log.Warn("the bytes of messages could not be written, and the messages are removed: they were not confirmed, so the senders send them again", "count", lost)
+			}
+			return err
+		}, func(err error) {
+			log.Error("checking the messages whose bytes were being written failed", "error", err)
+		})
+		return nil
+	})
+	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			removed, err := s.RemoveUnusedBlobs(ctx)
 			if removed > 0 {

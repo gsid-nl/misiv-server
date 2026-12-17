@@ -104,6 +104,7 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 		if err != nil {
 			return nil, err
 		}
+		incoming.early = true
 		list[i] = adding{incoming, keywords, mailboxes}
 	}
 	added, modseqs := make([]Added, len(list)), make([]uint64, len(list))
@@ -154,8 +155,13 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 	if err != nil {
 		return nil, err
 	}
+	for _, m := range list {
+		if failed := m.safe(); failed != nil && err == nil {
+			err = fmt.Errorf("blob %s: %w", m.ref.ID, failed)
+		}
+	}
 	s.changed(ctx, account, modseqs...)
-	return added, nil
+	return added, err
 }
 
 // incoming is a message that is read and not stored yet.
@@ -170,6 +176,10 @@ type incoming struct {
 	refs    [][]byte
 	// parsed is what details was made from.
 	parsed *message.Content
+	// early: the transaction that adds it can commit before its bytes are safe, see placeBlob.
+	// Then synced is set, and safe must be called after the commit.
+	early  bool
+	synced func() error
 }
 
 func (s *Store) read(content *blob.Spool) (*incoming, error) {
@@ -284,6 +294,7 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 	if err != nil {
 		return Arrival{}, err
 	}
+	message.early = true
 	if role == RoleInbox {
 		if out.Junk, err = s.judge(ctx, to, accounts, message); err != nil {
 			return Arrival{}, err
@@ -346,6 +357,9 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 	})
 	if err != nil {
 		return Arrival{}, err
+	}
+	if err := message.safe(); err != nil {
+		return Arrival{}, fmt.Errorf("blob %s: %w", message.ref.ID, err)
 	}
 	for _, account := range accounts {
 		s.hub.Changed(account)

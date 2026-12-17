@@ -175,6 +175,53 @@ func TestDiskPutOverBroken(t *testing.T) {
 	}
 }
 
+// A placed blob can be read before it is synced, and Verify finds a broken one.
+func TestDiskPlace(t *testing.T) {
+	d, ctx := newDisk(t), context.Background()
+	var _ Placer = d
+	body := []byte("a message that is placed")
+	id := ID(sha256.Sum256(body))
+	if ok, err := d.Verify(ctx, id); ok || err != nil {
+		t.Errorf("before it is there: %t, %v", ok, err)
+	}
+	sync, err := d.Place(ctx, spoolOf(t, t.TempDir(), body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(d.path(id)); err != nil || !bytes.Equal(got, body) {
+		t.Errorf("before the sync: %q, %v", got, err)
+	}
+	if left, _ := os.ReadDir(d.tmp()); len(left) != 1 {
+		t.Errorf("%d files in tmp before the sync", len(left))
+	}
+	if err := sync(); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(d.tmp()); len(left) != 0 {
+		t.Errorf("%d files are left in tmp", len(left))
+	}
+	if ok, err := d.Verify(ctx, id); !ok || err != nil {
+		t.Errorf("whole: %t, %v", ok, err)
+	}
+	// What a power failure can leave.
+	if err := os.WriteFile(d.path(id), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.Verify(ctx, id); ok || err != nil {
+		t.Errorf("broken: %t, %v", ok, err)
+	}
+	// Placing it again replaces it at once.
+	if sync, err = d.Place(ctx, spoolOf(t, t.TempDir(), body)); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(d.tmp()); len(left) != 0 {
+		t.Errorf("%d files in tmp after replacing a broken one", len(left))
+	}
+	if ok, err := d.Verify(ctx, id); !ok || err != nil || sync() != nil {
+		t.Errorf("replaced: %t, %v", ok, err)
+	}
+}
+
 func TestDiskPutAll(t *testing.T) {
 	d, ctx := newDisk(t), context.Background()
 	var blobs []Blob
