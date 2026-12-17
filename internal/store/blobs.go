@@ -99,6 +99,9 @@ func (s *Store) checkLater(ctx context.Context, tx *sql.Tx, hashes []any) error 
 	return err
 }
 
+// pendingMax is how large a pending blob is at most.
+const pendingMax = 256 << 10
+
 // storeBlob stores the bytes of a blob whose row the transaction holds, as addBlob says.
 func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored func() error, err error) {
 	done := func() error { return nil }
@@ -113,6 +116,8 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 		return done, err
 	}
 	data, small := m.content.Bytes()
+	// Up to a quarter of a spool goes to the database; a larger one would only make it slower.
+	small = small && len(data) <= pendingMax
 	if placer, ok := s.blobs.(blob.Placer); ok && !small && m.early && s.boot != "" {
 		return s.placeBlob(ctx, tx, placer, m)
 	}

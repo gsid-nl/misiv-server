@@ -139,7 +139,9 @@ func (d *Disk) Verify(ctx context.Context, id ID) (bool, error) {
 // temporary gives the content a name in tmp/: the file of the spool itself when it has one
 // on the same file system, and otherwise a copy.
 func (d *Disk) temporary(ctx context.Context, content *Spool) (*os.File, string, error) {
-	if content.file != nil {
+	if f, err := content.File(); err != nil {
+		return nil, "", err
+	} else if f != nil {
 		name := filepath.Join(d.tmp(), "put-"+rand.Text())
 		if err := link(content.file, name); err == nil {
 			f, err := os.Open(name)
@@ -334,4 +336,34 @@ func (c *contextReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return c.r.Read(p)
+}
+
+// Adopt gives a file that is safe on the disk already the name of a blob, without writing its
+// bytes again: the queue folder has it so. The name is safe once SyncAdopted returns. A blob that
+// is there already stays.
+func (d *Disk) Adopt(path string, id ID) error {
+	err := os.Link(path, d.path(id))
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	return err
+}
+
+// SyncAdopted makes the names that Adopt gave before safe, all with one wait for the disk: on
+// ext4, XFS and Btrfs the sync of one change writes all changes before it. On another file
+// system it syncs the whole of it.
+func (d *Disk) SyncAdopted() error {
+	if d.syncNames {
+		return d.syncAll()
+	}
+	f, err := os.OpenFile(filepath.Join(d.tmp(), "adopted"), os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	now := unix.NsecToTimeval(time.Now().UnixNano())
+	if err := unix.Futimes(int(f.Fd()), []unix.Timeval{now, now}); err != nil {
+		return err
+	}
+	return f.Sync()
 }

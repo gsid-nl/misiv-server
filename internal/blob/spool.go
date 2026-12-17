@@ -16,8 +16,9 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/group"
 )
 
-// spoolMemory is how much of a message stays in memory; a larger one goes to a file.
-const spoolMemory = 256 << 10
+// spoolMemory is how much of a message stays in memory, so that it is written once, when it is
+// all there. A larger one goes to a file this much at a time.
+const spoolMemory = 1 << 20
 
 // ErrTooLarge: more bytes than the spool takes.
 var ErrTooLarge = errors.New("message is too large")
@@ -55,8 +56,12 @@ type Spool struct {
 	limit   int64
 	passing bool
 	size    int64
-	memory  []byte
-	file    *os.File
+	// memory has all of the message while there is no file, and otherwise what is not in the
+	// file yet: the first written bytes are there.
+	memory []byte
+	file   *os.File
+	// written is how much of the message is in the file.
+	written int64
 	// started is how much of the file is on its way to the disk.
 	started int64
 	ref     *Ref
@@ -103,32 +108,54 @@ func (s *Spool) Write(p []byte) (int, error) {
 	if s.size+int64(len(p)) > s.limit {
 		return 0, ErrTooLarge
 	}
-	if s.file == nil && s.size+int64(len(p)) > spoolMemory {
+	if len(s.memory)+len(p) > spoolMemory {
+		// The buffer is full: it goes to the file in one write, and fills again.
+		if err := s.Flush(); err != nil {
+			return 0, err
+		}
+		if len(p) > spoolMemory {
+			if n, err := s.file.Write(p); err != nil {
+				return n, err
+			}
+			s.written += int64(len(p))
+			s.size += int64(len(p))
+			s.startDisk()
+			return len(p), nil
+		}
+	}
+	s.memory = append(s.memory, p...)
+	s.size += int64(len(p))
+	return len(p), nil
+}
+
+// Flush writes what is in memory to the file, which it makes when there is none yet.
+func (s *Spool) Flush() error {
+	if s.file == nil {
 		f, err := unnamed(s.dir)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		if _, err := f.Write(s.memory); err != nil {
-			f.Close()
-			return 0, err
-		}
-		s.file, s.memory = f, nil
+		s.file = f
 	}
-	if s.file != nil {
-		if n, err := s.file.Write(p); err != nil {
-			return n, err
-		}
-	} else {
-		s.memory = append(s.memory, p...)
+	if len(s.memory) == 0 {
+		return nil
 	}
-	s.size += int64(len(p))
-	if s.file != nil && !s.passing && s.size-s.started >= spoolMemory {
-		// Nearly every message is kept, so the disk can begin while the rest comes in. Whoever
-		// syncs the file waits for it, and hears of errors.
-		unix.SyncFileRange(int(s.file.Fd()), s.started, s.size-s.started, unix.SYNC_FILE_RANGE_WRITE)
-		s.started = s.size
+	if _, err := s.file.Write(s.memory); err != nil {
+		return err
 	}
-	return len(p), nil
+	s.written += int64(len(s.memory))
+	s.memory = s.memory[:0]
+	s.startDisk()
+	return nil
+}
+
+// startDisk lets the disk begin with what is in the file while the rest comes in: nearly every
+// message is kept. Whoever syncs the file waits for it, and hears of errors.
+func (s *Spool) startDisk() {
+	if !s.passing && s.written > s.started {
+		unix.SyncFileRange(int(s.file.Fd()), s.started, s.written-s.started, unix.SYNC_FILE_RANGE_WRITE)
+		s.started = s.written
+	}
 }
 
 // Size is how many bytes were written.
@@ -152,9 +179,55 @@ func (s *Spool) Bytes() (data []byte, ok bool) { return s.memory, s.file == nil 
 // Reader reads the message from its start. Several readers can be in use together.
 func (s *Spool) Reader() *io.SectionReader {
 	if s.file != nil {
-		return io.NewSectionReader(s.file, 0, s.size)
+		return io.NewSectionReader(&parts{s.file, s.written, s.memory}, 0, s.size)
 	}
 	return io.NewSectionReader(bytes.NewReader(s.memory), 0, s.size)
+}
+
+// parts reads a message of which the first part is in a file, and the rest in memory.
+type parts struct {
+	file    io.ReaderAt
+	written int64
+	memory  []byte
+}
+
+func (p *parts) ReadAt(b []byte, at int64) (int, error) {
+	n := 0
+	if at < p.written {
+		end := min(int64(len(b)), p.written-at)
+		m, err := p.file.ReadAt(b[:end], at)
+		n += m
+		if err != nil {
+			return n, err
+		}
+		b, at = b[end:], at+end
+	}
+	if len(b) == 0 {
+		return n, nil
+	}
+	if at-p.written >= int64(len(p.memory)) {
+		return n, io.EOF
+	}
+	m := copy(b, p.memory[at-p.written:])
+	if n += m; m < len(b) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// File gives the file of a spool with all of the message in it, or nil when the message is in
+// memory.
+func (s *Spool) File() (*os.File, error) {
+	if s.file == nil {
+		return nil, nil
+	}
+	return s.file, s.Flush()
+}
+
+// FileSpool reads a message that is in a file already, with the hash and size it has. Closing
+// it closes the file.
+func FileSpool(f *os.File, ref Ref) *Spool {
+	return &Spool{file: f, size: ref.Size, written: ref.Size, limit: ref.Size, ref: &ref}
 }
 
 // Close frees the memory or the file.

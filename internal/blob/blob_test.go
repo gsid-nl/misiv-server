@@ -293,3 +293,34 @@ func TestSpool(t *testing.T) {
 		t.Errorf("%d files are left", len(left))
 	}
 }
+
+// A file that is safe already becomes a blob without a copy, and stays as it is when the blob
+// is there already.
+func TestAdopt(t *testing.T) {
+	d, err := NewDisk(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("From: a@example.com\r\n\r\nhi\r\n")
+	path := filepath.Join(t.TempDir(), "queued")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := ID(sha256.Sum256(content))
+	for range 2 {
+		if err := d.Adopt(path, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.SyncAdopted(); err != nil {
+		t.Fatal(err)
+	}
+	queued, _ := os.Stat(path)
+	adopted, err := os.Stat(d.path(id))
+	if err != nil || !os.SameFile(queued, adopted) {
+		t.Fatalf("not the same file: %v", err)
+	}
+	if ok, err := d.Verify(context.Background(), id); !ok || err != nil {
+		t.Fatalf("verify: %v, %v", ok, err)
+	}
+}
