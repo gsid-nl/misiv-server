@@ -45,7 +45,7 @@ func TestServer(t *testing.T) {
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "misiv-server.conf")
 	lines := "MISIV_DATABASE_URL=" + u.String() + "\nMISIV_DATA_DIR=" + dir + "\nMISIV_HTTP_LISTEN=" + addr + "\nMISIV_LOG_LEVEL=error" +
-		"\nMISIV_HOSTNAME=mx.example.com\nMISIV_SMTP_LISTEN=127.0.0.1:0\nMISIV_JMAP_LISTEN=127.0.0.1:0\nMISIV_ADMIN_LISTEN=" + adminAddr + "\nMISIV_IMAP_LISTEN=127.0.0.1:0\nMISIV_IMAP_TLS_LISTEN=\n"
+		"\nMISIV_HOSTNAME=mx.example.com\nMISIV_SMTP_LISTEN=127.0.0.1:0\nMISIV_JMAP_LISTEN=127.0.0.1:0\nMISIV_ADMIN_LISTEN=" + adminAddr + "\nMISIV_IMAP_LISTEN=127.0.0.1:0\nMISIV_IMAP_TLS_LISTEN=\nMISIV_MANAGESIEVE_LISTEN=127.0.0.1:0\n"
 	if err := os.WriteFile(conf, []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}

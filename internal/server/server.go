@@ -36,12 +36,14 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/jmap"
 	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/managesieve"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/queueworker"
+	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -73,7 +75,9 @@ type Server struct {
 	outbox *outbox.Outbox
 	// direct is nil when the role delivery runs in another process.
 	direct *delivery.Direct
-	close  func() error
+	// sieve runs the Sieve scripts of the accounts, for smtp-in and delivery.
+	sieve *sievefilter.Filter
+	close func() error
 }
 
 // A role is a part of the server that can run in a process of its own, on another server.
@@ -94,6 +98,7 @@ var roles = []role{
 	{name: "submission", start: startSubmission, sends: true, listens: true},
 	{name: "jmap", start: startJMAP, listens: true},
 	{name: "imap", start: startIMAP, listens: true},
+	{name: "managesieve", start: startManageSieve, listens: true},
 	{name: "admin", start: startAdmin, listens: true},
 	{name: "queue", start: startQueue},
 	{name: "delivery", start: startDelivery, sends: true},
@@ -146,7 +151,7 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	options := smtpin.Options{
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler, Folder: s.folder,
 		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"), Outbox: s.outbox,
-		DNS:            net.DefaultResolver,
+		DNS: net.DefaultResolver, Sieve: s.sieveFilter(),
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
 	}
 	lists := blocklist.Lists{Refuse: s.config.Blocklists, Junk: s.config.JunkBlocklists, Domains: s.config.DomainBlocklists}
@@ -272,6 +277,27 @@ func startIMAP(s *Server) (func(context.Context) error, error) {
 		})
 }
 
+// sieveFilter gives the one that runs the Sieve scripts. The roles start one after the other.
+func (s *Server) sieveFilter() *sievefilter.Filter {
+	if s.sieve == nil {
+		s.sieve = &sievefilter.Filter{Store: s.Store, Hostname: s.config.Hostname, Log: s.log.With("part", "sieve")}
+	}
+	return s.sieve
+}
+
+func startManageSieve(s *Server) (func(context.Context) error, error) {
+	options := managesieve.Options{
+		Auth: s.auth(), Store: s.Store, Log: s.log.With("role", "managesieve"),
+		MaxConnections: s.config.IMAPMaxConnections, MaxConnectionsPerIP: s.config.IMAPMaxConnectionsPerIP,
+	}
+	return s.forPrograms("MISIV_MANAGESIEVE", s.config.ManageSieveListen, "",
+		func(ctx context.Context, listener net.Listener, _ bool, encryption *tls.Config) error {
+			options := options
+			options.TLS = encryption
+			return managesieve.Serve(ctx, listener, options)
+		})
+}
+
 // forPrograms listens on the two addresses of a protocol that mail programs log in with:
 // starttls, and encrypted from the start. setting is how the names of their settings begin.
 func (s *Server) forPrograms(setting, starttls, encrypted string,
@@ -290,8 +316,11 @@ func (s *Server) forPrograms(setting, starttls, encrypted string,
 			return err
 		}
 		if encryption == nil && (immediate || !loopback(listener)) {
-			return errors.Join(fmt.Errorf("%w on %s: set one of them, or leave %s_TLS_LISTEN empty and make %s_LISTEN an address of this machine only",
-				errNoTLS, address, setting, setting), listener.Close())
+			advice := fmt.Sprintf("leave %s_TLS_LISTEN empty and make %s_LISTEN an address of this machine only", setting, setting)
+			if encrypted == "" {
+				advice = fmt.Sprintf("make %s_LISTEN an address of this machine only, or empty", setting)
+			}
+			return errors.Join(fmt.Errorf("%w on %s: set one of them, or %s", errNoTLS, address, advice), listener.Close())
 		}
 		runs = append(runs, func(ctx context.Context) error { return serve(ctx, listener, immediate, encryption) })
 		return nil
@@ -337,6 +366,7 @@ func startDelivery(s *Server) (func(context.Context) error, error) {
 		return delivery.Run(ctx, delivery.Options{
 			Hostname: s.config.Hostname, Store: s.Store, Queue: s.queue, Connector: connector, OneDestination: connector.Relay != nil, Direct: s.direct,
 			Outbox: s.outbox, Spooler: s.spooler, Log: log, AtOnce: s.config.DeliveriesAtOnce, PerDestination: s.config.ConnectionsPerDestination,
+			Sieve: s.sieveFilter(),
 		})
 	}, nil
 }

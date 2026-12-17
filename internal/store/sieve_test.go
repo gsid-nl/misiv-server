@@ -7,8 +7,12 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"reflect"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/blob"
 )
 
 func TestSieveScripts(t *testing.T) {
@@ -94,5 +98,42 @@ func TestSieveScripts(t *testing.T) {
 	}
 	if _, err := f.SieveScript(f.ctx, f.account, second); !errors.Is(err, ErrNotFound) {
 		t.Errorf("destroyed: %v", err)
+	}
+}
+
+func TestSievePlaces(t *testing.T) {
+	f := newFixture(t)
+	grace := f.addAccount("grace@example.com", 0)
+	lists := must(f.AddMailbox(f.ctx, f.account, NewMailbox{Name: "Lists"}))
+	inbox := f.mailbox(f.account, RoleInbox)
+	to := must(f.Route(f.ctx, f.address("ada@example.com"), 0, false))
+	to.Add(must(f.Route(f.ctx, f.address("grace@example.com"), 0, false)))
+	key := blob.ID(sha256.Sum256([]byte("dup")))
+	to.Places = map[uint64]Placement{
+		f.account: {Keep: true, Mailboxes: []uint64{lists, 9999}, Flags: Seen, Keywords: []string{"$Work"}},
+		grace:     {Discard: true},
+	}
+	to.Actions = []SieveAction{{Account: grace, Action: []byte(`{"reject": "no"}`)}}
+	to.Seen = []SieveSeen{{Account: f.account, Hash: key, Until: f.clock.Add(time.Hour)}}
+	before := must(f.State(f.ctx, grace))
+	f.arrive(to, "Subject: x\r\n\r\nHello\r\n")
+	if got := f.describe(lists); !reflect.DeepEqual(got, map[uint32]string{1: "0001 $work"}) {
+		t.Errorf("lists %v", got)
+	}
+	if got := f.describe(inbox); !reflect.DeepEqual(got, map[uint32]string{1: "0001 $work"}) {
+		t.Errorf("inbox %v", got)
+	}
+	if after := must(f.State(f.ctx, grace)); after.ModSeq != before.ModSeq {
+		t.Error("grace got the message she discarded")
+	}
+	var actions int
+	if err := f.db.QueryRow("SELECT COUNT(*) FROM sieve_actions WHERE account_id = ?", grace).Scan(&actions); err != nil || actions != 1 {
+		t.Errorf("actions %d %v", actions, err)
+	}
+	if !must(f.SieveSeenBefore(f.ctx, f.account, key)) || must(f.SieveSeenBefore(f.ctx, grace, key)) {
+		t.Error("the duplicate key is not remembered")
+	}
+	if !must(f.FirstSieve(f.ctx, grace, key, f.clock.Add(time.Hour))) || must(f.FirstSieve(f.ctx, grace, key, f.clock.Add(time.Hour))) {
+		t.Error("FirstSieve")
 	}
 }

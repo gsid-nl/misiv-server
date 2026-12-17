@@ -17,6 +17,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -113,7 +114,7 @@ func Run(ctx context.Context, o Options) error {
 	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			_, err := s.RemoveOldOutgoing(ctx, time.Now().Add(-keepOutgoing))
-			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldTLSResults(ctx), s.RemoveOldAnswers(ctx), s.RemoveOldStats(ctx))
+			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldTLSResults(ctx), s.RemoveOldAnswers(ctx), s.RemoveOldSieveSeen(ctx), s.RemoveOldStats(ctx))
 		}, func(err error) {
 			log.Error("removing what is known of old outgoing mail failed", "error", err)
 		})
@@ -126,6 +127,13 @@ func Run(ctx context.Context, o Options) error {
 		return nil
 	})
 	if o.Outbox != nil {
+		jobs.Go(func() error {
+			a := sieveActions{s, o.Outbox, o.Spooler, &sievefilter.Filter{Store: s, Log: log}, log}
+			repeat(ctx, answerPause, time.Minute, func() error { return a.run(ctx) }, func(err error) {
+				log.Error("sending what a Sieve script wants sent failed", "error", err)
+			})
+			return nil
+		})
 		jobs.Go(func() error {
 			a := answerer{s, o.Outbox, o.Spooler, log}
 			repeat(ctx, answerPause, time.Minute, func() error { return a.run(ctx) }, func(err error) {

@@ -263,6 +263,7 @@ domain of the sender, or of the address that forwards it.
 | `logins.imap`, `logins.submission`, `logins.jmap` | logins with a right password. For JMAP it is when a client starts |
 | `logins.failed`, `logins.blocked` | logins with a wrong password, and of a network that tried too often. The same wrong password again counts once |
 | `imap.connections` | connections of mail programs over IMAP |
+| `managesieve.connections` | connections of mail programs that change Sieve filters |
 | `learned.spam`, `learned.ham` | messages that people put in Junk or took out of it, from which their filter learns |
 
 ## DKIM keys

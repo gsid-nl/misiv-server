@@ -373,6 +373,11 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if err != nil {
 		return &result, size, err
 	}
+	redirects, err := s.sieve(ctx, &route, role, incoming, stored, header, bodyStart, result, received, judged)
+	if err != nil {
+		return &result, size, err
+	}
+	forwards = append(forwards, redirects...)
 	if _, err := s.Folder.Put(queuedir.Envelope{Kind: queuedir.In, Route: &route, Role: role, Received: received, Forwards: forwards, Junk: judged}, stored); err != nil {
 		return &result, size, err
 	}

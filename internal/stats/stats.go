@@ -88,13 +88,15 @@ const (
 	DeliveryReports  = "delivery.reports"
 
 	// Logins are the logins with a password that are right, per protocol after it (logins.imap,
-	// logins.submission, logins.jmap); LoginsFailed those that are not, and LoginsBlocked those
+	// logins.submission, logins.jmap, logins.managesieve); LoginsFailed those that are not, and LoginsBlocked those
 	// of a network that tried too often.
 	Logins        = "logins"
 	LoginsFailed  = "logins.failed"
 	LoginsBlocked = "logins.blocked"
-	// IMAPConnections are the connections of mail programs over IMAP.
-	IMAPConnections = "imap.connections"
+	// IMAPConnections are the connections of mail programs over IMAP, and
+	// ManageSieveConnections those that change Sieve scripts.
+	IMAPConnections        = "imap.connections"
+	ManageSieveConnections = "managesieve.connections"
 
 	// LearnedSpam and LearnedHam are the messages that people put in Junk or took out of it, from
 	// which their own filter learns.

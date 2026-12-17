@@ -76,7 +76,10 @@ func (d *deliverer) toMailboxes(w *item) []outcome {
 }
 
 func (d *deliverer) localReply(w *item, err error) smtpout.Reply {
+	var refused *rejected
 	switch {
+	case errors.As(err, &refused):
+		return refused.reply()
 	case errors.Is(err, store.ErrNotFound):
 		return smtpout.Reply{Code: 550, Enhanced: "5.1.1", Text: "This address does not exist"}
 	case errors.Is(err, store.ErrOverQuota):
@@ -114,7 +117,13 @@ func (d *deliverer) deliverTo(route store.Route, w *item, notify store.Notify) e
 	}
 	// Somebody who logged in here sent it, or it is a report of this server: that is no spam.
 	route.Trusted = true
-	arrival, err := d.Store.Deliver(d.ctx, route, store.RoleInbox, spool, time.Now(), forwards)
+	now := time.Now()
+	redirects, err := d.sieve(&route, w, spool, now, notify)
+	if err != nil {
+		return err
+	}
+	forwards = append(forwards, redirects...)
+	arrival, err := d.Store.Deliver(d.ctx, route, store.RoleInbox, spool, now, forwards)
 	if len(arrival.Due) > 0 {
 		d.Outbox.Publish(arrival.Due)
 	}

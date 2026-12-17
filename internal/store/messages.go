@@ -335,12 +335,23 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 			}
 			return role
 		}
-		if len(accounts) > 1 {
-			if err := insertForAll(ctx, tx, accounts, roleOf, message, receivedAt); err != nil {
+		plain := accounts
+		if len(to.Places) > 0 {
+			plain = slices.DeleteFunc(slices.Clone(accounts), func(account uint64) bool { _, placed := to.Places[account]; return placed })
+			for _, account := range accounts {
+				if p, placed := to.Places[account]; placed && !p.Discard {
+					if err := placeFor(ctx, tx, account, p, message, receivedAt, roleOf(account)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if len(plain) > 1 {
+			if err := insertForAll(ctx, tx, plain, roleOf, message, receivedAt); err != nil {
 				return err
 			}
-		} else if len(accounts) == 1 {
-			account := accounts[0]
+		} else if len(plain) == 1 {
+			account := plain[0]
 			modseq, err := next(ctx, tx,
 				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ? AND removed_at IS NULL", message.ref.Size, account)
 			if err != nil {
@@ -358,10 +369,13 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 			}
 		}
 		if role == RoleInbox {
-			away := slices.DeleteFunc(slices.Clone(to.Away), func(account uint64) bool { return roleOf(account) != RoleInbox })
+			away := slices.DeleteFunc(slices.Clone(to.Away), func(account uint64) bool { return roleOf(account) != RoleInbox || to.Places[account].Discard })
 			if err := addMessagesWhileAway(ctx, tx, away, message.ref.ID); err != nil {
 				return err
 			}
+		}
+		if err := s.addSieved(ctx, tx, to, message.ref.ID); err != nil {
+			return err
 		}
 		for _, f := range forwards {
 			_, more, err := s.addOutgoingRows(ctx, tx, f, message.ref)

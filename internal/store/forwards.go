@@ -42,6 +42,11 @@ type Route struct {
 	// came to.
 	Sieve    []SieveRecipient `json:",omitempty"`
 	Forwards []Forward
+	// What the Sieve scripts of the accounts decided, see package sievefilter. Places are where
+	// it goes in the accounts whose script said so; the others get it as without a script.
+	Places  map[uint64]Placement `json:",omitempty"`
+	Actions []SieveAction        `json:",omitempty"`
+	Seen    []SieveSeen          `json:",omitempty"`
 	// Skipped says which destinations get nothing, and why. Others do get it. It does not go in
 	// the queue folder.
 	Skipped []error `json:"-"`

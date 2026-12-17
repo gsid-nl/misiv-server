@@ -98,7 +98,8 @@ journalctl -u misiv-server -u misiv-queue -n 20
 ```
 
 Open these ports in the firewall: 25 for mail from other servers, 465 and 587 for mail programs that
-send, 993 and 143 for reading, and 443 for JMAP and the certificate.
+send, 993 and 143 for reading, 4190 for mail programs that change filters (ManageSieve), and 443 for
+JMAP and the certificate.
 
 ## 6. The first domain
 

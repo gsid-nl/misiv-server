@@ -7,8 +7,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/db"
@@ -176,4 +179,195 @@ func (s *Store) ActivateSieveScript(ctx context.Context, account, id uint64) err
 		_, err = tx.ExecContext(ctx, "UPDATE accounts SET has_sieve = ? WHERE id = ?", id != 0, account)
 		return err
 	})
+}
+
+// Placement is where a message goes in an account, as its Sieve script decided.
+type Placement struct {
+	// Discard: it goes nowhere.
+	Discard bool `json:",omitempty"`
+	// Keep: it goes where it goes without a script, the inbox or Junk.
+	Keep bool `json:",omitempty"`
+	// Mailboxes are others it goes in. One that is not there any more is the inbox.
+	Mailboxes []uint64 `json:",omitempty"`
+	Flags     Flags    `json:",omitempty"`
+	Keywords  []string `json:",omitempty"`
+}
+
+// SieveAction is something a script wants sent about a message: the worker does it. Action is
+// for the worker alone.
+type SieveAction struct {
+	Account uint64
+	Action  json.RawMessage
+}
+
+// SieveSeen is a key that a script remembers for an account, by its hash, until a time.
+// Refresh: it starts again when it was there already.
+type SieveSeen struct {
+	Account uint64
+	Hash    blob.ID
+	Until   time.Time
+	Refresh bool `json:",omitempty"`
+}
+
+// SieveSeenBefore tells whether a script of an account remembers a key.
+func (s *Store) SieveSeenBefore(ctx context.Context, account uint64, hash blob.ID) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM sieve_seen WHERE account_id = ? AND hash = ? AND expires_at > ?", account, hash[:], s.now().UTC()).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// FirstSieve remembers a key for an account until a time, and tells whether it was not there
+// yet: a sender who had an answer while away does not get another one.
+func (s *Store) FirstSieve(ctx context.Context, account uint64, hash blob.ID, until time.Time) (bool, error) {
+	now := s.now().UTC()
+	result, err := s.exec(ctx, "INSERT INTO sieve_seen (account_id, hash, expires_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE expires_at = IF(expires_at <= ?, ?, expires_at)",
+		account, hash[:], until.UTC(), now, until.UTC())
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
+// ForgetSieve forgets a key, for an answer that could not be sent after FirstSieve.
+func (s *Store) ForgetSieve(ctx context.Context, account uint64, hash blob.ID) error {
+	_, err := s.exec(ctx, "DELETE FROM sieve_seen WHERE account_id = ? AND hash = ?", account, hash[:])
+	return err
+}
+
+// RemoveOldSieveSeen removes the keys that are not remembered any more.
+func (s *Store) RemoveOldSieveSeen(ctx context.Context) error {
+	_, err := s.exec(ctx, "DELETE FROM sieve_seen WHERE expires_at <= ?", s.now().UTC())
+	return err
+}
+
+// addSieved stores what the scripts want sent and remember, with a message.
+func (s *Store) addSieved(ctx context.Context, tx *sql.Tx, to Route, hash blob.ID) error {
+	now := s.now().UTC()
+	for _, a := range to.Actions {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO sieve_actions (account_id, blob_hash, action, created_at) VALUES (?, ?, ?, ?)",
+			a.Account, hash[:], string(a.Action), now); err != nil {
+			return err
+		}
+	}
+	for _, seen := range to.Seen {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sieve_seen (account_id, hash, expires_at) VALUES (?, ?, ?)
+			ON DUPLICATE KEY UPDATE expires_at = IF(? OR expires_at <= ?, VALUES(expires_at), expires_at)`,
+			seen.Account, seen.Hash[:], seen.Until.UTC(), seen.Refresh, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// placeFor adds a message to an account where its script wants it. role is the mailbox for Keep.
+func placeFor(ctx context.Context, tx *sql.Tx, account uint64, p Placement, m *incoming, receivedAt time.Time, role string) error {
+	modseq, err := next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ? AND removed_at IS NULL", m.ref.Size, account)
+	if err != nil {
+		return fmt.Errorf("account %d: %w", account, err)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id, COALESCE(role, '') FROM mailboxes WHERE account_id = ? AND (role IN (?, 'inbox') OR id IN ("+marks(len(p.Mailboxes)+1, "?")+"))",
+		append([]any{account, role, 0}, values(p.Mailboxes)...)...)
+	if err != nil {
+		return err
+	}
+	found := map[uint64]bool{}
+	var inbox, wanted uint64
+	if err := scanAll(rows, func() error {
+		var id uint64
+		var r string
+		err := rows.Scan(&id, &r)
+		found[id] = true
+		if r == RoleInbox {
+			inbox = id
+		}
+		if r == role {
+			wanted = id
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	if inbox == 0 {
+		return fmt.Errorf("account %d: mailbox %s: %w", account, RoleInbox, ErrNotFound)
+	}
+	if wanted == 0 {
+		wanted = inbox
+	}
+	var mailboxes []uint64
+	add := func(id uint64) {
+		if !slices.Contains(mailboxes, id) {
+			mailboxes = append(mailboxes, id)
+		}
+	}
+	if p.Keep {
+		add(wanted)
+	}
+	for _, id := range p.Mailboxes {
+		if found[id] {
+			add(id)
+		} else {
+			add(inbox)
+		}
+	}
+	if len(mailboxes) == 0 {
+		add(wanted)
+	}
+	keywords, err := joinKeywords(p.Keywords)
+	if err != nil {
+		keywords = ""
+	}
+	expression, args := threadExpression(account, m.refs)
+	var thread uint64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE("+expression+", ?)", append(args, modseq)...).Scan(&thread); err != nil {
+		return err
+	}
+	if _, _, err := insertMessage(ctx, tx, account, modseq, thread, m, receivedAt, p.Flags&allFlags, keywords, mailboxes); err != nil {
+		return fmt.Errorf("account %d: %w", account, err)
+	}
+	return nil
+}
+
+// SieveActionDue is something a script wants sent about a message, with the message.
+type SieveActionDue struct {
+	Account   uint64
+	Action    json.RawMessage
+	CreatedAt time.Time
+	Content   blob.File
+}
+
+// SieveActionOne gives one thing that a script wants sent to do, and tells whether there was
+// one. When do fails it stays for later.
+func (s *Store) SieveActionOne(ctx context.Context, do func(SieveActionDue) error) (worked bool, err error) {
+	// Not again after a deadlock: do was called.
+	err = s.try(ctx, func(tx *sql.Tx) error {
+		var id uint64
+		var a SieveActionDue
+		var hash []byte
+		var action string
+		err := tx.QueryRowContext(ctx, "SELECT id, account_id, blob_hash, action, created_at FROM sieve_actions ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").
+			Scan(&id, &a.Account, &hash, &action, &a.CreatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		worked, a.Action = true, json.RawMessage(action)
+		if a.Content, err = s.OpenKnownBlob(ctx, blob.ID(hash)); err == nil {
+			err = do(a)
+			err = errors.Join(err, a.Content.Close())
+		} else if errors.Is(err, blob.ErrNotFound) {
+			err = nil // it is gone: nothing to say about it
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM sieve_actions WHERE id = ?", id)
+		return err
+	})
+	return worked && err == nil, err
 }

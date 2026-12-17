@@ -82,7 +82,7 @@ for _ in $(seq 60); do curl -sf http://127.0.0.1:8093/healthz >/dev/null && brea
 curl -fsS http://127.0.0.1:8093/healthz
 issuer() { echo | openssl s_client -connect "127.0.0.1:$1" ${2:+-starttls $2} 2>/dev/null | sed -n 's/^issuer=.*CN *= *//p'; }
 for _ in $(seq 60); do [ -z "$(issuer 993)" ] || break; sleep 0.5; done
-for port in 993 465 443 "25 smtp" "143 imap"; do
+for port in 993 465 443 "25 smtp" "143 imap" "4190 sieve"; do
   # shellcheck disable=SC2086
   [[ $(issuer $port) == Pebble* ]] || { echo "no certificate of the authority on port $port" >&2; exit 1; }
 done

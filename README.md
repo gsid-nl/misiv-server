@@ -68,6 +68,7 @@ export MISIV_SMTP_LISTEN=127.0.0.1:2525
 export MISIV_JMAP_LISTEN=127.0.0.1:8080
 export MISIV_IMAP_LISTEN=127.0.0.1:1143
 export MISIV_IMAP_TLS_LISTEN=
+export MISIV_MANAGESIEVE_LISTEN=127.0.0.1:4190
 go run ./cmd/misiv-server domain:add example.com
 go run ./cmd/misiv-server account:add ada@example.com "Ada Lovelace"
 go run ./cmd/misiv-server serve
@@ -88,6 +89,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_SUBMISSION_TLS_LISTEN`, `MISIV_SUBMISSION_LISTEN` | `:465`, `:587` | where mail programs send, encrypted from the start and with STARTTLS. Empty turns one off. Both need the certificate below, except for 587 on an address of this machine only |
 | `MISIV_IMAP_TLS_LISTEN`, `MISIV_IMAP_LISTEN` | `:993`, `:143` | where mail programs read, in the same way |
 | `MISIV_IMAP_MAX_CONNECTIONS`, `MISIV_IMAP_MAX_CONNECTIONS_PER_IP` | `20000`, `500` | connections of IMAP at one time. A mail program keeps several open |
+| `MISIV_MANAGESIEVE_LISTEN` | `:4190` | where mail programs change Sieve filters (ManageSieve, with STARTTLS). Empty is not at all |
 | `MISIV_ACME` | | `letsencrypt`: the server gets and renews the certificate for its name by itself, and you agree to the terms of Let's Encrypt. Others have to reach `MISIV_JMAP_LISTEN` on port 443. Or the `https://` address of the directory of another authority that speaks ACME |
 | `MISIV_TLS_CERTIFICATE`, `MISIV_TLS_KEY` | | a certificate from somewhere else: files in PEM, read again when they change. Without any certificate mail comes in unencrypted, and nobody can log in over a network |
 | `MISIV_LESSORMQ_URL`, `MISIV_LESSORMQ_KEY` | | the LessorMQ server for outgoing mail, and the secret of a tenant there. Without them this server only receives mail |
@@ -104,7 +106,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_DOMAIN_BLOCKLISTS` | | blocklists with domains, such as `dbl.spamhaus.org` and `multi.surbl.org`: mail from a domain on one of them, or with a link to it, goes to Junk |
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
-| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `admin`, `queue`, `delivery`, `worker`). The services of the package set it themselves. `queue` must run on every machine that runs `smtp-in`, `submission`, `jmap` or `worker`: they share the queue folder in `MISIV_DATA_DIR` |
+| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `managesieve`, `admin`, `queue`, `delivery`, `worker`). The services of the package set it themselves. `queue` must run on every machine that runs `smtp-in`, `submission`, `jmap` or `worker`: they share the queue folder in `MISIV_DATA_DIR` |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 To send mail, the server also needs a [LessorMQ](https://github.com/gsid-nl/lessormq) server,
@@ -201,6 +203,16 @@ Somebody who is away can have an answer sent to who writes to them, from one dat
 (`VacationResponse` in JMAP). The same person gets it once in 7 days. A message gets no answer when
 it has none of the addresses of the account in To or Cc, is spam, or comes from a list, a program or
 somebody who uses the name of another, and an answer never gets an answer.
+
+Every account can filter its mail with Sieve (RFC 5228): it keeps scripts, and one of them runs for
+every message that comes in, also one sent from here. Mail programs change the scripts over
+ManageSieve (RFC 5804, port 4190) and JMAP clients with `SieveScript` (RFC 9661). The extensions are
+body, comparator-i;ascii-numeric, comparator-i;unicode-casemap, copy, date, duplicate, editheader,
+encoded-character, enotify (mailto), envelope, environment, ereject, fcc, fileinto, ihave,
+imap4flags, include, index, mailbox, mailboxid, regex, reject, relational, spamtest, spamtestplus,
+special-use, subaddress, vacation, vacation-seconds, variables and virustest. When the scripts of all
+recipients refuse a message, the sender hears it at once; otherwise a report goes to them later. An
+answer while away, or a report, never goes to the sender of spam.
 
 Spam is recognised while the sender is still on the line:
 

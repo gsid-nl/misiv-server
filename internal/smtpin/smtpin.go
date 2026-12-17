@@ -18,6 +18,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -57,7 +58,9 @@ type Options struct {
 	// Outbox takes what addresses here forward to other servers. It is nil on a server that
 	// does not send mail.
 	Outbox *outbox.Outbox
-	Log    *slog.Logger
+	// Sieve runs the Sieve scripts of the accounts; nil is never.
+	Sieve *sievefilter.Filter
+	Log   *slog.Logger
 	// MaxConnections and MaxConnectionsPerIP bound the connections at one time.
 	MaxConnections, MaxConnectionsPerIP int
 }

@@ -53,6 +53,9 @@ type Config struct {
 	// IMAPMaxConnections and IMAPMaxConnectionsPerIP bound the connections of IMAP at one time.
 	// A mail program keeps some open all day.
 	IMAPMaxConnections, IMAPMaxConnectionsPerIP int
+	// ManageSieveListen is where mail programs change Sieve scripts, with STARTTLS. Empty is
+	// not at all.
+	ManageSieveListen string
 	// RecipientsPerHour is how many recipients an account can send to in one hour; 0 is no
 	// limit.
 	RecipientsPerHour int
@@ -114,6 +117,7 @@ const (
 	imapTLSListen          = "MISIV_IMAP_TLS_LISTEN"
 	imapMaxConnections     = "MISIV_IMAP_MAX_CONNECTIONS"
 	imapMaxPerIP           = "MISIV_IMAP_MAX_CONNECTIONS_PER_IP"
+	manageSieveListen      = "MISIV_MANAGESIEVE_LISTEN"
 	recipientsPerHour      = "MISIV_RECIPIENTS_PER_HOUR"
 	sendmailAccount        = "MISIV_SENDMAIL_ACCOUNT"
 	lessorMQURL            = "MISIV_LESSORMQ_URL"
@@ -153,6 +157,7 @@ var defaults = map[string]string{
 	imapTLSListen:          ":993",
 	imapMaxConnections:     "20000",
 	imapMaxPerIP:           "500",
+	manageSieveListen:      ":4190",
 	recipientsPerHour:      "1000",
 	sendmailAccount:        "",
 	lessorMQURL:            "",
@@ -252,6 +257,7 @@ func parse(values map[string]string) (Config, error) {
 		SubmissionTLSListen: values[submissionTLSListen],
 		IMAPListen:          values[imapListen],
 		IMAPTLSListen:       values[imapTLSListen],
+		ManageSieveListen:   values[manageSieveListen],
 		LessorMQURL:         values[lessorMQURL],
 		LessorMQKey:         values[lessorMQKey],
 		Relay:               values[relay],

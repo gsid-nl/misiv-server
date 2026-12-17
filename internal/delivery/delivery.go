@@ -27,6 +27,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
+	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -91,7 +92,9 @@ type Options struct {
 	// Outbox takes what addresses here forward to other servers.
 	Outbox  *outbox.Outbox
 	Spooler *blob.Spooler
-	Log     *slog.Logger
+	// Sieve runs the Sieve scripts of the accounts here; nil is never.
+	Sieve *sievefilter.Filter
+	Log   *slog.Logger
 	// AtOnce is how many deliveries this server has in hand at most, and PerDestination how
 	// many connections it makes to one destination.
 	AtOnce, PerDestination int
