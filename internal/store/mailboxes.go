@@ -67,6 +67,8 @@ type NewMailbox struct {
 	// SortOrder and NotSubscribed are as in Mailbox.
 	SortOrder     uint32
 	NotSubscribed bool
+	// uidvalidity is the one of another mail server, see ImportMailbox.
+	uidvalidity uint32
 }
 
 var (
@@ -113,9 +115,12 @@ func (s *Store) addMailbox(ctx context.Context, tx *sql.Tx, account, modseq uint
 	// UIDVALIDITY it had; one higher when two are made within a second.
 	uidvalidity, err := next(ctx, tx,
 		"UPDATE accounts SET last_uidvalidity = LAST_INSERT_ID(GREATEST(last_uidvalidity + 1, ?)) WHERE id = ?",
-		s.now().Unix(), account)
+		max(s.now().Unix(), int64(m.uidvalidity)), account)
 	if err != nil {
 		return 0, err
+	}
+	if m.uidvalidity != 0 {
+		uidvalidity = uint64(m.uidvalidity)
 	}
 	id, err := insert(ctx, tx,
 		`INSERT INTO mailboxes (account_id, parent_id, name, role, uidvalidity, created_modseq, modseq, counts_modseq, sort_order, is_subscribed)

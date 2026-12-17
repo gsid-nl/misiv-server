@@ -23,6 +23,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/netserver"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/uidset"
+	"github.com/gsid-nl/misiv-server/internal/utf7"
 )
 
 const (
@@ -593,7 +594,7 @@ func (c *conn) nquote(out []byte, s string) []byte {
 // quoteName writes the name of a mailbox.
 func (c *conn) quoteName(out []byte, path string) []byte {
 	if !c.utf8 {
-		path = encodeUTF7(path)
+		path = utf7.Encode(path)
 	}
 	return c.quote(out, path)
 }

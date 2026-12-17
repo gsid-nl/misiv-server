@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gsid-nl/misiv-server/internal/uidset"
+	"github.com/gsid-nl/misiv-server/internal/utf7"
 )
 
 // answer is how a command ends when it does not work: NO, or BAD for one that is wrong. As an
@@ -324,7 +325,7 @@ func (p *parser) decodeName(name string) (decoded string, ok bool) {
 	if p.c.utf8 {
 		return name, true
 	}
-	decoded, ok = decodeUTF7(name)
+	decoded, ok = utf7.Decode(name)
 	if !ok || !utf8.ValidString(decoded) {
 		return name, false
 	}

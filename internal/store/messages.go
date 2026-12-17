@@ -55,6 +55,9 @@ type NewMessage struct {
 	ReceivedAt time.Time
 	Flags      Flags
 	Keywords   []string
+	// UID is the one it had on another mail server, in its only mailbox: at least the next one
+	// there. 0 is the next one.
+	UID uint32
 }
 
 // Added is a message that was added.
@@ -93,8 +96,8 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 		mailboxes := slices.Clone(m.Mailboxes)
 		slices.Sort(mailboxes)
 		mailboxes = slices.Compact(mailboxes)
-		if len(mailboxes) == 0 {
-			return nil, fmt.Errorf("a message without a mailbox: %w", ErrInvalid)
+		if len(mailboxes) == 0 || m.UID != 0 && len(mailboxes) != 1 {
+			return nil, fmt.Errorf("a message without a mailbox, or with a UID in more than one: %w", ErrInvalid)
 		}
 		var incoming *incoming
 		if m.Content != nil {
@@ -144,6 +147,11 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 			expression, args := threadExpression(account, m.refs)
 			if err := tx.QueryRowContext(ctx, "SELECT COALESCE("+expression+", ?)", append(args, modseq)...).Scan(&thread); err != nil {
 				return err
+			}
+			if want := messages[i].UID; want != 0 {
+				if err := takeUID(ctx, tx, account, m.mailboxes[0], want); err != nil {
+					return err
+				}
 			}
 			id, uid, err := insertMessage(ctx, tx, account, modseq, thread, m.incoming, messages[i].ReceivedAt, messages[i].Flags, m.keywords, m.mailboxes)
 			if err != nil {

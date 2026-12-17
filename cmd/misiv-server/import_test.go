@@ -1,0 +1,162 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testdb"
+)
+
+// writeFile makes a file and its folders.
+func writeFile(t *testing.T, name, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A maildir of Dovecot, imported, used there for a while, and imported again.
+func TestImportMaildir(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(testdb.New(t), disk, changes.NewHub())
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	account, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "ada", Domain: "example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := filepath.Join(dir, "Maildir")
+	message := func(n int) string {
+		return fmt.Sprintf("Subject: message %d\nMessage-ID: <%d@example.com>\n\nhello\n", n, n)
+	}
+	writeFile(t, filepath.Join(root, "dovecot-uidlist"), "3 V1700000000 N12 G3085f01b7f11094c501100008c4a11c1\n"+
+		"3 :1700000003.M3P3.host,S=10\n10 W40 :1700000010.M10P10.host:2,S\n11 :1700000011.M11P11.host\n")
+	writeFile(t, filepath.Join(root, "dovecot-keywords"), "0 $Label1\n")
+	writeFile(t, filepath.Join(root, "cur", "1700000003.M3P3.host,S=10:2,RSa"), message(3))
+	writeFile(t, filepath.Join(root, "cur", "1700000010.M10P10.host:2,S"), message(10))
+	writeFile(t, filepath.Join(root, "cur", "1700000011.M11P11.host:2,ST"), message(11))
+	writeFile(t, filepath.Join(root, "new", "1700000012.M12P12.host"), message(12))
+	writeFile(t, filepath.Join(root, ".Sent Messages", "dovecot-uidlist"), "3 V1600000000 N3\n2 :1600000002.M2P2.host\n")
+	writeFile(t, filepath.Join(root, ".Sent Messages", "cur", "1600000002.M2P2.host:2,S"), message(2))
+	writeFile(t, filepath.Join(root, ".Archive.2023", "dovecot-uidlist"), "3 V1500000000 N2\n1 :1500000001.M1P1.host\n")
+	writeFile(t, filepath.Join(root, ".Archive.2023", "cur", "1500000001.M1P1.host:2,S"), message(1))
+	writeFile(t, filepath.Join(root, ".Old", "cur", "1400000001.M1P1.host:2,F"), message(100))
+	writeFile(t, filepath.Join(root, "subscriptions"), "V\t2\nSent Messages\nArchive\t2023\n")
+
+	var out bytes.Buffer
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, &out); err != nil {
+		t.Fatal(err, out.String())
+	}
+	if !strings.Contains(out.String(), "INBOX: 3 added, 0 changed, 0 removed, 1 without a UID yet") {
+		t.Errorf("said: %s", out.String())
+	}
+	mailboxes, err := s.Mailboxes(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]store.Mailbox{}
+	for _, m := range mailboxes {
+		byName[m.Name] = m
+	}
+	if m := byName["Inbox"]; m.Role != store.RoleInbox || m.UIDValidity != 1700000000 || m.UIDNext != 12 {
+		t.Errorf("inbox: %+v", m)
+	}
+	// It is the Sent of Misiv now, with the name that mail programs know.
+	if m := byName["Sent Messages"]; m.Role != store.RoleSent || m.UIDValidity != 1600000000 || m.UIDNext != 3 || !m.IsSubscribed || m.Total != 1 {
+		t.Errorf("sent: %+v", m)
+	}
+	if _, ok := byName["Sent"]; ok {
+		t.Error("Sent is there as well")
+	}
+	if m := byName["2023"]; m.UIDValidity != 1500000000 || m.Parent != byName["Archive"].ID || !m.IsSubscribed || m.Total != 1 {
+		t.Errorf("archive/2023: %+v", m)
+	}
+	if m := byName["Old"]; m.IsSubscribed || m.Total != 1 || m.UIDNext != 2 {
+		t.Errorf("old: %+v", m)
+	}
+	inbox := func() map[uint32]store.MailboxMessage {
+		t.Helper()
+		got := map[uint32]store.MailboxMessage{}
+		for _, deleted := range []bool{false, true} {
+			list, err := s.MailboxMessages(ctx, account, byName["Inbox"].ID, store.AllUIDs, deleted, store.WithMessage, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range list {
+				got[m.UID] = m
+			}
+		}
+		return got
+	}
+	got := inbox()
+	if len(got) != 3 || got[3].Flags != store.Seen|store.Answered || !slices.Equal(got[3].Keywords, []string{"$label1"}) ||
+		got[10].Flags != store.Seen || !got[11].Deleted {
+		t.Errorf("inbox: %+v", got)
+	}
+	f, err := s.OpenMessage(ctx, account, got[3].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(f); err != nil || string(data) != strings.ReplaceAll(message(3), "\n", "\r\n") {
+		t.Errorf("message 3: %q, %v", data, err)
+	}
+	f.Close()
+
+	// Dovecot gave 12 its UID, 3 was read and flagged, 10 was expunged, 13 came in.
+	writeFile(t, filepath.Join(root, "dovecot-uidlist"), "3 V1700000000 N14 G3085f01b7f11094c501100008c4a11c1\n"+
+		"3 :1700000003.M3P3.host,S=10\n11 :1700000011.M11P11.host\n12 :1700000012.M12P12.host\n13 :1700000013.M13P13.host\n")
+	if err := os.Rename(filepath.Join(root, "cur", "1700000003.M3P3.host,S=10:2,RSa"), filepath.Join(root, "cur", "1700000003.M3P3.host,S=10:2,FRS")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "cur", "1700000010.M10P10.host:2,S")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "new", "1700000013.M13P13.host"), message(13))
+	out.Reset()
+	err = importMaildir(ctx, s, spooler, "ada@example.com", root, &out)
+	if err != nil || !strings.Contains(out.String(), "INBOX: 2 added, 1 changed, 1 removed\n") || !strings.Contains(out.String(), "Old: skipped: imported before") {
+		t.Errorf("again: %v: %s", err, out.String())
+	}
+	got = inbox()
+	if len(got) != 4 || got[3].Flags != store.Seen|store.Answered|store.Flagged || len(got[3].Keywords) != 0 || got[12].ID == 0 || got[13].ID == 0 {
+		t.Errorf("inbox again: %+v", got)
+	}
+	if _, ok := got[10]; ok {
+		t.Error("10 is still there")
+	}
+
+	// Mail came in here: the inbox is not the one of Dovecot any more.
+	writeFile(t, filepath.Join(root, "dovecot-uidlist"), "3 V1800000000 N2\n1 :1700000003.M3P3.host,S=10\n")
+	out.Reset()
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, &out); err == nil || !strings.Contains(out.String(), "INBOX: skipped") {
+		t.Errorf("another UIDVALIDITY: %v: %s", err, out.String())
+	}
+}

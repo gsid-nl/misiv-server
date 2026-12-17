@@ -12,24 +12,6 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/uidset"
 )
 
-func TestUTF7(t *testing.T) {
-	for name, want := range map[string]string{
-		"INBOX": "INBOX", "Ça va": "&AMc-a va", "R&D": "R&-D", "日本語": "&ZeVnLIqe-", "a/é/b": "a/&AOk-/b", "😀": "&2D3eAA-", "&é&": "&-&AOk-&-",
-	} {
-		if got := encodeUTF7(name); got != want {
-			t.Errorf("%q is %q, not %q", name, got, want)
-		}
-		if got, ok := decodeUTF7(want); !ok || got != name {
-			t.Errorf("%q is %q, not %q", want, got, name)
-		}
-	}
-	for _, wrong := range []string{"&", "&AOk", "&A-", "&AOkA-", "&2D0-", "&A?A-"} {
-		if got, ok := decodeUTF7(wrong); ok {
-			t.Errorf("%q is %q", wrong, got)
-		}
-	}
-}
-
 func TestMatches(t *testing.T) {
 	for _, test := range []struct {
 		pattern, name string

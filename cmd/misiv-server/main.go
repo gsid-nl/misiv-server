@@ -27,6 +27,7 @@
 //	misiv-server [--config FILE] key:remove NAME            make a key useless
 //	misiv-server [--config FILE] key:list                   show the names of the keys
 //	misiv-server [--config FILE] stats [DOMAIN]             show what the server did
+//	misiv-server [--config FILE] import:maildir ADDRESS DIR copy the mail of a maildir into an account
 //	misiv-server version
 //
 // Under the name sendmail it is the command that programs on the machine send mail with.
@@ -54,6 +55,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/admin"
+	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/password"
@@ -93,6 +95,9 @@ const usage = `misiv-server [--config FILE] COMMAND
   key:list                    show the names of the keys, and when they were used
   stats [DOMAIN]              show how much mail came in, was sent, delivered, refused or bounced, and how much
                               was spam: today, in the last 7 days and in the last 30, for all domains or for one
+  import:maildir ADDRESS DIR  copy the mail in the maildir DIR of another mail server (Dovecot, Courier) into the
+                              account of ADDRESS, with its folders, flags and UIDs. Again: what is new, changed or
+                              gone there since. Not any more once the account gets mail here
   version
 `
 
@@ -132,7 +137,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1},
+		"stats": {0, 1}, "import:maildir": {2, 2},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -246,6 +251,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			domain = args[0]
 		}
 		return showStats(ctx, s.Store, domain, out)
+	case "import:maildir":
+		spooler, err := blob.NewSpooler(filepath.Join(c.DataDir, "spool"))
+		if err != nil {
+			return err
+		}
+		return importMaildir(ctx, s.Store, spooler, args[0], args[1], out)
 	}
 	return nil // migrate: Open did it
 }

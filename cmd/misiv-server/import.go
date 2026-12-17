@@ -1,0 +1,378 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/maildir"
+	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/uidset"
+)
+
+// roleNames are the names that the folders with a role have in other mail servers and mail
+// programs. When there are two, the one that comes first here gets the role.
+var roleNames = []struct {
+	role  string
+	names []string
+}{
+	{store.RoleDrafts, []string{"Drafts", "Concepten", "Entwürfe", "Brouillons"}},
+	{store.RoleSent, []string{"Sent", "Sent Messages", "Sent Items", "Sent Mail", "Verzonden", "Verzonden items", "Gesendet", "Envoyés"}},
+	{store.RoleArchive, []string{"Archive", "Archives", "Archief", "Archiv"}},
+	{store.RoleJunk, []string{"Junk", "Spam", "Junk E-mail", "Junk Mail", "Ongewenste e-mail", "Ongewenst"}},
+	{store.RoleTrash, []string{"Trash", "Deleted Messages", "Deleted Items", "Prullenbak", "Verwijderde items", "Papierkorb", "Corbeille"}},
+}
+
+// roles gives the folders at the top level that get a role, by their names.
+func roles(folders []maildir.Folder) map[string]string {
+	given := map[string]string{"INBOX": store.RoleInbox}
+	for _, r := range roleNames {
+	names:
+		for _, name := range r.names {
+			for _, f := range folders {
+				if len(f.Path) == 1 && strings.EqualFold(f.Path[0], name) {
+					given[f.Path[0]] = r.role
+					break names
+				}
+			}
+		}
+	}
+	return given
+}
+
+// importBatch is how many messages go in at once at most.
+const importBatch = 100
+
+// importer copies the mail of a maildir into an account.
+type importer struct {
+	store   *store.Store
+	spooler *blob.Spooler
+	account uint64
+	out     io.Writer
+}
+
+// importMaildir copies the folders and messages of a maildir into an account. Run again, it adds
+// what is new there, changes the flags that changed and removes what is gone, until the account
+// is used here: see the usage of import:maildir.
+func importMaildir(ctx context.Context, s *store.Store, spooler *blob.Spooler, addr, dir string, out io.Writer) error {
+	a, err := address.Parse(addr)
+	if err != nil {
+		return err
+	}
+	account, err := s.FindAccount(ctx, a)
+	if err != nil {
+		return fmt.Errorf("account %s: %w", a, err)
+	}
+	folders, err := maildir.Folders(dir)
+	if err != nil {
+		return err
+	}
+	im := importer{store: s, spooler: spooler, account: account, out: out}
+	given := roles(folders)
+	mailboxes := map[string]uint64{}
+	var failed []string
+	for _, f := range folders {
+		parent, err := im.parent(ctx, f.Path, mailboxes)
+		if err != nil {
+			return fmt.Errorf("%s: %w", f.Name(), err)
+		}
+		role := ""
+		if len(f.Path) == 1 {
+			role = given[f.Path[0]]
+		}
+		uidvalidity := f.UIDValidity
+		if uidvalidity == 0 {
+			// Neither Dovecot nor Courier had it: once, with new UIDs.
+			uidvalidity = uint32(time.Now().Unix())
+		}
+		name := f.Path[len(f.Path)-1]
+		if role == store.RoleInbox {
+			name = "Inbox"
+		}
+		mailbox, uidnext, err := s.ImportMailbox(ctx, account, store.ImportedMailbox{Parent: parent, Name: name, Role: role,
+			UIDValidity: uidvalidity, Subscribed: f.Subscribed})
+		if f.UIDValidity == 0 && (errors.Is(err, store.ErrUIDValidity) || err == nil && uidnext > 1) {
+			fmt.Fprintf(out, "%s: skipped: imported before, and without the UIDs of Dovecot or Courier it is not known what is new\n", f.Name())
+			continue
+		}
+		if errors.Is(err, store.ErrUIDValidity) {
+			fmt.Fprintf(out, "%s: skipped: %v. Did the account get mail here, or Dovecot start the folder again?\n", f.Name(), err)
+			failed = append(failed, f.Name())
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", f.Name(), err)
+		}
+		mailboxes[strings.Join(f.Path, "/")] = mailbox
+		if err := im.folder(ctx, f, mailbox, uidnext); err != nil {
+			return fmt.Errorf("%s: %w", f.Name(), err)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%d folders were skipped: %s", len(failed), strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+// parent gives the mailbox that a folder goes in, and makes the ones that are not there: Dovecot
+// can have a folder in another that does not exist itself.
+func (im *importer) parent(ctx context.Context, path []string, mailboxes map[string]uint64) (uint64, error) {
+	var parent uint64
+	for i := 1; i < len(path); i++ {
+		key := strings.Join(path[:i], "/")
+		if id, ok := mailboxes[key]; ok {
+			parent = id
+			continue
+		}
+		id, err := im.store.MailboxByName(ctx, im.account, parent, path[i-1])
+		if errors.Is(err, store.ErrNotFound) {
+			id, err = im.store.AddMailbox(ctx, im.account, store.NewMailbox{Parent: parent, Name: path[i-1]})
+		}
+		if err != nil {
+			return 0, err
+		}
+		mailboxes[key], parent = id, id
+	}
+	return parent, nil
+}
+
+// state is what a message has besides its bytes.
+type state struct {
+	flags    store.Flags
+	keywords string
+	deleted  bool
+}
+
+func stateOf(m maildir.Message) state {
+	var s state
+	var keywords []string
+	for letter, flag := range map[byte]store.Flags{'S': store.Seen, 'R': store.Answered, 'F': store.Flagged, 'D': store.Draft} {
+		if m.Has(letter) {
+			s.flags |= flag
+		}
+	}
+	if m.Has('P') {
+		keywords = append(keywords, "$forwarded")
+	}
+	for _, k := range m.Keywords {
+		if validKeyword(k) {
+			keywords = append(keywords, strings.ToLower(k))
+		}
+	}
+	slices.Sort(keywords)
+	s.keywords = strings.Join(slices.Compact(keywords), " ")
+	// The store keeps at most 1024 characters of them.
+	for len(s.keywords) > 1000 {
+		s.keywords = s.keywords[:strings.LastIndexByte(s.keywords, ' ')]
+	}
+	s.deleted = m.Has('T')
+	return s
+}
+
+// validKeyword tells whether IMAP can have a keyword.
+func validKeyword(k string) bool {
+	return k != "" && !strings.ContainsFunc(k, func(r rune) bool { return r <= ' ' || r > '~' || strings.ContainsRune(`(){]%*"\`, r) })
+}
+
+func (s state) words() []string {
+	if s.keywords == "" {
+		return nil
+	}
+	return strings.Split(s.keywords, " ")
+}
+
+// folder copies the messages of a folder.
+func (im *importer) folder(ctx context.Context, f maildir.Folder, mailbox uint64, uidnext uint32) error {
+	messages, err := f.Messages()
+	if err != nil {
+		return err
+	}
+	have, err := im.messages(ctx, mailbox)
+	if err != nil {
+		return err
+	}
+	var (
+		adding         []maildir.Message
+		changes        = map[state]uidset.Set{}
+		there          uidset.Set
+		waiting, added int
+	)
+	for _, m := range messages {
+		switch {
+		case m.UID == 0 && f.UIDValidity != 0:
+			waiting++
+		case m.UID == 0 || m.UID >= uidnext:
+			adding = append(adding, m)
+		default:
+			there.Add(m.UID)
+			if old, ok := have[m.UID]; ok {
+				if now := stateOf(m); now != old {
+					set := changes[now]
+					set.Add(m.UID)
+					changes[now] = set
+				}
+			}
+		}
+	}
+	for len(adding) > 0 {
+		took, n, err := im.add(ctx, mailbox, adding[:min(len(adding), importBatch)])
+		if err != nil {
+			return err
+		}
+		added += n
+		adding = adding[took:]
+	}
+	changed := 0
+	for s, uids := range changes {
+		if _, err := im.store.ChangeMailboxFlags(ctx, im.account, mailbox, uids,
+			store.MailboxFlags{FlagChange: store.FlagChange{Add: s.flags, AddKeywords: s.words()}, Replace: true, AddDeleted: s.deleted}); err != nil {
+			return err
+		}
+		changed += uids.Len()
+	}
+	// What is gone there since an import before, as long as Dovecot gave out its UIDs.
+	var gone uidset.Set
+	for uid := range have {
+		if f.UIDValidity != 0 && uid < f.UIDNext && !there.Has(uid) {
+			gone.Add(uid)
+		}
+	}
+	if len(gone) > 0 {
+		if _, err := im.store.ChangeMailboxFlags(ctx, im.account, mailbox, gone, store.MailboxFlags{AddDeleted: true}); err != nil {
+			return err
+		}
+		if _, _, err := im.store.Expunge(ctx, im.account, mailbox, gone); err != nil {
+			return err
+		}
+	}
+	if f.UIDNext > 0 {
+		if err := im.store.RaiseUIDNext(ctx, im.account, mailbox, f.UIDNext); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(im.out, "%s: %d added, %d changed, %d removed", f.Name(), added, changed, gone.Len())
+	if waiting > 0 {
+		fmt.Fprintf(im.out, ", %d without a UID yet (open the folder in Dovecot, such as with doveadm mailbox status, and import again)", waiting)
+	}
+	fmt.Fprintln(im.out)
+	return nil
+}
+
+// messages gives the state of every message that a mailbox has, by UID.
+func (im *importer) messages(ctx context.Context, mailbox uint64) (map[uint32]state, error) {
+	have := map[uint32]state{}
+	for _, deleted := range []bool{false, true} {
+		from := uint32(1)
+		for {
+			list, err := im.store.MailboxMessages(ctx, im.account, mailbox, uidset.Set{{First: from, Last: ^uint32(0)}}, deleted, store.FlagsOnly, 10_000)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range list {
+				have[m.UID] = state{flags: m.Flags, keywords: strings.Join(m.Keywords, " "), deleted: deleted}
+				from = m.UID + 1
+			}
+			if len(list) < 10_000 {
+				break
+			}
+		}
+	}
+	return have, nil
+}
+
+// importLimit is how large a message can be: the other server took it in.
+const importLimit = 2 << 30
+
+// add adds the first messages of a list, up to 64 MB of them. It tells how many of the list
+// it took, and how many of those it added: a file can be gone meanwhile.
+func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Message) (took, added int, err error) {
+	var (
+		batch   []store.NewMessage
+		deleted []int
+		size    int64
+	)
+	defer func() {
+		for _, m := range batch {
+			m.Content.Close()
+		}
+	}()
+	for _, m := range list {
+		if len(batch) > 0 && size+m.Size > 64<<20 {
+			break
+		}
+		took++
+		content := im.spooler.New(importLimit)
+		file := m.File
+		if err := content.Fill(m.Size, func(w io.Writer) error { return copyCRLF(w, file) }); err != nil {
+			content.Close()
+			if errors.Is(err, os.ErrNotExist) {
+				// Moved or removed while this ran: the next import sees where it went.
+				fmt.Fprintf(im.out, "%s is gone\n", file)
+				continue
+			}
+			return 0, 0, fmt.Errorf("%s: %w", file, err)
+		}
+		s := stateOf(m)
+		if s.deleted {
+			deleted = append(deleted, len(batch))
+		}
+		batch = append(batch, store.NewMessage{Content: content, Mailboxes: []uint64{mailbox}, ReceivedAt: m.Received,
+			Flags: s.flags, Keywords: s.words(), UID: m.UID})
+		size += m.Size
+	}
+	if len(batch) == 0 {
+		return took, 0, nil
+	}
+	done, err := im.store.AddMessages(ctx, im.account, batch)
+	if err != nil {
+		return 0, 0, err
+	}
+	// Trashed and not expunged yet: \Deleted, which AddMessages does not give.
+	var uids uidset.Set
+	for _, i := range deleted {
+		uids.Add(done[i].UID)
+	}
+	if len(uids) > 0 {
+		if _, err := im.store.ChangeMailboxFlags(ctx, im.account, mailbox, uids, store.MailboxFlags{AddDeleted: true}); err != nil {
+			return 0, 0, err
+		}
+	}
+	return took, len(done), nil
+}
+
+// copyCRLF copies a file with every line ending in CRLF, as IMAP gives it: a maildir has LF.
+func copyCRLF(w io.Writer, name string) error {
+	f, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64<<10)
+	out := bufio.NewWriterSize(w, 64<<10)
+	last := byte(0)
+	for {
+		b, err := r.ReadByte()
+		if errors.Is(err, io.EOF) {
+			return out.Flush()
+		}
+		if err != nil {
+			return err
+		}
+		if b == '\n' && last != '\r' {
+			out.WriteByte('\r')
+		}
+		out.WriteByte(b)
+		last = b
+	}
+}
