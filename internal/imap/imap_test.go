@@ -26,6 +26,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
@@ -252,6 +253,7 @@ func (c *client) expect(command string, want ...string) {
 
 func TestLogin(t *testing.T) {
 	f := newFixture(t, nil)
+	stats.Take()
 	conn, err := net.Dial("tcp", f.starttls)
 	if err != nil {
 		t.Fatal(err)
@@ -312,6 +314,13 @@ func TestLogin(t *testing.T) {
 	}
 	c.send("a LOGIN ada@example.com wrong\r\n")
 	c.read("* BYE [AUTHENTICATIONFAILED]")
+	got := map[string]int64{}
+	for _, st := range stats.Take() {
+		got[st.Name+"/"+st.Domain] = st.Count
+	}
+	if got["logins.imap/example.com"] != 4 || got["imap.connections/"] != 6 || got["logins.failed/example.com"] != 2 {
+		t.Errorf("counted %v", got)
+	}
 }
 
 func TestMailboxes(t *testing.T) {

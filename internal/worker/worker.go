@@ -17,6 +17,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -100,7 +101,7 @@ func Run(ctx context.Context, o Options) error {
 	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			_, err := s.RemoveOldOutgoing(ctx, time.Now().Add(-keepOutgoing))
-			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldTLSResults(ctx), s.RemoveOldAnswers(ctx))
+			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldTLSResults(ctx), s.RemoveOldAnswers(ctx), s.RemoveOldStats(ctx))
 		}, func(err error) {
 			log.Error("removing what is known of old outgoing mail failed", "error", err)
 		})
@@ -142,7 +143,14 @@ func Run(ctx context.Context, o Options) error {
 	jobs.Go(func() error {
 		repeat(ctx, learnPause, time.Minute, func() error {
 			for {
-				if learned, err := s.Learn(ctx, other != nil); err != nil || !learned {
+				learned, err := s.Learn(ctx, other != nil)
+				switch learned {
+				case store.LearnedSpam:
+					stats.Count(stats.LearnedSpam)
+				case store.LearnedHam:
+					stats.Count(stats.LearnedHam)
+				}
+				if err != nil || learned == store.LearnedNothing {
 					return err
 				}
 			}

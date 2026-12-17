@@ -119,6 +119,11 @@ panel can use with a key:
 go run ./cmd/misiv-server key:add panel
 ```
 
+The server counts what it does: mail that comes in, is sent, delivered, refused or bounced, what is
+spam and what is not, and who logs in, for all domains and for each of them. `misiv-server stats
+[DOMAIN]` shows today, the last 7 days and the last 30; the API gives every day of 400 days and every
+minute of 14 (see [Statistics](docs/admin-api.md#statistics)).
+
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:
 the server counts on a file being there after a power failure once it is synced.
 

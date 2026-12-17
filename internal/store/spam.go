@@ -127,13 +127,26 @@ func (l lesson) done(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-// Learn has the filter of an account learn from one message that was moved, and tells whether
-// there was one. With tell the lesson stays, for TellLesson.
-func (s *Store) Learn(ctx context.Context, tell bool) (learned bool, err error) {
+// Learned tells what Learn learned from.
+type Learned int
+
+const (
+	// LearnedNothing: there was nothing to learn from.
+	LearnedNothing Learned = iota
+	// LearnedSpam and LearnedHam: somebody put a message in Junk, or took it out.
+	LearnedSpam
+	LearnedHam
+	// LearnedExample: a message of somebody else, for the filter of everybody.
+	LearnedExample
+)
+
+// Learn has the filter of an account learn from one message that was moved, and tells from what.
+// With tell the lesson stays, for TellLesson.
+func (s *Store) Learn(ctx context.Context, tell bool) (learned Learned, err error) {
 	var l lesson
 	var total bayes.Counts
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		learned = false
+		learned = LearnedNothing
 		l, err = nextLesson(ctx, tx, false)
 		if errors.Is(err, ErrNotFound) {
 			return nil
@@ -141,7 +154,14 @@ func (s *Store) Learn(ctx context.Context, tell bool) (learned bool, err error) 
 		if err != nil {
 			return err
 		}
-		learned = true
+		switch {
+		case l.example:
+			learned = LearnedExample
+		case l.spam:
+			learned = LearnedSpam
+		default:
+			learned = LearnedHam
+		}
 		if total, err = s.learn(ctx, tx, &l); err != nil {
 			return fmt.Errorf("message %s: %w", l.hash, err)
 		}
@@ -151,22 +171,22 @@ func (s *Store) Learn(ctx context.Context, tell bool) (learned bool, err error) 
 		}
 		return l.done(ctx, tx)
 	})
-	if err != nil || !learned {
-		return false, err
+	if err != nil || learned == LearnedNothing {
+		return LearnedNothing, err
 	}
 	if l.crash != nil {
-		return true, fmt.Errorf("the filter skips message %s: %w", l.hash, l.crash)
+		return learned, fmt.Errorf("the filter skips message %s: %w", l.hash, l.crash)
 	}
 	// Not in the transaction, because this waits for whoever changes the account.
 	if total.Enough() {
 		if _, err := s.exec(ctx, "UPDATE accounts SET filters_spam = 1 WHERE id = ? AND filters_spam = 0", l.account); err != nil {
-			return true, err
+			return learned, err
 		}
 	}
 	if l.example {
-		return true, nil
+		return learned, nil
 	}
-	return true, s.addExamples(ctx, l.account, total)
+	return learned, s.addExamples(ctx, l.account, total)
 }
 
 // learn has the filter of an account learn from a message, and the one of everybody. It gives the

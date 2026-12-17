@@ -24,6 +24,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
@@ -57,6 +58,7 @@ type fixture struct {
 
 func newFixture(t *testing.T, change func(*Options)) *fixture {
 	t.Helper()
+	stats.Take()
 	dir, ctx := t.TempDir(), context.Background()
 	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
 	if err != nil {
@@ -225,6 +227,10 @@ func TestReceive(t *testing.T) {
 		t.Errorf("got %q", list)
 	}
 	c.do("QUIT", "221")
+	expectCounted(t, map[string]int64{
+		"in.connections": 1, "in.messages": 2, "in.messages/example.com": 2, "in.recipients": 4, "in.recipients/example.com": 4,
+		"in.encrypted": 1, "in.ham": 2, "in.spam": 0, "in.spf.pass": 2, "in.dkim.none": 2, "in.dmarc.pass/example.com": 2, "in.arc.none": 2,
+	})
 }
 
 func TestRefuseRecipient(t *testing.T) {
@@ -247,6 +253,10 @@ func TestRefuseRecipient(t *testing.T) {
 	if _, err := c.ReadLine(); !errors.Is(err, io.EOF) {
 		t.Errorf("the connection is not closed: %v", err)
 	}
+	expectCounted(t, map[string]int64{
+		"in.recipient_refused": maxRefused + 1, "in.recipient_refused.relay": 2, "in.recipient_refused.unknown/example.com": maxRefused - 2,
+		"in.recipient_refused.full/example.com": 1, "in.messages": 0,
+	})
 }
 
 func TestRefuseMessage(t *testing.T) {
@@ -266,6 +276,9 @@ func TestRefuseMessage(t *testing.T) {
 	if n := len(f.messages(f.ada, store.RoleInbox)); n != 1 {
 		t.Errorf("%d messages", n)
 	}
+	expectCounted(t, map[string]int64{
+		"in.refused/example.com": 5, "in.refused.malformed": 3, "in.refused.loop": 1, "in.refused.size": 1, "in.messages": 1,
+	})
 }
 
 func TestDMARC(t *testing.T) {
@@ -283,6 +296,32 @@ func TestDMARC(t *testing.T) {
 	}
 	if in, junk := f.messages(f.ada, store.RoleInbox), f.messages(f.ada, store.RoleJunk); len(in) != 0 || len(junk) != 1 {
 		t.Errorf("%d in the inbox, %d in junk", len(in), len(junk))
+	}
+	expectCounted(t, map[string]int64{
+		"in.refused.dmarc/example.com": 1, "in.deferred.dmarc": 1, "in.spam.dmarc/example.com": 1, "in.spam": 1, "in.ham": 0, "in.dmarc.fail": 2,
+	})
+}
+
+// counted gives what was counted since the last time, as name/domain.
+func counted() map[string]int64 {
+	m := map[string]int64{}
+	for _, st := range stats.Take() {
+		k := st.Name
+		if st.Domain != "" {
+			k += "/" + st.Domain
+		}
+		m[k] = st.Count
+	}
+	return m
+}
+
+func expectCounted(t *testing.T, want map[string]int64) {
+	t.Helper()
+	got := counted()
+	for k, n := range want {
+		if got[k] != n {
+			t.Errorf("%s: %d counted, expected %d", k, got[k], n)
+		}
 	}
 }
 

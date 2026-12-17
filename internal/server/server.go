@@ -41,6 +41,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/submission"
 	"github.com/gsid-nl/misiv-server/internal/systemd"
@@ -493,6 +494,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return serveHTTP(ctx, listener, nil, s.handler(), log) })
 	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers) })
+	group.Go(func() error { stats.Run(ctx, s.Store, log); return nil })
 	if s.issuer != nil {
 		group.Go(func() error { return s.issuer.Run(ctx) })
 	}
@@ -509,6 +511,10 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 		log.Error("telling systemd that the server started failed", "error", err)
 	}
 	err = group.Wait()
+	// What the last minute brought.
+	written, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	stats.Write(written, s.Store, log)
+	cancel()
 	log.Info("stopped")
 	return err
 }

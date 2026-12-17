@@ -23,6 +23,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/netserver"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -86,6 +87,7 @@ func (s *server) serve(ctx context.Context, listener net.Listener) error {
 			if tcp, ok := raw.(*net.TCPConn); ok {
 				tcp.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: keepAlive, Interval: 30 * time.Second, Count: 5})
 			}
+			stats.Count(stats.IMAPConnections)
 			return &conn{server: s, raw: raw, conn: raw, ip: ip}
 		},
 	}

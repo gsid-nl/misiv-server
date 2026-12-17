@@ -20,6 +20,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -114,8 +115,10 @@ func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, re
 	if err != nil {
 		// Mail has to come in, also when the filter is away.
 		s.log.Warn("the spam filter gives no answer, so this message goes on without it", "id", id, "error", err)
+		stats.Count(stats.InFilterFailed, statsDomains(s.recipients)...)
 		return nil
 	}
+	stats.Count(stats.InScanned, statsDomains(s.recipients)...)
 	s.verdict = verdict.Reason
 	say := func(answer *smtpserver.Answer) error {
 		if verdict.Answer == "" {
@@ -127,8 +130,10 @@ func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, re
 	}
 	switch verdict.Action {
 	case filter.Reject:
+		s.spam = true
 		return say(errSpam)
 	case filter.Defer:
+		s.spam = true
 		return say(errSpamLater)
 	case filter.Junk:
 		s.junk = append(s.junk, "filter")
@@ -191,6 +196,16 @@ func (s *session) junkFor(junk map[uint64]float64) []string {
 			}
 		}
 		list = append(list, fmt.Sprintf("%s (%.3f)", to, junk[account]))
+		stats.Count(stats.InOwnSpam, stats.DomainOf(to))
 	}
 	return list
+}
+
+// statsDomains gives the domains of the recipients, for the statistics.
+func statsDomains(list []recipient) []string {
+	domains := make([]string, len(list))
+	for i, r := range list {
+		domains[i] = stats.DomainOf(r.address)
+	}
+	return domains
 }

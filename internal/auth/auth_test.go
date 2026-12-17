@@ -17,6 +17,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -42,6 +43,7 @@ func TestLogin(t *testing.T) {
 	ada := add("ada", password.Hash("correct horse"))
 	add("none", "")
 	a := New(s, slog.New(slog.DiscardHandler))
+	stats.Take()
 	now := time.Now()
 	a.now = func() time.Time { return now }
 	home, elsewhere := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")
@@ -94,4 +96,23 @@ func TestLogin(t *testing.T) {
 	if len(a.older)+len(a.answers) > 2 {
 		t.Errorf("%d answers are kept", len(a.older)+len(a.answers))
 	}
+	got := counted()
+	for name, want := range map[string]int64{"logins.failed": maxFailures + 4, "logins.failed/example.com": maxFailures + 3, "logins.blocked/example.com": 1} {
+		if got[name] != want {
+			t.Errorf("%s: %d counted, expected %d", name, got[name], want)
+		}
+	}
+}
+
+// counted gives what was counted since the last time, as name/domain.
+func counted() map[string]int64 {
+	m := map[string]int64{}
+	for _, st := range stats.Take() {
+		k := st.Name
+		if st.Domain != "" {
+			k += "/" + st.Domain
+		}
+		m[k] = st.Count
+	}
+	return m
 }

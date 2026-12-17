@@ -19,6 +19,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -125,6 +126,7 @@ func (a *answerer) answer(ctx context.Context, m store.MessageWhileAway) error {
 		return errors.Join(err, a.store.ForgetAnswer(context.WithoutCancel(ctx), m.Account, to.String()))
 	}
 	a.log.Info("answered for somebody who is away", "account", m.Account, "to", to.String())
+	stats.Count(stats.OutVacation, stats.DomainOf(from))
 	return nil
 }
 

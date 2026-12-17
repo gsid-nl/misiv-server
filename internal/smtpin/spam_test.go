@@ -204,6 +204,10 @@ func TestOtherFilter(t *testing.T) {
 	if in, junk := f.messages(f.ada, store.RoleInbox), f.messages(f.ada, store.RoleJunk); len(in) != 2 || len(junk) != 1 {
 		t.Errorf("%d in the inbox, %d in junk", len(in), len(junk))
 	}
+	expectCounted(t, map[string]int64{
+		"in.scanned/example.com": 5, "in.filter_failed": 1, "in.messages": 3, "in.spam.filter/example.com": 1, "in.ham": 2,
+		"in.deferred.spam": 2, "in.refused.spam/example.com": 1,
+	})
 	if h := asked.Header; content != hello || h.Get("Ip") != "127.0.0.1" || h.Get("Hostname") != "unknown" || h.Get("Helo") != "mail.example.org" ||
 		h.Get("From") != "ada@example.org" || !slices.Equal(h.Values("Rcpt"), []string{"ada@example.com"}) || !strings.HasPrefix(h.Get("Authentication-Results"), "mx.example.com; spf=none") {
 		t.Errorf("it was asked %v %q", h, content)

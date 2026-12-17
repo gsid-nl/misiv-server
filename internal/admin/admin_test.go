@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -415,4 +416,40 @@ func TestOpenPGP(t *testing.T) {
 	if _, records := f.do("GET", "/v1/domains/example.com/dns", ""); strings.Contains(records, "openpgpkey") {
 		t.Errorf("DNS without keys: %s", records)
 	}
+}
+
+func TestStats(t *testing.T) {
+	f := newFixture(t)
+	f.steps(step{"POST /v1/domains", `{"name": "example.com"}`, `201`})
+	day := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	for _, add := range []struct {
+		at   time.Time
+		list []store.Stat
+	}{
+		{day.Add(time.Minute), []store.Stat{{Name: "in.messages", Count: 3}, {Name: "in.messages", Domain: "example.com", Count: 2}}},
+		{day.Add(2 * time.Minute), []store.Stat{{Name: "in.messages", Count: 1}, {Name: "delivery.bounced", Count: 1}}},
+		{day.Add(24 * time.Hour), []store.Stat{{Name: "in.messages", Count: 4}, {Name: "in.messages", Domain: "example.com", Count: 4}}},
+	} {
+		if err := f.store.AddStats(t.Context(), add.at, add.list); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.steps(
+		step{"GET /v1/stats?from=2026-12-14&to=2026-12-16", "", `200 {"from": "2026-12-14", "to": "2026-12-16", "domain": null,
+			"totals": {"in.messages": 8, "delivery.bounced": 1},
+			"days": [{"day": "2026-12-15", "counts": {"in.messages": 4, "delivery.bounced": 1}}, {"day": "2026-12-16", "counts": {"in.messages": 4}}]}`},
+		step{"GET /v1/stats?from=2026-12-15&to=2026-12-15&domain=Example.COM", "", `200 {"domain": "example.com", "totals": {"in.messages": 2},
+			"days": [{"day": "2026-12-15", "counts": {"in.messages": 2}}]}`},
+		step{"GET /v1/stats?domain=example.org", "", `404 {"error": "not_found"}`},
+		step{"GET /v1/stats?from=2026-12-16&to=2026-12-15", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/stats?from=2025-11-01&to=2026-12-15", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/stats?from=yesterday", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/stats", "", `200 {"from": "` + today.AddDate(0, 0, -29).Format(time.DateOnly) + `", "to": "` + today.Format(time.DateOnly) + `"}`},
+		step{"GET /v1/stats/minutes?from=2026-12-15T00:00:00Z&to=2026-12-15T00:02:00Z", "", `200 {"minutes": [
+			{"minute": "2026-12-15T00:01:00Z", "counts": {"in.messages": 3}}]}`},
+		step{"GET /v1/stats/minutes?from=2026-12-14T00:00:00Z&to=2026-12-15T00:02:00Z", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/stats/minutes", "", `200 {"minutes": []}`},
+		step{"GET /v1/stats/domains?from=2026-12-15&to=2026-12-16", "", `200 {"domains": [{"domain": "example.com", "counts": {"in.messages": 6}}]}`},
+	)
 }

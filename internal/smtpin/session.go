@@ -23,6 +23,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/spf"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -67,11 +68,13 @@ type session struct {
 	junk     []string
 	verdict  string
 	junkHere []string
+	// spam: the message is refused as spam, for the statistics.
+	spam bool
 }
 
 func (s *session) Reset() {
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
-	s.junk, s.verdict, s.junkHere = nil, "", nil
+	s.junk, s.verdict, s.junkHere, s.spam = nil, "", nil, false
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -93,8 +96,10 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	}
 	log := s.log.With("from", s.from, "to", to)
 	if errors.Is(err, smtpserver.ErrTemporary) {
+		stats.Because(stats.InRecipientRefused, "temporary", stats.DomainOf(to))
 		return err
 	}
+	stats.Because(stats.InRecipientRefused, recipientReason(err), stats.DomainOf(to))
 	// packaging/crowdsec reads this line.
 	log.Info("recipient refused", "reason", err.Error())
 	if !errors.Is(err, errFull) {
@@ -104,6 +109,24 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 		return errTooMany
 	}
 	return err
+}
+
+// recipientReason gives why a recipient is refused, for the statistics.
+func recipientReason(err error) string {
+	switch err {
+	case errNoUser:
+		return "unknown"
+	case errNoRelay:
+		return "relay"
+	case errFull:
+		return "full"
+	case errToItself:
+		return "loop"
+	}
+	if answer := (*smtpserver.Answer)(nil); errors.As(err, &answer) && strings.Contains(answer.Text, "blocklist") {
+		return "blocklist"
+	}
+	return "other"
 }
 
 // find gives where the mail for a recipient goes, or the answer that refuses it.
@@ -158,9 +181,17 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 	if s.verdict != "" {
 		log = log.With("filter", s.verdict)
 	}
+	domains := make([]string, len(s.recipients))
+	for i, r := range s.recipients {
+		domains[i] = stats.DomainOf(r.address)
+	}
+	if result != nil {
+		s.countResults(*result, domains)
+	}
 	var answer *smtpserver.Answer
 	switch {
 	case err == nil:
+		s.countReceived(size, domains)
 		if len(s.forwarded) > 0 {
 			log = log.With("forwarded", s.forwarded)
 		}
@@ -174,14 +205,84 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 		return id, nil
 	case errors.As(err, &answer):
 		log.Info("message refused", "reason", answer.Text)
+		if answer.Code >= 500 {
+			stats.Because(stats.InRefused, s.reasonOf(answer), domains...)
+		} else {
+			stats.Because(stats.InDeferred, s.reasonOf(answer), domains...)
+		}
 		return "", answer
 	}
 	if smtpserver.BrokeOff(err) {
 		log.Info("the connection broke off in a message", "error", err)
+		stats.Count(stats.InBrokeOff, domains...)
 	} else {
 		log.Error("receiving a message failed", "error", err)
+		stats.Because(stats.InDeferred, "error", domains...)
 	}
 	return "", smtpserver.ErrTemporary
+}
+
+// reasonOf gives why a message is refused, for the statistics.
+func (s *session) reasonOf(answer *smtpserver.Answer) string {
+	switch {
+	case s.spam || answer == errSpamForward:
+		return "spam"
+	case answer == errDMARC || answer == errDMARCLater:
+		return "dmarc"
+	case answer == errLoop || answer == errBeenHere || answer == errToItself:
+		return "loop"
+	case answer == smtpserver.ErrHeader || answer == smtpserver.ErrAuthor || answer == smtpserver.ErrLongLine:
+		return "malformed"
+	case answer == smtpserver.ErrTooLarge:
+		return "size"
+	case answer == errFull:
+		return "full"
+	}
+	return "other"
+}
+
+// countReceived counts a message that came in.
+func (s *session) countReceived(size int64, domains []string) {
+	stats.Count(stats.InMessages, domains...)
+	stats.Add(stats.InBytes, size, domains...)
+	for _, d := range domains {
+		stats.Count(stats.InRecipients, d)
+	}
+	if s.conn.TLS() != nil {
+		stats.Count(stats.InEncrypted, domains...)
+	}
+	if len(s.junk) == 0 {
+		stats.Count(stats.InHam, domains...)
+	}
+	for _, why := range s.junk {
+		reason, _, _ := strings.Cut(why, " ")
+		stats.Because(stats.InSpam, strings.ToLower(reason), domains...)
+	}
+	for _, f := range s.forwarded {
+		from, _, _ := strings.Cut(f, " to ")
+		stats.Count(stats.InForwarded, stats.DomainOf(from))
+	}
+}
+
+// countResults counts what SPF, DKIM, DMARC and ARC said about a message.
+func (s *session) countResults(result mailauth.Result, domains []string) {
+	dkim := mailauth.None
+	for i, d := range result.DKIM {
+		if i == 0 || d.Result == mailauth.Pass {
+			dkim = d.Result
+		}
+		if dkim == mailauth.Pass {
+			break
+		}
+	}
+	for name, value := range map[string]string{
+		stats.InSPF: string(result.SPF.Result), stats.InDKIM: dkim, stats.InDMARC: result.DMARC.Result, stats.InARC: result.ARC.Result,
+	} {
+		if value == "" {
+			value = mailauth.None
+		}
+		stats.Count(name+"."+value, domains...)
+	}
 }
 
 func dkimResults(list []mailauth.DKIM) []string {

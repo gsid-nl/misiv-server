@@ -87,6 +87,10 @@ func New(o Options) http.Handler {
 		"DELETE /v1/queue/{id}":     h.removeWaiting,
 		"POST /v1/queue/{id}/retry": h.retryWaiting,
 
+		"GET /v1/stats":         h.statDays,
+		"GET /v1/stats/minutes": h.statMinutes,
+		"GET /v1/stats/domains": h.statDomains,
+
 		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,
 		"PUT /v1/openpgp/{address}":    h.setOpenPGPKey,
 		"DELETE /v1/openpgp/{address}": h.removeOpenPGPKey,

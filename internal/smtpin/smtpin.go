@@ -18,6 +18,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -67,6 +68,7 @@ func Serve(ctx context.Context, listener net.Listener, o Options) error {
 			Options: &o, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP(), log: o.Log.With("ip", c.IP().String()),
 		}
 		s.look()
+		stats.Count(stats.InConnections)
 		return s
 	})
 }

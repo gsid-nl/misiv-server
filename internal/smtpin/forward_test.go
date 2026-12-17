@@ -170,6 +170,7 @@ func TestForward(t *testing.T) {
 	if list := f.messages(f.ada, store.RoleInbox); len(list) != 1 || !strings.HasPrefix(list[0], "Return-Path: <ada@example.org>\r\nAuthentication-Results: ") || strings.Contains(list[0], "ARC-") {
 		t.Errorf("in the mailbox: %q", list)
 	}
+	expectCounted(t, map[string]int64{"in.forwarded/example.com": 3, "in.messages": 1, "in.recipients": 3})
 }
 
 // A message that others forwarded to here, and that goes on.

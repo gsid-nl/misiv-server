@@ -26,6 +26,7 @@
 //	misiv-server [--config FILE] key:add NAME               make a key for the administration API
 //	misiv-server [--config FILE] key:remove NAME            make a key useless
 //	misiv-server [--config FILE] key:list                   show the names of the keys
+//	misiv-server [--config FILE] stats [DOMAIN]             show what the server did
 //	misiv-server version
 //
 // Under the name sendmail it is the command that programs on the machine send mail with.
@@ -90,6 +91,8 @@ const usage = `misiv-server [--config FILE] COMMAND
   key:add NAME                make a key for a program that uses the administration API
   key:remove NAME             make that key useless
   key:list                    show the names of the keys, and when they were used
+  stats [DOMAIN]              show how much mail came in, was sent, delivered, refused or bounced, and how much
+                              was spam: today, in the last 7 days and in the last 30, for all domains or for one
   version
 `
 
@@ -129,6 +132,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
+		"stats": {0, 1},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -236,6 +240,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			domain = args[0]
 		}
 		return listForwards(ctx, s.Store, domain, out)
+	case "stats":
+		domain := ""
+		if len(args) == 1 {
+			domain = args[0]
+		}
+		return showStats(ctx, s.Store, domain, out)
 	}
 	return nil // migrate: Open did it
 }

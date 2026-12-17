@@ -45,6 +45,7 @@ func TestForward(t *testing.T) {
 	if list := f.inbox("grace@example.com"); len(list) != 1 || list[0] != "Return-Path: <ada@example.com>\r\nDKIM-Signature: x\r\n"+body {
 		t.Errorf("in the mailbox: %q", list)
 	}
+	expect(t, statsCounted(), map[string]int64{"delivery.local/example.com": 1, "delivery.remote/example.com": 1, "delivery.forwarded": 0})
 }
 
 func TestForwardFails(t *testing.T) {
@@ -73,6 +74,7 @@ func TestForwardBounces(t *testing.T) {
 	f.start()
 	f.send("sales@example.com")
 	f.eventually("the message at the other server", func() bool { return len(f.remote.received()) == 1 && f.finished() })
+	expect(t, statsCounted(), map[string]int64{"delivery.forwarded/example.com": 1, "delivery.remote/example.com": 1, "delivery.local": 0})
 	to, err := address.Parse(f.remote.received()[0].from)
 	if err != nil {
 		t.Fatal(err)

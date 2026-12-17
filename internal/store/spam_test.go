@@ -51,7 +51,7 @@ func (f *fixture) learnAll(tell bool) bayes.Counts {
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		if !learned {
+		if learned == LearnedNothing {
 			break
 		}
 	}
@@ -153,8 +153,8 @@ func TestLearnFromMoves(t *testing.T) {
 	disk := f.blobs
 	f.blobs = unreadable{disk}
 	move(fourth, junk)
-	if learned, err := f.Learn(f.ctx, false); learned || err == nil {
-		t.Errorf("learned from one that cannot be read: %t, %v", learned, err)
+	if learned, err := f.Learn(f.ctx, false); learned != LearnedNothing || err == nil {
+		t.Errorf("learned from one that cannot be read: %v, %v", learned, err)
 	}
 	f.clock = f.clock.Add(25 * time.Hour)
 	expect("a day later", bayes.Counts{Ham: 2})
@@ -166,8 +166,8 @@ func TestLearnFromMoves(t *testing.T) {
 	move(sixth, junk)
 	f.blobs = crashes{disk}
 	var crash *group.Crash
-	if learned, err := f.Learn(f.ctx, false); !learned || !errors.As(err, &crash) {
-		t.Errorf("learned from one that crashes the filter: %t, %v", learned, err)
+	if learned, err := f.Learn(f.ctx, false); learned != LearnedSpam || !errors.As(err, &crash) {
+		t.Errorf("learned from one that crashes the filter: %v, %v", learned, err)
 	}
 	f.blobs = disk
 	expect("the next one", bayes.Counts{Spam: 1, Ham: 2})

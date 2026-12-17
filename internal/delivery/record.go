@@ -4,6 +4,7 @@
 package delivery
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -65,8 +67,13 @@ func (d *deliverer) finish(w *item, outcomes []outcome, dsn bool) {
 	attempt := store.Attempt{Delivery: w.ID, Outgoing: w.Outgoing, Results: make([]store.RecipientResult, len(outcomes))}
 	log := d.Log.With("id", w.Outgoing, "from", w.Sender, "attempt", w.Attempts+1)
 	var report []reported
+	domain := w.Domain
+	if !w.Local {
+		domain = stats.DomainOf(cmp.Or(w.ForwardedFor, w.Sender))
+	}
 	for i, o := range outcomes {
 		state, action := store.Waiting, ""
+		expired := false
 		switch {
 		case o.reply.Positive():
 			state = store.Delivered
@@ -77,6 +84,7 @@ func (d *deliverer) finish(w *item, outcomes []outcome, dsn bool) {
 			}
 		case !o.reply.Permanent() && now.Sub(w.CreatedAt) >= giveUpAfter:
 			o.reply = smtpout.Reply{Code: 550, Enhanced: "5.4.7", Text: fmt.Sprintf("Not delivered in %d days. The last answer was: %s", int(giveUpAfter.Hours()/24), o.reply)}
+			expired = true
 			fallthrough
 		case o.reply.Permanent():
 			state = store.Failed
@@ -90,6 +98,7 @@ func (d *deliverer) finish(w *item, outcomes []outcome, dsn bool) {
 			report = append(report, reported{o, action})
 		}
 		attempt.Results[i] = store.RecipientResult{Recipient: o.ID, State: state, Reply: o.reply.String(), Server: o.server}
+		count(w, o, state, expired, domain)
 		l := log.With("to", o.Address, "server", o.server, "reply", o.reply.String())
 		switch state {
 		case store.Delivered:
@@ -110,9 +119,35 @@ func (d *deliverer) finish(w *item, outcomes []outcome, dsn bool) {
 			return err
 		}); err != nil {
 			d.Log.Error("writing a report to the sender failed", "id", w.Outgoing, "error", err)
+		} else if attempt.Report != nil {
+			stats.Count(stats.DeliveryReports, domain)
 		}
 	}
 	d.results <- result{w, attempt}
+}
+
+// count counts how it went for a recipient, for the domain here that it is for.
+func count(w *item, o outcome, state store.RecipientState, expired bool, domain string) {
+	switch {
+	case state == store.Delivered && o.forwarded:
+		stats.Count(stats.DeliveredForwarded, domain)
+	case state == store.Delivered && w.Local:
+		stats.Count(stats.DeliveredLocal, domain)
+	case state == store.Delivered:
+		stats.Count(stats.DeliveredRemote, domain)
+		if o.encrypted {
+			stats.Count(stats.DeliveryEncrypted, domain)
+		} else {
+			stats.Count(stats.DeliveryPlain, domain)
+		}
+	case state == store.Failed:
+		stats.Count(stats.DeliveryBounced, domain)
+		if expired {
+			stats.Count(stats.DeliveryExpired, domain)
+		}
+	default:
+		stats.Count(stats.DeliveryDeferred, domain)
+	}
 }
 
 // record writes down results, those that are there at the same moment together: that is one

@@ -24,6 +24,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -303,6 +304,9 @@ func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	}
 	b.add(m.Account, len(m.Recipients))
 	b.publish(due)
+	stats.Count(stats.OutMessages, author.Domain)
+	stats.Add(stats.OutRecipients, int64(len(m.Recipients)), author.Domain)
+	stats.Add(stats.OutBytes, size(m), author.Domain)
 	return Sent{ID: id, MessageID: messageID, Size: size(m), SendAt: due[0].At}, nil
 }
 

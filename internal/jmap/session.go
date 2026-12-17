@@ -11,6 +11,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/openpgp"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -135,6 +136,8 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 }
 
 func (h *Handler) serveSession(w http.ResponseWriter, r *http.Request, user auth.User) {
+	// A client asks for this when it starts, and after that it only gives its password.
+	stats.Count(stats.Logins+".jmap", user.Address.Domain)
 	session, _ := h.session(r, user)
 	body, err := json.Marshal(session)
 	if err != nil {

@@ -206,6 +206,65 @@ instead, what is in the queue still goes out, and cannot be found by account any
 The sender gets no message about what is taken out. What is on its way at that very moment can still
 arrive.
 
+## Statistics
+
+The server counts what it does: the mail that comes in, is sent, delivered, refused or bounced, what
+the spam filter says, and who logs in. Every process writes what it counted to the database once a
+minute, so the numbers of all servers add up. They are kept per minute for 14 days, for all domains
+together, and per day for 400 days, for all domains together and for each domain. Days are in UTC.
+Only numbers are kept: no address, person or text.
+
+| | |
+|---|---|
+| `GET /v1/stats` | each day of the last 30 days, and the totals of them |
+| `GET /v1/stats?from=2026-12-01&to=2026-12-31` | of those days, both included, at most 400 |
+| `GET /v1/stats?domain=example.com` | of one domain |
+| `GET /v1/stats/minutes` | each minute of the last hour, for all domains together |
+| `GET /v1/stats/minutes?from=2026-12-31T11:00:00Z&to=2026-12-31T12:00:00Z` | of that time, at most 24 hours |
+| `GET /v1/stats/domains?from=2026-12-01&to=2026-12-31` | the totals of each domain over those days, or the last 30 |
+
+```json
+{"from": "2026-12-01", "to": "2026-12-31", "domain": null,
+ "totals": {"in.messages": 5310, "in.spam": 812, "delivery.remote": 1204},
+ "days": [{"day": "2026-12-30", "counts": {"in.messages": 170, "in.spam": 31, "delivery.remote": 42}}]}
+```
+
+A day or a minute in which nothing was counted is not in the list, and a number that is 0 is not in
+`counts`. The same numbers come from the command `misiv-server stats [DOMAIN]`, for today, the last
+7 days and the last 30.
+
+What comes in counts for the domains of its recipients, and what is sent for the domain in From. A
+delivery into a mailbox here counts for the domain of the recipient, and one to another server for the
+domain of the sender, or of the address that forwards it.
+
+| Name | What is counted |
+|---|---|
+| `in.connections` | connections of other servers on port 25 |
+| `in.messages`, `in.recipients`, `in.bytes` | messages that came in, their recipients and their size |
+| `in.encrypted` | messages that came over TLS |
+| `in.refused`, `in.refused.REASON` | messages that were refused: `dmarc`, `spam`, `loop`, `malformed`, `size`, `full` or `other` |
+| `in.deferred`, `in.deferred.REASON` | messages that the sender has to try again later: `dmarc`, `spam`, `error` or `other` |
+| `in.broke_off` | messages of which the connection broke off before the end |
+| `in.recipient_refused`, `in.recipient_refused.REASON` | recipients that were refused: `unknown`, `relay` (not a domain here), `full`, `loop`, `blocklist`, `temporary` or `other` |
+| `in.spam`, `in.spam.REASON` | messages that went to Junk for everybody, and why: `dmarc`, `blocklist` or `filter` |
+| `in.ham` | messages that did not |
+| `in.own_spam` | recipients whose own filter put a message in Junk |
+| `in.scanned`, `in.filter_failed` | messages that the other spam filter looked at, and that came in without it because it did not answer |
+| `in.forwarded` | copies that went on to another server |
+| `in.spf.RESULT`, `in.dkim.RESULT`, `in.dmarc.RESULT`, `in.arc.RESULT` | what the checks said: `pass`, `fail`, `none` and so on. For DKIM it is `pass` when one signature passes |
+| `out.messages`, `out.recipients`, `out.bytes` | messages that accounts sent, in any way, their recipients and their size |
+| `out.refused`, `out.refused.REASON` | messages and recipients that the server did not take on port 465 or 587: `sender`, `recipient`, `too_many`, `malformed`, `size` or `other` |
+| `out.vacation` | answers sent for somebody who is away |
+| `delivery.local`, `delivery.remote`, `delivery.forwarded` | recipients that got a message: in a mailbox here, on another server, or through an address here that only forwards |
+| `delivery.encrypted`, `delivery.plain` | how it went to the other server |
+| `delivery.deferred` | attempts for a recipient that have to be done again |
+| `delivery.bounced`, `delivery.expired` | recipients that will not get it, and of those the ones for whom the server gave up after five days |
+| `delivery.reports` | reports that told a sender about it |
+| `logins.imap`, `logins.submission`, `logins.jmap` | logins with a right password. For JMAP it is when a client starts |
+| `logins.failed`, `logins.blocked` | logins with a wrong password, and of a network that tried too often. The same wrong password again counts once |
+| `imap.connections` | connections of mail programs over IMAP |
+| `learned.spam`, `learned.ham` | messages that people put in Junk or took out of it, from which their filter learns |
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.

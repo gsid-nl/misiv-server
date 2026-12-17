@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 )
 
 // capabilities are what the client can use now.
@@ -171,6 +172,7 @@ func (c *conn) logIn(ctx context.Context, username, password string) (string, er
 	}
 	c.user, c.checked = user, time.Now()
 	c.unwatch = c.Hub.Watch(user.Account, c.wake)
+	stats.Count(stats.Logins+".imap", user.Address.Domain)
 	return "[CAPABILITY " + c.capabilities() + "] Welcome", nil
 }
 

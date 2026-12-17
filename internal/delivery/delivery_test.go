@@ -26,6 +26,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -284,6 +285,7 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	stats.Take()
 	dir := t.TempDir()
 	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
 	if err != nil {
@@ -465,6 +467,36 @@ func TestDeliver(t *testing.T) {
 		strings.Contains(all, "rfc822; bob") || strings.Count(all, "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"+whole) != 2 || !strings.Contains(all, "In-Reply-To: <1@example.com>") {
 		t.Errorf("got %s", all)
 	}
+	numbers := statsCounted()
+	if numbers["delivery.encrypted"]+numbers["delivery.plain"] != 1 {
+		t.Errorf("encrypted or not: %v", numbers)
+	}
+	expect(t, numbers, map[string]int64{
+		"delivery.remote/example.com": 1, "delivery.bounced/example.com": 2, "delivery.local/example.com": 3, "delivery.reports/example.com": 2,
+		"delivery.deferred": 0, "delivery.expired": 0,
+	})
+}
+
+// statsCounted gives what was counted since the last time, as name/domain.
+func statsCounted() map[string]int64 {
+	m := map[string]int64{}
+	for _, st := range stats.Take() {
+		k := st.Name
+		if st.Domain != "" {
+			k += "/" + st.Domain
+		}
+		m[k] = st.Count
+	}
+	return m
+}
+
+func expect(t *testing.T, got, want map[string]int64) {
+	t.Helper()
+	for k, n := range want {
+		if got[k] != n {
+			t.Errorf("%s: %d counted, expected %d", k, got[k], n)
+		}
+	}
 }
 
 func (f *fixture) exec(query string, args ...any) {
@@ -521,6 +553,9 @@ func TestTryAgain(t *testing.T) {
 	if list := f.inbox("ada@example.com"); len(list) != 1 || !strings.Contains(list[0], "Status: 5.4.7") || !strings.Contains(list[0], "450 4.7.1 Try again later") {
 		t.Errorf("got %q", list)
 	}
+	expect(t, statsCounted(), map[string]int64{
+		"delivery.remote": 1, "delivery.deferred/example.com": 2, "delivery.bounced/example.com": 1, "delivery.expired/example.com": 1, "delivery.reports": 1,
+	})
 }
 
 func TestReports(t *testing.T) {

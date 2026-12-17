@@ -20,6 +20,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -126,6 +127,7 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 		// others, and a program with an old password that tries all day is one failure.
 		network := networkOf(from)
 		if a.blocked(network) {
+			stats.Count(stats.LoginsBlocked, user.Address.Domain)
 			return User{}, ErrTooMany
 		}
 		result, err, _ := a.verify.Do(string(k[:]), func() (any, error) {
@@ -153,6 +155,7 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 			a.remember(k, ok)
 			if !ok {
 				a.failed(network)
+				stats.Count(stats.LoginsFailed, user.Address.Domain)
 				// packaging/crowdsec reads this line.
 				a.log.Warn("login failed", "address", username, "ip", from.String())
 			}

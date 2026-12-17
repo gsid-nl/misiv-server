@@ -31,6 +31,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
@@ -278,6 +279,7 @@ const hello = "From: Ada <ada@example.com>\r\nTo: bob@example.org\r\nSubject: he
 
 func TestSend(t *testing.T) {
 	f := newFixture(t, nil)
+	stats.Take()
 	c := f.login()
 	c.send("ada@example.com", "Bcc: eve@example.net\r\n"+hello+"..a dot\r\n", "250 2.0.0", "Bob@example.org", "carol@example.org", "eve@example.net", "grace@example.com")
 
@@ -305,6 +307,28 @@ func TestSend(t *testing.T) {
 	if content := f.content(d); strings.Count(content, "Date:") != 1 || strings.Count(content, "Message-ID:") != 1 || d.Sender != "" || int64(len(d.Header)+len(full)) != d.Size {
 		t.Errorf("got %q", content)
 	}
+	got := counted()
+	for name, want := range map[string]int64{"logins.submission/example.com": 1, "out.messages/example.com": 2, "out.recipients/example.com": 5, "out.refused": 0} {
+		if got[name] != want {
+			t.Errorf("%s: %d counted, expected %d", name, got[name], want)
+		}
+	}
+	if got["out.bytes/example.com"] < int64(len(full)) {
+		t.Errorf("%d bytes counted", got["out.bytes/example.com"])
+	}
+}
+
+// counted gives what was counted since the last time, as name/domain.
+func counted() map[string]int64 {
+	m := map[string]int64{}
+	for _, st := range stats.Take() {
+		k := st.Name
+		if st.Domain != "" {
+			k += "/" + st.Domain
+		}
+		m[k] = st.Count
+	}
+	return m
 }
 
 func TestParameters(t *testing.T) {
@@ -374,6 +398,7 @@ func TestLogin(t *testing.T) {
 
 func TestRefuse(t *testing.T) {
 	f := newFixture(t, nil)
+	stats.Take()
 	c := f.login()
 	for _, from := range []string{"grace@example.com", "ada@example.org", "nobody@example.com"} {
 		c.do("MAIL FROM:<"+from+">", "550 5.7.1 The sender")
@@ -394,6 +419,14 @@ func TestRefuse(t *testing.T) {
 		c.send("ada@example.com", test.content, test.want, "bob@example.org")
 	}
 	f.deliveries(1)
+	got := counted()
+	for name, want := range map[string]int64{
+		"out.refused/example.com": 10, "out.refused.sender": 4, "out.refused.recipient": 2, "out.refused.malformed": 3, "out.refused.size": 1, "out.messages": 1,
+	} {
+		if got[name] != want {
+			t.Errorf("%s: %d counted, expected %d", name, got[name], want)
+		}
+	}
 }
 
 // A stolen password does not send without end.

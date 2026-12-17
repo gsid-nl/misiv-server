@@ -19,6 +19,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -104,6 +105,7 @@ func (s *session) Login(username, password string) error {
 	switch {
 	case err == nil:
 		s.user, s.checked = user, time.Now()
+		stats.Count(stats.Logins+".submission", user.Address.Domain)
 		return nil
 	case errors.Is(err, auth.ErrWrong):
 		err = errWrong
@@ -246,5 +248,23 @@ func (s *session) answer(err error, log ...any) error {
 		return smtpserver.ErrTemporary
 	}
 	s.log.Info("message refused", append(log, "login", s.user.Address.String(), "reason", err.Error())...)
+	stats.Because(stats.OutRefused, refusedBecause(err), s.user.Address.Domain)
 	return err
+}
+
+// refusedBecause gives why a message or a recipient is refused, for the statistics.
+func refusedBecause(err error) string {
+	switch err {
+	case errSender, errFrom:
+		return "sender"
+	case errTooMany:
+		return "too_many"
+	case errAddress, errNoUser:
+		return "recipient"
+	case smtpserver.ErrHeader, smtpserver.ErrAuthor, smtpserver.ErrLongLine:
+		return "malformed"
+	case smtpserver.ErrTooLarge:
+		return "size"
+	}
+	return "other"
 }
