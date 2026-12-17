@@ -40,6 +40,8 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -58,6 +60,8 @@ type Server struct {
 	version string
 	log     *slog.Logger
 	spooler *blob.Spooler
+	// folder is the queue folder, where every message goes first.
+	folder *queuedir.Dir
 	// auth is one for all protocols, so a login in one is known in the others.
 	auth func() *auth.Authenticator
 	// issuer is nil on a server that does not get its certificate by itself.
@@ -81,14 +85,17 @@ type role struct {
 	start func(s *Server) (run func(ctx context.Context) error, err error)
 	// sends: it has nothing to do on a server that does not send mail.
 	sends bool
+	// listens: others connect to it, so it needs the certificate.
+	listens bool
 }
 
 var roles = []role{
-	{name: "smtp-in", start: startSMTPIn},
-	{name: "submission", start: startSubmission, sends: true},
-	{name: "jmap", start: startJMAP},
-	{name: "imap", start: startIMAP},
-	{name: "admin", start: startAdmin},
+	{name: "smtp-in", start: startSMTPIn, listens: true},
+	{name: "submission", start: startSubmission, sends: true, listens: true},
+	{name: "jmap", start: startJMAP, listens: true},
+	{name: "imap", start: startIMAP, listens: true},
+	{name: "admin", start: startAdmin, listens: true},
+	{name: "queue", start: startQueue},
 	{name: "delivery", start: startDelivery, sends: true},
 	{name: "worker", start: startWorker},
 }
@@ -137,7 +144,7 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 		return nil, errHostname
 	}
 	options := smtpin.Options{
-		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler,
+		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler, Folder: s.folder,
 		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"), Outbox: s.outbox,
 		DNS:            net.DefaultResolver,
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
@@ -177,6 +184,11 @@ func (s *Server) filter() (*filter.Client, error) {
 		err = fmt.Errorf("MISIV_FILTER_URL: %w", err)
 	}
 	return c, err
+}
+
+func startQueue(s *Server) (func(context.Context) error, error) {
+	w := queueworker.New(queueworker.Options{Dir: s.folder, Store: s.Store, Outbox: s.outbox, Log: s.log.With("role", "queue")})
+	return w.Run, nil
 }
 
 func startWorker(s *Server) (func(context.Context) error, error) {
@@ -381,7 +393,7 @@ func startJMAP(s *Server) (func(context.Context) error, error) {
 		}
 	}
 	handler := jmap.New(jmap.Options{
-		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, PushKey: s.pushKey.Public(),
+		Store: s.Store, Hub: s.Hub, Auth: s.auth(), Spooler: s.spooler, Outbox: s.outbox, Folder: s.folder, PushKey: s.pushKey.Public(),
 		MaxUploadBytes: s.config.MaxMessageBytes, Log: log,
 	})
 	return func(ctx context.Context) error { return jmap.Serve(ctx, listener, encryption, handler) }, nil
@@ -416,6 +428,10 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	if err != nil {
 		return nil, err
 	}
+	folder, err := queuedir.Open(filepath.Join(c.DataDir, "queue"))
+	if err != nil {
+		return nil, err
+	}
 	database, err := db.Open(ctx, c.DatabaseURL, c.DatabaseMaxConnections)
 	if err != nil {
 		return nil, err
@@ -427,7 +443,7 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	hub := changes.NewHub()
 	messages := store.New(database, blobs, hub)
 	return &Server{
-		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, close: database.Close,
+		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: database.Close,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
 	}, nil
 }
@@ -460,7 +476,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	if s.pushKey, err = webpush.ParseKey(key); err != nil {
 		return err
 	}
-	if c.ACME != "" {
+	if c.ACME != "" && slices.ContainsFunc(selected, func(r role) bool { return r.listens }) {
 		s.issuer = certs.NewIssuer(c.Hostname, c.ACME, acmeCache{s.Store}, log)
 	}
 	if c.LessorMQURL != "" {
@@ -469,7 +485,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 		}
 		s.queue = queue.New(c.LessorMQURL, c.LessorMQKey, log)
 		options := outbox.Options{
-			Hostname: c.Hostname, Store: s.Store, Queue: s.queue, Spooler: s.spooler, Log: log, RecipientsPerHour: c.RecipientsPerHour,
+			Hostname: c.Hostname, Store: s.Store, Queue: s.queue, Spooler: s.spooler, Folder: s.folder, Log: log, RecipientsPerHour: c.RecipientsPerHour,
 		}
 		if slices.ContainsFunc(selected, func(r role) bool { return r.name == "delivery" }) {
 			s.direct = delivery.NewDirect()
@@ -477,10 +493,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 		}
 		s.outbox = outbox.New(options)
 		defer s.outbox.Close()
-	} else if i := slices.IndexFunc(selected, func(r role) bool { return r.sends }); i >= 0 {
-		if len(c.Roles) > 0 {
-			return fmt.Errorf("role %s: MISIV_LESSORMQ_URL is not set", selected[i].name)
-		}
+	} else if slices.ContainsFunc(selected, func(r role) bool { return r.sends }) {
 		log.Warn("MISIV_LESSORMQ_URL is not set: this server only receives mail, and nobody can send")
 		selected = slices.DeleteFunc(slices.Clone(selected), func(r role) bool { return r.sends })
 	}
@@ -499,7 +512,13 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return serveHTTP(ctx, listener, nil, s.handler(), log) })
-	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers) })
+	// Mail that misiv-queue took in is news at once for those who wait for it here.
+	var nudge chan struct{}
+	if slices.ContainsFunc(selected, func(r role) bool { return r.listens }) && !slices.ContainsFunc(selected, func(r role) bool { return r.name == "queue" }) {
+		nudge = make(chan struct{}, 1)
+		group.Go(func() error { return s.folder.Removed(ctx, nudge) })
+	}
+	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers, nudge) })
 	group.Go(func() error { stats.Run(ctx, s.Store, log); return nil })
 	group.Go(func() error { s.Store.ForgetSynced(ctx); return nil })
 	if s.issuer != nil {

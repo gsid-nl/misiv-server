@@ -31,6 +31,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
@@ -113,6 +114,9 @@ func newFixtureWith(t *testing.T, change func(*outbox.Options), checkEvery time.
 		change(&options)
 	}
 	f.outbox = outbox.New(options)
+	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), f.store, f.outbox, log); err != nil {
+		t.Fatal(err)
+	}
 	o := Options{
 		Hostname: "mail.example.com", MaxMessageBytes: 1 << 20, TLS: config, Auth: auth.New(f.store, log), Outbox: f.outbox, Spooler: spooler, Log: log,
 		MaxConnections: 100, MaxConnectionsPerIP: 100, checkEvery: checkEvery,

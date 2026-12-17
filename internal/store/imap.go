@@ -784,10 +784,13 @@ func (s *Store) CopyMessages(ctx context.Context, account, from uint64, uids uid
 	return result, err
 }
 
+// nudged is how long WatchOthers waits after a nudge, for those that come with it.
+const nudged = 20 * time.Millisecond
+
 // WatchOthers looks for changes by other processes, which the hub cannot know of, until the
 // context is done: every now and then it asks whether the accounts that somebody watches
-// changed.
-func (s *Store) WatchOthers(ctx context.Context, every time.Duration) error {
+// changed, and when nudge says that another process changed something.
+func (s *Store) WatchOthers(ctx context.Context, every time.Duration, nudge <-chan struct{}) error {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	known := map[uint64]uint64{}
@@ -796,6 +799,13 @@ func (s *Store) WatchOthers(ctx context.Context, every time.Duration) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+		case <-nudge:
+			// Many nudges at a time are one.
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(nudged):
+			}
 		}
 		now := map[uint64]uint64{}
 		for part := range slices.Chunk(s.hub.Watched(), chunk) {

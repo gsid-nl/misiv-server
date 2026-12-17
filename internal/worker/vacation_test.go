@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -83,6 +85,9 @@ func TestAnswer(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(t.Output(), nil))
 	out := outbox.New(outbox.Options{Hostname: "mail.example.com", Store: s, Queue: noQueue{}, Spooler: spooler, Log: log, RecipientsPerHour: 7})
 	defer out.Close()
+	if _, err := queueworker.NewThrough(filepath.Join(t.TempDir(), "queue"), s, out, log); err != nil {
+		t.Fatal(err)
+	}
 	ada, _ := address.Parse("ada@example.com")
 	account, err := s.AddAccount(ctx, store.NewAccount{Address: ada, Name: "Ada, of course"})
 	if err != nil {

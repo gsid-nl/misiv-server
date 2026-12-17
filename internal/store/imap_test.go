@@ -395,7 +395,7 @@ func TestWatchOthers(t *testing.T) {
 	defer stop()
 	ctx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
-	go f.WatchOthers(ctx, 10*time.Millisecond)
+	go f.WatchOthers(ctx, 10*time.Millisecond, nil)
 	wait := func() bool {
 		select {
 		case <-signal:

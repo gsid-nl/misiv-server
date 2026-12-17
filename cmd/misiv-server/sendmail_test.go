@@ -20,6 +20,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -65,6 +66,9 @@ func TestSendmail(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	out := outbox.New(outbox.Options{Hostname: "mail.example.com", Store: s, Queue: queue, Spooler: spooler, Log: log})
 	defer out.Close()
+	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), s, out, log); err != nil {
+		t.Fatal(err)
+	}
 
 	socket := filepath.Join(dir, "sendmail.sock")
 	mail := func(in string, args ...string) (code int, answer string) {

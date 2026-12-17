@@ -33,7 +33,8 @@ type Config struct {
 	DatabaseURL string
 	// DatabaseMaxConnections bounds the connection pool.
 	DatabaseMaxConnections int
-	// DataDir holds the messages (blobs/) and messages being received (spool/).
+	// DataDir holds the messages (blobs/), messages being received (spool/) and the queue folder
+	// (queue/): one file system, so a file there becomes a blob as it is.
 	DataDir string
 	// HTTPListen is the address of the HTTP server, with /healthz.
 	HTTPListen string

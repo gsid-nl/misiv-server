@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -28,6 +32,9 @@ func newSender(t *testing.T) *fixture {
 		Hostname: "mail.example.com", Store: f.store, Queue: noQueue{}, Spooler: f.spooler, Log: slog.New(slog.NewTextHandler(t.Output(), nil)), RecipientsPerHour: 50,
 	})
 	t.Cleanup(f.handler.Outbox.Close)
+	if _, err := queueworker.NewThrough(filepath.Join(t.TempDir(), "queue"), f.store, f.handler.Outbox, f.handler.Log); err != nil {
+		t.Fatal(err)
+	}
 	return f
 }
 
@@ -227,4 +234,27 @@ func TestSendLater(t *testing.T) {
 		t.Errorf("after taking it back there is %v %v", deliveries, err)
 	}
 	query(`"filter": {"undoStatus": "canceled"}`, `["s1"]`)
+}
+
+// A message that is sent waits in the queue folder for a moment, and is pending then.
+func TestWaitingSubmission(t *testing.T) {
+	f := newSender(t)
+	folder, err := queuedir.Open(filepath.Join(t.TempDir(), "queue"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.handler.Folder = folder
+	bob := address.Address{Local: "bob", Domain: "example.org"}
+	for id, account := range map[uint64]uint64{42: 1, 43: 2} {
+		out := &store.NewOutgoing{
+			ID: id, Account: account, SendAt: time.Now().Add(time.Hour), Recipients: []store.NewRecipient{{Address: bob}},
+			Submission: &store.NewSubmission{Identity: 1, Message: 1, Thread: 2, Envelope: `{"mailFrom": {"email": "ada@example.com", "parameters": null}}`},
+		}
+		if _, err := folder.Put(queuedir.Envelope{Kind: queuedir.Out, Out: out}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.one("EmailSubmission/get", `{"accountId": "a1", "ids": ["s42", "s43"]}`, `EmailSubmission/get {"notFound": ["s43"], "list": [
+		{"id": "s42", "identityId": "i1", "emailId": "m1", "threadId": "t2", "undoStatus": "pending", "deliveryStatus": null,
+		"envelope": {"mailFrom": {"email": "ada@example.com", "parameters": null}}}]}`)
 }

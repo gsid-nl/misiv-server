@@ -24,6 +24,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -35,6 +36,9 @@ type Options struct {
 	Spooler *blob.Spooler
 	// Outbox is nil on a server that does not send mail.
 	Outbox *outbox.Outbox
+	// Folder is the queue folder, where a message that is sent waits a moment before it is a
+	// submission. It can be nil.
+	Folder *queuedir.Dir
 	// PushKey is the public key that push messages are signed with, as webpush.Key gives it.
 	PushKey string
 	// MaxUploadBytes is the size of the largest message or file a client can upload.

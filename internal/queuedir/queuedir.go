@@ -9,6 +9,11 @@
 // The envelope is an extended attribute of the file, so the file is synced once with both. One
 // that is too large for that is a file of its own next to it, synced before the message gets its
 // name.
+//
+// A message gets its name in two steps: first with .new after it, then, once it is synced, the
+// name itself. So the role queue never takes one that may not be on the disk yet. A .new file
+// that stays is taken later, when its hash says it is whole: the server stopped before its
+// sender heard that it was safe, or right after.
 package queuedir
 
 import (
@@ -62,6 +67,10 @@ const (
 	inAttribute = 3000
 	// envelopeFile is the end of the name of such a file.
 	envelopeFile = ".envelope"
+	// newFile is the end of the name of a message that may not be synced yet.
+	newFile = ".new"
+	// stale is how old a .new file or an envelope without its message is when it was left.
+	stale = time.Minute
 )
 
 // Errors of the queue folder.
@@ -70,6 +79,11 @@ var (
 	// ErrDone: the file is done, and is being removed.
 	ErrDone = errors.New("a queue file that is done")
 )
+
+// Putter puts messages in the queue folder: a Dir, or something that does more with them.
+type Putter interface {
+	Put(e Envelope, content *blob.Spool) (name string, err error)
+}
 
 // Dir is a queue folder.
 type Dir struct {
@@ -109,29 +123,29 @@ func (d *Dir) Path(name string) string { return filepath.Join(d.path, name) }
 // OutName is the name of the queue file of a message to send with this ID.
 func OutName(id uint64) string { return fmt.Sprintf("out-%d", id) }
 
-// Put writes a message with its envelope, and returns when both are safe on the disk. content is
-// nil for one to send that is a blob already. The file of a large spool gets a name in the
-// folder; a smaller one is written once.
-func (d *Dir) Put(e Envelope, content *blob.Spool) (err error) {
-	name := fmt.Sprintf("in-%016x-%s", time.Now().UnixNano(), rand.Text()[:10])
+// Put writes a message with its envelope, and returns its name when both are safe on the disk.
+// content is nil for one to send that is a blob already. The file of a large spool gets a name in
+// the folder; a smaller one is written once.
+func (d *Dir) Put(e Envelope, content *blob.Spool) (name string, err error) {
+	name = fmt.Sprintf("in-%016x-%s", time.Now().UnixNano(), rand.Text()[:10])
 	if e.Kind == Out {
 		if e.Out == nil || e.Out.ID == 0 {
-			return errors.New("a message to send without its ID")
+			return "", errors.New("a message to send without its ID")
 		}
 		name = OutName(e.Out.ID)
 	}
 	if content != nil {
 		if e.Ref, err = content.Ref(); err != nil {
-			return err
+			return "", err
 		}
 	}
 	data, err := json.Marshal(e)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(data) > inAttribute {
 		if err := d.write(name+envelopeFile, data); err != nil {
-			return err
+			return "", err
 		}
 		defer func() {
 			if err != nil {
@@ -143,23 +157,23 @@ func (d *Dir) Put(e Envelope, content *blob.Spool) (err error) {
 	if content != nil {
 		f, err := content.File()
 		if err != nil {
-			return err
+			return "", err
 		}
 		if f != nil && d.place(f, name, data) == nil {
-			return nil
+			return name, nil
 		}
 	}
 	f, err := os.OpenFile(d.path, unix.O_TMPFILE|os.O_RDWR, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
 	if content != nil {
 		if _, err := io.Copy(f, content.Reader()); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return d.place(f, name, data)
+	return name, d.place(f, name, data)
 }
 
 // write writes a whole file that is safe when it returns.
@@ -172,18 +186,29 @@ func (d *Dir) write(name string, data []byte) error {
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
-	return d.place(f, name, nil)
+	return d.link(f, d.Path(name))
 }
 
-// place gives a file its envelope and its name, and syncs it. On ext4, XFS and Btrfs the sync of
-// the file writes its new name as well.
+// place gives a file its envelope and its name.
 func (d *Dir) place(f *os.File, name string, envelope []byte) error {
-	if envelope != nil {
-		if err := unix.Fsetxattr(int(f.Fd()), attribute, envelope, 0); err != nil {
-			return err
-		}
+	if err := unix.Fsetxattr(int(f.Fd()), attribute, envelope, 0); err != nil {
+		return err
 	}
-	path := d.Path(name)
+	fresh := d.Path(name + newFile)
+	if err := d.link(f, fresh); err != nil {
+		return err
+	}
+	// It need not be synced: the .new file is found as well.
+	if err := os.Rename(fresh, d.Path(name)); err != nil {
+		os.Remove(fresh)
+		return err
+	}
+	return nil
+}
+
+// link gives a file a name, and syncs it. On ext4, XFS and Btrfs the sync of the file writes
+// its new name as well.
+func (d *Dir) link(f *os.File, path string) error {
 	if err := unix.Linkat(unix.AT_FDCWD, fmt.Sprintf("/proc/self/fd/%d", f.Fd()), unix.AT_FDCWD, path, unix.AT_SYMLINK_FOLLOW); err != nil {
 		return err
 	}
@@ -231,7 +256,7 @@ func (d *Dir) envelope(f *os.File, name string) (Envelope, error) {
 	}
 	data := buf[:n]
 	if string(data) == inFile {
-		if data, err = os.ReadFile(d.Path(name + envelopeFile)); errors.Is(err, fs.ErrNotExist) {
+		if data, err = os.ReadFile(d.Path(Base(name) + envelopeFile)); errors.Is(err, fs.ErrNotExist) {
 			// Remove takes it away first.
 			return Envelope{}, ErrDone
 		} else if err != nil {
@@ -247,19 +272,23 @@ func (d *Dir) envelope(f *os.File, name string) (Envelope, error) {
 
 // Waiting gives the envelope of a message to send that is still in the folder.
 func (d *Dir) Waiting(id uint64) (Envelope, bool) {
-	e, f, err := d.Read(OutName(id))
-	if err != nil {
-		return Envelope{}, false
+	for _, name := range []string{OutName(id), OutName(id) + newFile} {
+		if e, f, err := d.Read(name); err == nil {
+			f.Close()
+			return e, true
+		}
 	}
-	f.Close()
-	return e, true
+	return Envelope{}, false
 }
+
+// Base gives the name of a message without .new.
+func Base(name string) string { return strings.TrimSuffix(name, newFile) }
 
 // Remove takes a file that is done out of the folder. Its envelope goes first: when the server
 // stops in between, the file is seen to be done.
 func (d *Dir) Remove(name string) error {
 	path := d.Path(name)
-	err := os.Remove(path + envelopeFile)
+	err := os.Remove(d.Path(Base(name) + envelopeFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		err = unix.Removexattr(path, attribute)
 	}
@@ -275,10 +304,11 @@ func (d *Dir) Remove(name string) error {
 // rescan is how often Watch reads the whole folder, for what it did not hear about.
 const rescan = 10 * time.Second
 
-// Watch calls found for every message in the folder, first with first true for those there
-// already, and then for new ones as they come, until the context is done. It can call found
-// twice for the same one, and calls it from one goroutine at a time.
-func (d *Dir) Watch(ctx context.Context, found func(name string, first bool)) error {
+// Watch calls found for every message in the folder, those there already first, and then new ones
+// as they come, until the context is done. check tells that it may not be whole: a .new file
+// that was left. It can call found twice for the same one, and calls it from one goroutine at a
+// time.
+func (d *Dir) Watch(ctx context.Context, found func(name string, check bool)) error {
 	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
 	if err != nil {
 		return err
@@ -288,19 +318,24 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, first bool)) er
 	if _, err := unix.InotifyAddWatch(fd, d.path, unix.IN_CREATE|unix.IN_MOVED_TO); err != nil {
 		return err
 	}
-	scan := func(first bool) error {
+	scan := func() error {
 		entries, err := os.ReadDir(d.path)
 		if err != nil {
 			return err
 		}
 		for _, entry := range entries {
-			if message(entry.Name()) && entry.Type().IsRegular() {
-				found(entry.Name(), first)
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			if message(entry.Name()) {
+				found(entry.Name(), false)
+			} else if left(entry) {
+				found(entry.Name(), true)
 			}
 		}
 		return nil
 	}
-	if err := scan(true); err != nil {
+	if err := scan(); err != nil {
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { events.SetReadDeadline(time.Now()) })
@@ -313,7 +348,7 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, first bool)) er
 			return nil
 		}
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			if err := scan(false); err != nil {
+			if err := scan(); err != nil {
 				return err
 			}
 			continue
@@ -326,7 +361,7 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, first bool)) er
 			name := string(buf[at+unix.SizeofInotifyEvent : at+unix.SizeofInotifyEvent+int(event.Len)])
 			at += unix.SizeofInotifyEvent + int(event.Len)
 			if event.Mask&unix.IN_Q_OVERFLOW != 0 {
-				if err := scan(false); err != nil {
+				if err := scan(); err != nil {
 					return err
 				}
 				continue
@@ -338,13 +373,52 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, first bool)) er
 	}
 }
 
-// message tells whether a name is that of a message, and not of an envelope.
-func message(name string) bool {
-	return (strings.HasPrefix(name, In+"-") || strings.HasPrefix(name, Out+"-")) && !strings.HasSuffix(name, envelopeFile)
+// Removed sends on nudge, without waiting, when a message leaves the folder: the role queue took
+// it in. It returns when the context is done.
+func (d *Dir) Removed(ctx context.Context, nudge chan<- struct{}) error {
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	if err != nil {
+		return err
+	}
+	events := os.NewFile(uintptr(fd), "inotify")
+	defer events.Close()
+	if _, err := unix.InotifyAddWatch(fd, d.path, unix.IN_DELETE); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { events.SetReadDeadline(time.Now()) })
+	defer stop()
+	buf := make([]byte, 64<<10)
+	for {
+		_, err := events.Read(buf)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case nudge <- struct{}{}:
+		default:
+		}
+	}
 }
 
-// Leftovers removes envelopes whose message never got its name, because the server stopped
-// in between. Only call it when nobody puts messages in the folder.
+// message tells whether a name is that of a message that is safe, and not of an envelope.
+func message(name string) bool {
+	return (strings.HasPrefix(name, In+"-") || strings.HasPrefix(name, Out+"-")) && !strings.HasSuffix(name, envelopeFile) && !strings.HasSuffix(name, newFile)
+}
+
+// left tells whether an entry is a .new file that was left.
+func left(entry fs.DirEntry) bool {
+	if !message(Base(entry.Name())) || !strings.HasSuffix(entry.Name(), newFile) {
+		return false
+	}
+	info, err := entry.Info()
+	return err == nil && time.Since(info.ModTime()) > stale
+}
+
+// Leftovers removes envelopes whose message never got its name, because the server stopped in
+// between.
 func (d *Dir) Leftovers() error {
 	entries, err := os.ReadDir(d.path)
 	if err != nil {
@@ -355,7 +429,12 @@ func (d *Dir) Leftovers() error {
 		if !isEnvelope {
 			continue
 		}
-		if _, err := os.Stat(d.Path(name)); errors.Is(err, fs.ErrNotExist) {
+		if info, err := entry.Info(); err != nil || time.Since(info.ModTime()) <= stale {
+			continue
+		}
+		_, there := os.Stat(d.Path(name))
+		_, fresh := os.Stat(d.Path(name + newFile))
+		if errors.Is(there, fs.ErrNotExist) && errors.Is(fresh, fs.ErrNotExist) {
 			if err := os.Remove(d.Path(entry.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}

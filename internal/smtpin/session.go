@@ -21,6 +21,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/spf"
 	"github.com/gsid-nl/misiv-server/internal/stats"
@@ -368,13 +369,16 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	}); err != nil {
 		return &result, size, err
 	}
-	arrival, err := s.Store.Deliver(ctx, route, role, stored, received, forwards)
-	if len(arrival.Due) > 0 {
-		s.Outbox.Publish(arrival.Due)
+	judged, err := s.Store.Judge(ctx, route, role, stored)
+	if err != nil {
+		return &result, size, err
 	}
-	s.junkHere = s.junkFor(arrival.Junk)
+	if _, err := s.Folder.Put(queuedir.Envelope{Kind: queuedir.In, Route: &route, Role: role, Received: received, Forwards: forwards, Junk: judged}, stored); err != nil {
+		return &result, size, err
+	}
+	s.junkHere = s.junkFor(judged)
 	for _, f := range route.Forwards {
-		if _, junk := arrival.Junk[f.Account]; junk {
+		if _, junk := judged[f.Account]; junk {
 			continue
 		}
 		for _, to := range f.To {

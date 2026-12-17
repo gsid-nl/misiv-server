@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package outbox takes the mail that people send, in the same way for SMTP and JMAP: it
-// checks that the sender may use the addresses, completes and signs the message, stores it,
-// and tells the queue. The role delivery does the rest.
+// checks that the sender may use the addresses, completes and signs the message, and puts it
+// in the queue folder. The role queue stores it and tells the queue of the role delivery,
+// with Publish, and that one does the rest.
 package outbox
 
 import (
@@ -24,6 +25,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/group"
 	"github.com/gsid-nl/misiv-server/internal/message"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -70,7 +72,9 @@ type Options struct {
 	// Direct can be nil.
 	Direct  Direct
 	Spooler *blob.Spooler
-	Log     *slog.Logger
+	// Folder is the queue folder.
+	Folder queuedir.Putter
+	Log    *slog.Logger
 	// RecipientsPerHour is how many an account may send to: who stole a password sends as
 	// much as it can. 0 is no limit.
 	RecipientsPerHour int
@@ -217,8 +221,8 @@ func (b *Outbox) Recipient(ctx context.Context, addr string) (address.Address, e
 	return to, err
 }
 
-// Send stores a message and starts its delivery. When it returns without an error, the
-// message is safe and will be delivered or bounced. The errors besides those above are
+// Send puts a message in the queue folder. When it returns without an error, the message is
+// safe and will be delivered or bounced. The errors besides those above are
 // message.ErrHeader and message.ErrAuthor; any other is a problem on this server.
 func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	header, bodyStart, err := message.ReadHeader(io.NewSectionReader(m.Content, 0, 1<<62))
@@ -298,19 +302,36 @@ func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	if err := hashed(); err != nil {
 		return Sent{}, err
 	}
-	id, due, err := b.Store.AddOutgoing(ctx, outgoing)
-	if err != nil {
+	// The store makes an earlier time now as well, but the queue folder must say when.
+	if outgoing.SendAt = outgoing.SendAt.UTC().Truncate(time.Millisecond); outgoing.SendAt.Before(now) {
+		outgoing.SendAt = now.UTC().Truncate(time.Millisecond)
+	}
+	if err := b.put(ctx, &outgoing); err != nil {
 		return Sent{}, err
 	}
 	b.add(m.Account, len(m.Recipients))
-	b.publish(due)
 	stats.Count(stats.OutMessages, author.Domain)
 	stats.Add(stats.OutRecipients, int64(len(m.Recipients)), author.Domain)
 	stats.Add(stats.OutBytes, size(m), author.Domain)
-	return Sent{ID: id, MessageID: messageID, Size: size(m), SendAt: due[0].At}, nil
+	return Sent{ID: outgoing.ID, MessageID: messageID, Size: size(m), SendAt: outgoing.SendAt}, nil
 }
 
-// SendOwn stores a message of the server itself, such as a report, and starts its delivery. It has
+// errNoFolder: a server without a queue folder cannot send.
+var errNoFolder = errors.New("there is no queue folder")
+
+// put gives a message its number and puts it in the queue folder.
+func (b *Outbox) put(ctx context.Context, o *store.NewOutgoing) (err error) {
+	if b.Folder == nil {
+		return errNoFolder
+	}
+	if o.ID, err = b.Store.OutgoingID(ctx); err != nil {
+		return err
+	}
+	_, err = b.Folder.Put(queuedir.Envelope{Kind: queuedir.Out, Out: o}, o.Content)
+	return err
+}
+
+// SendOwn puts a message of the server itself, such as a report, in the queue folder. It has
 // a whole header, and no sender, so that there is never an answer to it. It gets the signature of
 // the domain in From.
 func (b *Outbox) SendOwn(ctx context.Context, m Message) error {
@@ -353,12 +374,7 @@ func (b *Outbox) SendOwn(ctx context.Context, m Message) error {
 	if m.AnyEncryption {
 		outgoing.Flags |= store.AnyEncryption
 	}
-	_, due, err := b.Store.AddOutgoing(ctx, outgoing)
-	if err != nil {
-		return err
-	}
-	b.publish(due)
-	return nil
+	return b.put(ctx, &outgoing)
 }
 
 func size(m Message) int64 {

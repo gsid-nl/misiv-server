@@ -197,10 +197,6 @@ func TestServer(t *testing.T) {
 		t.Fatal("the server does not stop")
 	}
 
-	t.Setenv("MISIV_ROLES", "worker,submission")
-	if err := run(context.Background(), []string{"--config", conf}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "role submission: MISIV_LESSORMQ_URL is not set") {
-		t.Errorf("sending without a queue: %v", err)
-	}
 	t.Setenv("MISIV_ROLES", "worker,teapot")
 	if err := run(context.Background(), []string{"--config", conf}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), `unknown role "teapot"`) {
 		t.Errorf("an unknown role: %v", err)

@@ -29,12 +29,17 @@ administrator or a control panel needs to do.
 - **Forwarding** to other servers that survives their checks: SRS for the envelope sender and
   ARC for the results of SPF, DKIM and DMARC.
 - **Spam and security:** SPF, DKIM, DMARC, ARC, blocklists and a per-user Bayes filter built in, plus
-  a filter hook for external filters. The server accepts a message (250) only once it is stored
-  and queued.
+  a filter hook for external filters. The server accepts a message (250) only once it is in the
+  queue folder on the disk.
+- **A queue folder** for everything that comes in or is sent, over SMTP or JMAP: the message with
+  its envelope, in one file that is synced once. The role `queue` takes it into the database, and
+  its file becomes the stored message as it is, without a second write.
 - **Push** to mobile devices through JMAP and Web Push, without keeping an IMAP connection open.
 
-- **One program, several roles.** On one server everything runs in one process; a larger
-  installation runs some of the roles on other servers, with the same program.
+- **One program, several roles.** The package runs two services: `misiv-server` for what clients
+  and other servers connect to, and `misiv-queue` for the queue folder, delivery and the rest, so
+  that each can restart while the other works. A larger installation runs some of the roles on
+  other servers, with the same program.
 
 ## Installing
 
@@ -99,7 +104,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_DOMAIN_BLOCKLISTS` | | blocklists with domains, such as `dbl.spamhaus.org` and `multi.surbl.org`: mail from a domain on one of them, or with a link to it, goes to Junk |
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
-| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `admin`, `delivery`, `worker`) |
+| `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `admin`, `queue`, `delivery`, `worker`). The services of the package set it themselves. `queue` must run on every machine that runs `smtp-in`, `submission`, `jmap` or `worker`: they share the queue folder in `MISIV_DATA_DIR` |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 To send mail, the server also needs a [LessorMQ](https://github.com/gsid-nl/lessormq) server,
@@ -127,14 +132,22 @@ minute of 14 (see [Statistics](docs/admin-api.md#statistics)).
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:
 the server counts on a file being there after a power failure once it is synced.
 
-A message up to 256 KB is first stored in the database, in the transaction that puts it in the
-mailboxes, and the `worker` role moves it to `MISIV_DATA_DIR` within seconds. That takes one
-write to the disk for a message, and less when many come in together. So leave
-`innodb_flush_log_at_trx_commit` at `1`, its default, and make a backup of the database before
-one of the messages. A larger message goes to `MISIV_DATA_DIR` while the transaction commits, and
-the server answers when both are on the disk. When the machine stops before that, the message
-never got an answer: the server removes it when it starts again, and the sender sends it again
-(on Linux, which tells by its `boot_id` that it stopped; elsewhere the file is synced first).
+Every message that comes in over SMTP or is sent is first a file in `MISIV_DATA_DIR/queue`, with
+its envelope in an extended attribute (so the file system must have those: ext4, XFS and Btrfs do),
+and the server answers once that file is synced: one write to the disk. The role `queue` puts it
+in the mailboxes or the queue for delivery, and the file becomes the stored message as it is. The
+file leaves the folder once the database has the commit on its disk: at once with
+`innodb_flush_log_at_trx_commit` at `1`, its default, and a few seconds later otherwise. When the
+server stops, what is in the folder is taken in when it starts again; a message that came in right
+before can then be there twice, as with other mail servers.
+
+A message that a client adds itself (IMAP APPEND, a JMAP upload) of up to 256 KB is first stored
+in the database, in the transaction that puts it in the mailbox, and the `worker` role moves it to
+`MISIV_DATA_DIR` within seconds. So make a backup of the database before one of the messages. A
+larger one goes to `MISIV_DATA_DIR` while the transaction commits, and the server answers when both
+are on the disk. When the machine stops before that, the message never got an answer: the server
+removes it when it starts again (on Linux, which tells by its `boot_id` that it stopped; elsewhere
+the file is synced first).
 The default of 128 MB for `innodb_buffer_pool_size` is little: with enough
 for the mailboxes that people use, opening and searching them does not wait for the disk.
 `bench/run.sh` measures receiving, reading and sending, and compares them with Postfix, Exim and

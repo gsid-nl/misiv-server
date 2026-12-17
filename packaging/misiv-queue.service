@@ -1,0 +1,56 @@
+[Unit]
+Description=Misiv mail server: queue, delivery and worker
+Documentation=https://github.com/gsid-nl/misiv-server/blob/main/docs/install.md
+# This is only the order, for what runs on the same machine. When the database is not there,
+# the server stops, and systemd starts it again until it is.
+After=network-online.target nss-lookup.target mariadb.service mysql.service lessormq.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# The server tells when it works.
+Type=notify
+ExecStart=/usr/bin/misiv-server serve
+# It takes the queue folder into the database, sends, and does what has time. It must run on
+# every machine where misiv-server takes mail in: the queue folder is in StateDirectory.
+Environment=MISIV_ROLES=queue,delivery,worker
+# misiv-server has the default one.
+Environment=MISIV_HTTP_LISTEN=127.0.0.1:8092
+Restart=on-failure
+RestartSec=5
+# A new version can have to change large tables first.
+TimeoutStartSec=infinity
+
+User=misiv-server
+Group=misiv-server
+StateDirectory=misiv-server
+StateDirectoryMode=0750
+UMask=0027
+
+# It needs nothing more than any user can do.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

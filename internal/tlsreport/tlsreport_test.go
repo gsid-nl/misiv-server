@@ -29,6 +29,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -203,6 +204,9 @@ func TestReporter(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	box := outbox.New(outbox.Options{Hostname: "mx.mail.example.com", Store: s, Queue: waiting{}, Spooler: spooler, Log: log})
 	defer box.Close()
+	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), s, box, log); err != nil {
+		t.Fatal(err)
+	}
 
 	type post struct {
 		kind    string

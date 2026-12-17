@@ -20,8 +20,11 @@ if [ -d /run/systemd/system ]; then
 	if [ -z "$2" ]; then
 		echo "Misiv server needs a database, a certificate and its settings before it can start:"
 		echo "https://github.com/gsid-nl/misiv-server/blob/main/docs/install.md"
-	# Only when it was running.
-	elif ! systemctl try-restart misiv-server.service; then
-		echo "The new version of Misiv server does not start: see journalctl -u misiv-server" >&2
+	# Only when it was running. Before, one service did all, and misiv-server starts misiv-queue.
+	elif ! systemctl try-restart misiv-server.service misiv-queue.service; then
+		echo "The new version of Misiv server does not start: see journalctl -u misiv-server -u misiv-queue" >&2
+	fi
+	if [ -n "$2" ] && systemctl is-enabled -q misiv-server.service; then
+		systemctl enable -q misiv-queue.service
 	fi
 fi

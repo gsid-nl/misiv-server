@@ -90,7 +90,7 @@ func TestPut(t *testing.T) {
 	f := newFixture(t)
 	received := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	in := Envelope{Kind: In, Route: &store.Route{Accounts: []uint64{3, 4}}, Role: store.RoleInbox, Received: received, Junk: map[uint64]float64{4: 0.9}}
-	if err := f.Put(in, f.spool([]byte("hello"))); err != nil {
+	if _, err := f.Put(in, f.spool([]byte("hello"))); err != nil {
 		t.Fatal(err)
 	}
 	messages, others := f.names()
@@ -122,7 +122,7 @@ func TestPutFile(t *testing.T) {
 	if err != nil || file == nil {
 		t.Fatalf("no file: %v", err)
 	}
-	if err := f.Put(Envelope{Kind: In, Role: store.RoleInbox}, content); err != nil {
+	if _, err := f.Put(Envelope{Kind: In, Role: store.RoleInbox}, content); err != nil {
 		t.Fatal(err)
 	}
 	messages, _ := f.names()
@@ -146,7 +146,7 @@ func TestLargeEnvelope(t *testing.T) {
 	for range 40 {
 		forwards = append(forwards, store.NewOutgoing{Header: strings.Repeat("X-Long: header\r\n", 10), Sender: "ada@example.com"})
 	}
-	if err := f.Put(Envelope{Kind: In, Role: store.RoleInbox, Forwards: forwards}, f.spool([]byte("hello"))); err != nil {
+	if _, err := f.Put(Envelope{Kind: In, Role: store.RoleInbox, Forwards: forwards}, f.spool([]byte("hello"))); err != nil {
 		t.Fatal(err)
 	}
 	messages, others := f.names()
@@ -170,13 +170,22 @@ func TestLargeEnvelope(t *testing.T) {
 		t.Errorf("removed: %v", err)
 	}
 
-	// One that never got its name is left over.
+	// One that never got its name is left over, once it is old.
 	if err := f.write("in-1"+envelopeFile, []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Put(Envelope{Kind: In, Role: store.RoleInbox, Forwards: forwards}, f.spool([]byte("stays"))); err != nil {
+	if err := f.Leftovers(); err != nil {
 		t.Fatal(err)
 	}
+	if _, others := f.names(); len(others) != 1 {
+		t.Errorf("a new envelope is removed: %v", others)
+	}
+	f.old("in-1" + envelopeFile)
+	if _, err := f.Put(Envelope{Kind: In, Role: store.RoleInbox, Forwards: forwards}, f.spool([]byte("stays"))); err != nil {
+		t.Fatal(err)
+	}
+	messages, _ = f.names()
+	f.old(messages[0] + envelopeFile)
 	if err := f.Leftovers(); err != nil {
 		t.Fatal(err)
 	}
@@ -185,14 +194,23 @@ func TestLargeEnvelope(t *testing.T) {
 	}
 }
 
+// old makes a file look as if it was there for a while.
+func (f *fixture) old(name string) {
+	f.t.Helper()
+	at := time.Now().Add(-2 * stale)
+	if err := os.Chtimes(f.Path(name), at, at); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func TestOut(t *testing.T) {
 	f := newFixture(t)
-	if err := f.Put(Envelope{Kind: Out, Out: &store.NewOutgoing{}}, nil); err == nil {
+	if _, err := f.Put(Envelope{Kind: Out, Out: &store.NewOutgoing{}}, nil); err == nil {
 		t.Error("put without an ID")
 	}
 	ref, _ := f.spool([]byte("sent before")).Ref()
 	out := &store.NewOutgoing{ID: 7, Account: 3, Blob: ref, Offset: 2}
-	if err := f.Put(Envelope{Kind: Out, Out: out}, nil); err != nil {
+	if _, err := f.Put(Envelope{Kind: Out, Out: out}, nil); err != nil {
 		t.Fatal(err)
 	}
 	e, ok := f.Waiting(7)
@@ -208,8 +226,20 @@ func TestOut(t *testing.T) {
 	if _, ok := f.Waiting(7); ok {
 		t.Error("still waiting")
 	}
+	if _, err := f.Put(Envelope{Kind: Out, Out: out}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.Path(OutName(7)), f.Path(OutName(7)+newFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.Waiting(7); !ok {
+		t.Error("a .new file is not waiting")
+	}
+	if err := f.Remove(OutName(7) + newFile); err != nil {
+		t.Fatal(err)
+	}
 	// A file without its envelope is done.
-	if err := f.Put(Envelope{Kind: Out, Out: out}, f.spool([]byte("x"))); err != nil {
+	if _, err := f.Put(Envelope{Kind: Out, Out: out}, f.spool([]byte("x"))); err != nil {
 		t.Fatal(err)
 	}
 	if err := unix.Removexattr(f.Path(OutName(7)), attribute); err != nil {
@@ -222,20 +252,29 @@ func TestOut(t *testing.T) {
 
 func TestWatch(t *testing.T) {
 	f := newFixture(t)
-	if err := f.Put(Envelope{Kind: In}, f.spool([]byte("there"))); err != nil {
+	if _, err := f.Put(Envelope{Kind: In}, f.spool([]byte("there"))); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.write("in-2"+envelopeFile, []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
+	// The server stopped before it renamed this one.
+	name, err := f.Put(Envelope{Kind: In}, f.spool([]byte("left")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.Path(name), f.Path(name+newFile)); err != nil {
+		t.Fatal(err)
+	}
+	f.old(name + newFile)
 	type call struct {
 		name  string
-		first bool
+		check bool
 	}
 	calls := make(chan call, 10)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- f.Watch(ctx, func(name string, first bool) { calls <- call{name, first} }) }()
+	go func() { done <- f.Watch(ctx, func(name string, check bool) { calls <- call{name, check} }) }()
 	next := func() call {
 		t.Helper()
 		select {
@@ -246,13 +285,23 @@ func TestWatch(t *testing.T) {
 			return call{}
 		}
 	}
-	if c := next(); !c.first || !strings.HasPrefix(c.name, "in-") || strings.HasSuffix(c.name, envelopeFile) {
-		t.Errorf("first %+v", c)
+	for range 2 {
+		switch c := next(); {
+		case c.name == name+newFile:
+			if !c.check {
+				t.Error("a .new file without a check")
+			}
+			if e, data := f.read(c.name); e.Kind != In || string(data) != "left" {
+				t.Errorf("got %+v and %q", e, data)
+			}
+		case c.check || !strings.HasPrefix(c.name, "in-") || strings.HasSuffix(c.name, envelopeFile):
+			t.Errorf("first %+v", c)
+		}
 	}
-	if err := f.Put(Envelope{Kind: Out, Out: &store.NewOutgoing{ID: 9}}, nil); err != nil {
+	if _, err := f.Put(Envelope{Kind: Out, Out: &store.NewOutgoing{ID: 9}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if c := next(); c.first || c.name != OutName(9) {
+	if c := next(); c.check || c.name != OutName(9) {
 		t.Errorf("then %+v", c)
 	}
 	cancel()
@@ -268,5 +317,48 @@ func TestWatch(t *testing.T) {
 	case c := <-calls:
 		t.Errorf("also %+v", c)
 	default:
+	}
+}
+
+func TestRemoved(t *testing.T) {
+	f := newFixture(t)
+	name, err := f.Put(Envelope{Kind: In}, f.spool([]byte("x")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nudge := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.Removed(ctx, nudge) }()
+	// Until it watches, a removal is not seen.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		other, err := f.Put(Envelope{Kind: In}, f.spool([]byte("y")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Remove(other); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-nudge:
+		case <-time.After(50 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("no nudge")
+			}
+			continue
+		}
+		break
+	}
+	if err := f.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-nudge:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no nudge")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
 	}
 }

@@ -2,5 +2,5 @@
 set -e
 
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-	systemctl disable --now misiv-server.service
+	systemctl disable --now misiv-server.service misiv-queue.service
 fi

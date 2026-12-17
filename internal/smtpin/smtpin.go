@@ -17,6 +17,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -42,6 +43,9 @@ type Options struct {
 	TLS     *tls.Config
 	Store   *store.Store
 	Spooler *blob.Spooler
+	// Folder is the queue folder, where every message goes before the sender hears that it is
+	// safe.
+	Folder  queuedir.Putter
 	Checker *mailauth.Checker
 	// Listed asks blocklists about the address of a server. It is nil without any.
 	Listed func(context.Context, netip.Addr) []blocklist.Listing

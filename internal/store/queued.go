@@ -103,3 +103,15 @@ func (s *Store) SyncAdopted() error {
 	}
 	return a.SyncAdopted()
 }
+
+// Durable tells how long after a commit the database has it on its disk at the latest: 0 when
+// every commit waits for that.
+func (s *Store) Durable(ctx context.Context) (time.Duration, error) {
+	var each, timeout int
+	err := s.db.QueryRowContext(ctx, "SELECT @@innodb_flush_log_at_trx_commit, @@innodb_flush_log_at_timeout").Scan(&each, &timeout)
+	if err != nil || each == 1 || each == 3 {
+		return 0, err
+	}
+	// Once a timeout it is written, and then synced: two of them, and a moment.
+	return time.Duration(2*max(timeout, 1))*time.Second + time.Second, nil
+}

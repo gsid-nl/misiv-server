@@ -9,7 +9,7 @@ DEB=$(realpath "$1")
 export DEBIAN_FRONTEND=noninteractive
 cd "$(mktemp -d)"
 step() { echo "== $*"; }
-trap '[ $? = 0 ] || { journalctl --no-pager -u misiv-server -u lessormq -n 50 -o cat; echo FAILED; }' EXIT
+trap '[ $? = 0 ] || { journalctl --no-pager -u misiv-server -u misiv-queue -u lessormq -n 50 -o cat; echo FAILED; }' EXIT
 
 step "the package"
 # The machines of GitHub have MySQL, and MariaDB cannot be next to it.
@@ -77,6 +77,9 @@ EOF
 step "start"
 systemctl enable -q --now misiv-server
 curl -fsS http://127.0.0.1:8090/healthz
+# It starts misiv-queue, which takes in what comes in.
+for _ in $(seq 60); do curl -sf http://127.0.0.1:8092/healthz >/dev/null && break; sleep 0.5; done
+curl -fsS http://127.0.0.1:8092/healthz
 issuer() { echo | openssl s_client -connect "127.0.0.1:$1" ${2:+-starttls $2} 2>/dev/null | sed -n 's/^issuer=.*CN *= *//p'; }
 for _ in $(seq 60); do [ -z "$(issuer 993)" ] || break; sleep 0.5; done
 for port in 993 465 443 "25 smtp" "143 imap"; do
@@ -131,9 +134,10 @@ gpg --batch --auto-key-locate clear,nodefault,wkd --locate-keys ada@example.com 
 [ -n "$key" ] && [ "$(fingerprint)" = "$key" ]
 
 step "again, with the package installed over itself"
-before=$(systemctl show -p MainPID --value misiv-server)
+before=$(systemctl show -p MainPID --value misiv-server misiv-queue)
 apt-get -q -y install --reinstall "$DEB" >/dev/null
-[ "$before" != "$(systemctl show -p MainPID --value misiv-server)" ] || { echo "the server was not restarted" >&2; exit 1; }
+after=$(systemctl show -p MainPID --value misiv-server misiv-queue)
+[ "$(comm -12 <(sort <<<"$before") <(sort <<<"$after"))" = "" ] || { echo "the services were not restarted" >&2; exit 1; }
 python3 mail.py second
 
 step "the files of a certificate"
@@ -148,5 +152,5 @@ step "everything belongs to the server"
 
 step "remove"
 apt-get -q -y purge misiv-server >/dev/null
-[ ! -e /etc/misiv-server ] && [ -d /var/lib/misiv-server/blobs ] && ! systemctl is-active -q misiv-server
+[ ! -e /etc/misiv-server ] && [ -d /var/lib/misiv-server/blobs ] && ! systemctl is-active -q misiv-server && ! systemctl is-active -q misiv-queue
 echo OK

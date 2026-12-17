@@ -88,12 +88,13 @@ The other settings are explained there and in the [README](../README.md#settings
 systemctl enable --now misiv-server
 ```
 
-It comes back by itself after a restart of the machine. Some seconds later it has its certificate;
+It starts `misiv-queue` as well, which takes in what comes in and sends what goes out. Both come back
+by themselves after a restart of the machine. Some seconds later it has its certificate;
 until then nobody can connect with encryption. When it does not start or gets no certificate, this
 says why:
 
 ```sh
-journalctl -u misiv-server -n 20
+journalctl -u misiv-server -u misiv-queue -n 20
 ```
 
 Open these ports in the firewall: 25 for mail from other servers, 465 and 587 for mail programs that
@@ -200,9 +201,10 @@ wrong password, so nobody is blocked for that.
 
 ## Good to know
 
-- **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -f`.
-- **Monitoring:** `http://127.0.0.1:8090/healthz` answers 200 as long as the database and the disk
-  work.
+- **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -u misiv-queue -f`.
+- **Monitoring:** `http://127.0.0.1:8090/healthz` (misiv-server) and `http://127.0.0.1:8092/healthz`
+  (misiv-queue) answer 200 as long as the database and the disk work. Mail that waits in
+  `/var/lib/misiv-server/queue` for more than a few seconds means that misiv-queue does not run.
 - **A control panel** uses the [administration API](admin-api.md) on `127.0.0.1:8091`, with a key of
   `misiv-server key:add NAME`.
 - **OpenPGP keys** of the addresses can be [published here](openpgp.md), so that others can send them

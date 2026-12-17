@@ -90,6 +90,13 @@ func submissionGet(ctx context.Context, c *call) (any, error) {
 	for _, b := range list {
 		byID[formatID(submissionPrefix, b.ID)] = b
 	}
+	for _, n := range numbers(submissionPrefix, ids) {
+		if id := formatID(submissionPrefix, n); byID[id].ID == 0 {
+			if b, ok := c.waiting(n); ok {
+				byID[id] = b
+			}
+		}
+	}
 	return c.get(state, ids, func(id string) (object, error) {
 		b, ok := byID[id]
 		if !ok {
@@ -121,6 +128,23 @@ func submissionGet(ctx context.Context, c *call) (any, error) {
 		}
 		return o, nil
 	})
+}
+
+// waiting gives a submission that is still in the queue folder: the role queue did not add it
+// yet.
+func (c *call) waiting(id uint64) (store.Submission, bool) {
+	if c.h.Folder == nil {
+		return store.Submission{}, false
+	}
+	e, ok := c.h.Folder.Waiting(id)
+	if !ok || e.Out == nil || e.Out.Submission == nil || e.Out.Account != c.user.Account {
+		return store.Submission{}, false
+	}
+	b := store.Submission{ID: id, NewSubmission: *e.Out.Submission, SendAt: e.Out.SendAt, Final: !e.Out.SendAt.After(time.Now())}
+	for _, r := range e.Out.Recipients {
+		b.Recipients = append(b.Recipients, store.SubmissionRecipient{Address: r.Address.String()})
+	}
+	return b, true
 }
 
 func deliveryStatus(b store.Submission) any {

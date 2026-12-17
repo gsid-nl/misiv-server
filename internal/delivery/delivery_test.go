@@ -24,6 +24,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/smtpout"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/stats"
@@ -318,6 +319,9 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.options.Outbox = outbox.New(outbox.Options{Hostname: "mx.example.com", Store: f.Store, Queue: f.queue, Spooler: f.spooler, Log: f.options.Log})
 	t.Cleanup(f.options.Outbox.Close)
+	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), f.Store, f.options.Outbox, f.options.Log); err != nil {
+		t.Fatal(err)
+	}
 	return f
 }
 

@@ -24,6 +24,8 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
@@ -31,24 +33,24 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/testdns"
 )
 
-// brokenDisk is a blob store that can fail.
-type brokenDisk struct {
-	blob.Store
+// brokenFolder is a queue folder that can fail.
+type brokenFolder struct {
+	queuedir.Putter
 	err error
 }
 
-func (b *brokenDisk) Put(ctx context.Context, content *blob.Spool) error {
+func (b *brokenFolder) Put(e queuedir.Envelope, content *blob.Spool) (string, error) {
 	if b.err != nil {
-		return b.err
+		return "", b.err
 	}
-	return b.Store.Put(ctx, content)
+	return b.Putter.Put(e, content)
 }
 
 type fixture struct {
 	t          *testing.T
 	store      *store.Store
 	db         *sql.DB
-	disk       *brokenDisk
+	folder     *brokenFolder
 	dns        testdns.Records
 	addr       string
 	ada, grace uint64
@@ -68,8 +70,8 @@ func newFixture(t *testing.T, change func(*Options)) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, db: testdb.New(t), disk: &brokenDisk{Store: disk}, dns: testdns.Records{}, stopped: make(chan error, 1)}
-	f.store = store.New(f.db, f.disk, changes.NewHub())
+	f := &fixture{t: t, db: testdb.New(t), dns: testdns.Records{}, stopped: make(chan error, 1)}
+	f.store = store.New(f.db, disk, changes.NewHub())
 	if err := f.store.AddDomain(ctx, "example.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +100,12 @@ func newFixture(t *testing.T, change func(*Options)) *fixture {
 	if change != nil {
 		change(&o)
 	}
+	folder, err := queuedir.Open(filepath.Join(dir, "queue"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.folder = &brokenFolder{Putter: queueworker.Through{Worker: queueworker.New(queueworker.Options{Dir: folder, Store: f.store, Outbox: o.Outbox, Log: log})}}
+	o.Folder = f.folder
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -374,20 +382,12 @@ func TestStorageFails(t *testing.T) {
 	f := newFixture(t, nil)
 	c := f.connect()
 	large := hello + strings.Repeat("a line of text\r\n", 20_000)
-	f.disk.err = errors.New("no space left on device")
-	c.send(large, "451 4.3.0", "ada@example.com")
-	f.disk.err = nil
-	c.send(large, "250", "ada@example.com")
-
-	// A small one goes to the disk later, so there the database has to fail.
-	if _, err := f.db.Exec("RENAME TABLE pending_blobs TO away"); err != nil {
-		t.Fatal(err)
+	for _, content := range []string{large, hello} {
+		f.folder.err = errors.New("no space left on device")
+		c.send(content, "451 4.3.0", "ada@example.com")
+		f.folder.err = nil
+		c.send(content, "250", "ada@example.com")
 	}
-	c.send(hello, "451 4.3.0", "ada@example.com")
-	if _, err := f.db.Exec("RENAME TABLE away TO pending_blobs"); err != nil {
-		t.Fatal(err)
-	}
-	c.send(hello, "250", "ada@example.com")
 	if n := len(f.messages(f.ada, store.RoleInbox)); n != 2 {
 		t.Errorf("%d messages", n)
 	}
