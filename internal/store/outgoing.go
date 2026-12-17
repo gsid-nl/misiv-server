@@ -60,10 +60,13 @@ const (
 
 // NewOutgoing is a message to send.
 type NewOutgoing struct {
+	// ID is the number it gets, from OutgoingID; 0 is the next one.
+	ID uint64
 	// Account is who sends it; 0 is the server itself.
 	Account uint64
-	// Content has the bytes, or Blob is what has them already.
-	Content *blob.Spool
+	// Content has the bytes, or Blob is what has them already. In the queue folder the file
+	// has them.
+	Content *blob.Spool `json:"-"`
 	Blob    blob.Ref
 	// Offset is how many bytes at the start of them are left out.
 	Offset int64
@@ -101,11 +104,24 @@ type Due struct {
 // safe and will be sent or bounced. The deliveries it gives are for the queue; one that
 // does not get there is found by LostDeliveries.
 func (s *Store) AddOutgoing(ctx context.Context, o NewOutgoing) (id uint64, due []Due, err error) {
+	return s.addOutgoingFrom(ctx, o, false)
+}
+
+// AddOutgoingQueued is AddOutgoing for a message from the queue folder, whose file is a blob
+// already: see Adopt. It returns ErrExists when it was added before.
+func (s *Store) AddOutgoingQueued(ctx context.Context, o NewOutgoing) (id uint64, due []Due, err error) {
+	return s.addOutgoingFrom(ctx, o, true)
+}
+
+func (s *Store) addOutgoingFrom(ctx context.Context, o NewOutgoing, queued bool) (id uint64, due []Due, err error) {
 	incoming, err := s.outgoingBlob(ctx, o)
 	if err != nil {
 		return 0, nil, err
 	}
-	incoming.early = true
+	incoming.early, incoming.placed = !queued, queued
+	if err := s.number(ctx, &o); err != nil {
+		return 0, nil, err
+	}
 	if o.Submission != nil {
 		err = s.change(ctx, o.Account, func(tx *sql.Tx, modseq uint64) (err error) {
 			if id, due, err = s.addOutgoing(ctx, tx, o, incoming); err != nil {
@@ -159,8 +175,11 @@ func (s *Store) addOutgoingRows(ctx context.Context, tx *sql.Tx, o NewOutgoing, 
 	if sendAt.Before(now) {
 		sendAt = now
 	}
-	id, err = insert(ctx, tx, `INSERT INTO outgoing (account_id, blob_hash, blob_offset, size, header, sender, forwarded_for, flags, envelope_id, created_at, send_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, sql.NullInt64{Int64: int64(o.Account), Valid: o.Account != 0}, ref.ID[:], o.Offset,
+	if id = o.ID; id == 0 {
+		return 0, nil, fmt.Errorf("a message to send without a number: %w", ErrInvalid)
+	}
+	_, err = insert(ctx, tx, `INSERT INTO outgoing (id, account_id, blob_hash, blob_offset, size, header, sender, forwarded_for, flags, envelope_id, created_at, send_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, sql.NullInt64{Int64: int64(o.Account), Valid: o.Account != 0}, ref.ID[:], o.Offset,
 		int64(len(o.Header))+ref.Size-o.Offset, []byte(o.Header), o.Sender, o.ForwardedFor, o.Flags, o.EnvelopeID, now, sendAt)
 	if err != nil {
 		return 0, nil, err
@@ -322,9 +341,14 @@ func (s *Store) FinishAttempts(ctx context.Context, attempts []Attempt) (due []D
 	for i, a := range attempts {
 		list[i].Attempt, ids[i] = a, a.Outgoing
 		if a.Report != nil {
-			if list[i].report, err = s.outgoingBlob(ctx, *a.Report); err != nil {
+			report := *a.Report
+			if err := s.number(ctx, &report); err != nil {
 				return nil, err
 			}
+			if list[i].report, err = s.outgoingBlob(ctx, report); err != nil {
+				return nil, err
+			}
+			list[i].Report = &report
 		}
 	}
 	var changed map[uint64]uint64

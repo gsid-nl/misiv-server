@@ -57,6 +57,12 @@ type Store struct {
 
 	// boot is bootID, see placeBlob.
 	boot string
+
+	// ids is the block of numbers for outgoing that this store has, see OutgoingID.
+	ids struct {
+		sync.Mutex
+		next, end uint64
+	}
 }
 
 // New makes a store. Every change is signalled on hub after it is committed.

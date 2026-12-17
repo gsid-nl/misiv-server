@@ -115,6 +115,9 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 		}
 		return done, err
 	}
+	if m.placed {
+		return done, nil
+	}
 	data, small := m.content.Bytes()
 	// Up to a quarter of a spool goes to the database; a larger one would only make it slower.
 	small = small && len(data) <= pendingMax

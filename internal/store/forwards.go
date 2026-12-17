@@ -39,8 +39,9 @@ type Route struct {
 	// Away are those of them that can have an answer for who writes to them.
 	Away     []uint64
 	Forwards []Forward
-	// Skipped says which destinations get nothing, and why. Others do get it.
-	Skipped []error
+	// Skipped says which destinations get nothing, and why. Others do get it. It does not go in
+	// the queue folder.
+	Skipped []error `json:"-"`
 }
 
 // Forward is an address here that sends its mail on to other servers.

@@ -180,6 +180,8 @@ type incoming struct {
 	// Then synced is set, and safe must be called after the commit.
 	early  bool
 	synced func() error
+	// placed: its bytes are a blob already, see Adopt.
+	placed bool
 }
 
 func (s *Store) read(content *blob.Spool) (*incoming, error) {
@@ -276,6 +278,19 @@ type Arrival struct {
 // The quota is not looked at. Route did when the recipient was accepted, and by now the
 // message cannot be refused for one of them.
 func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing) (Arrival, error) {
+	return s.deliver(ctx, to, role, content, receivedAt, forwards, nil, false)
+}
+
+// deliver is Deliver. queued: the message comes from the queue folder, where it was judged
+// already (junk says how), and its file is a blob already.
+func (s *Store) deliver(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing,
+	junk map[uint64]float64, queued bool) (Arrival, error) {
+	forwards = slices.Clone(forwards)
+	for i := range forwards {
+		if err := s.number(ctx, &forwards[i]); err != nil {
+			return Arrival{}, err
+		}
+	}
 	// Always in the same order, so two deliveries never wait for each other.
 	accounts := slices.Clone(to.Accounts)
 	slices.Sort(accounts)
@@ -294,9 +309,11 @@ func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blo
 	if err != nil {
 		return Arrival{}, err
 	}
-	message.early = true
+	message.early, message.placed = !queued, queued
 	if role == RoleInbox {
-		if out.Junk, err = s.judge(ctx, to, accounts, message); err != nil {
+		if queued {
+			out.Junk = junk
+		} else if out.Junk, err = s.judge(ctx, to, accounts, message); err != nil {
 			return Arrival{}, err
 		}
 		forwards = withoutJunk(forwards, to.Forwards, out.Junk)

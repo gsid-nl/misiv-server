@@ -234,6 +234,15 @@ func TestFilter(t *testing.T) {
 	if n := len(f.list(f.account, junk)); n != before+1 {
 		t.Errorf("%d messages came in Junk", n-before)
 	}
+	// Before the queue folder it is judged the same.
+	for body, want := range map[string]int{spamText(100): 1, hamText(200): 0} {
+		if got, err := f.Judge(f.ctx, to, RoleInbox, f.spool(body)); err != nil || len(got) != want || want == 1 && got[f.account] < bayes.Spam {
+			t.Errorf("judged %v, %v", got, err)
+		}
+	}
+	if got, err := f.Judge(f.ctx, to, RoleSent, f.spool(spamText(100))); err != nil || len(got) != 0 {
+		t.Errorf("judged for Sent: %v, %v", got, err)
+	}
 	if n := len(f.list(grace, f.mailbox(grace, RoleInbox))); n != 1 {
 		t.Errorf("another account, which learned nothing, has %d in its inbox", n)
 	}

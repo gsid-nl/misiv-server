@@ -1,0 +1,105 @@
+// Copyright 2026 GSID
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/blob"
+)
+
+// What the queue folder needs: package queuedir has the messages, and the role queue gives them
+// to these.
+
+// idBlock is how many numbers a store takes at a time.
+const idBlock = 100
+
+// OutgoingID gives the number for a new message to send, before it is added. The numbers of the
+// block a store had when it stopped are never used.
+func (s *Store) OutgoingID(ctx context.Context) (uint64, error) {
+	s.ids.Lock()
+	defer s.ids.Unlock()
+	if s.ids.next == s.ids.end {
+		var end uint64
+		err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
+			end, err = next(ctx, tx, "UPDATE sequences SET next = LAST_INSERT_ID(next + ?) WHERE name = 'outgoing'", idBlock)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		s.ids.next, s.ids.end = end-idBlock, end
+	}
+	s.ids.next++
+	return s.ids.next - 1, nil
+}
+
+// number gives o its number when it has none yet. It is done before a transaction: OutgoingID
+// may need a connection of its own.
+func (s *Store) number(ctx context.Context, o *NewOutgoing) (err error) {
+	if o.ID == 0 {
+		o.ID, err = s.OutgoingID(ctx)
+	}
+	return err
+}
+
+// Judge tells which accounts take a message for spam, as Deliver does, before it goes to the
+// queue folder: DeliverQueued gets what it says.
+func (s *Store) Judge(ctx context.Context, to Route, role string, content *blob.Spool) (map[uint64]float64, error) {
+	if role != RoleInbox || to.Trusted || len(to.Accounts) == 0 {
+		return nil, nil
+	}
+	shared, err := s.sharedFilter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !shared && len(to.Taught) == 0 {
+		return nil, nil
+	}
+	accounts := slices.Clone(to.Accounts)
+	slices.Sort(accounts)
+	message, err := s.read(content)
+	if err != nil {
+		return nil, err
+	}
+	return s.judge(ctx, to, slices.Compact(accounts), message)
+}
+
+// DeliverQueued is Deliver for a message from the queue folder: Judge said what is junk, and its
+// file is a blob already (Adopt).
+func (s *Store) DeliverQueued(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing,
+	junk map[uint64]float64) (Arrival, error) {
+	return s.deliver(ctx, to, role, content, receivedAt, forwards, junk, true)
+}
+
+// Adopter is a blob store that can take a file as it is, as blob.Disk does.
+type Adopter interface {
+	Adopt(path string, id blob.ID) error
+	SyncAdopted() error
+}
+
+// ErrNoAdopt: the blob store cannot take a file as it is.
+var ErrNoAdopt = errors.New("the blob store cannot take a file of the queue folder as it is")
+
+// Adopt makes a file of the queue folder the blob id, see blob.Disk.Adopt.
+func (s *Store) Adopt(path string, id blob.ID) error {
+	a, ok := s.blobs.(Adopter)
+	if !ok {
+		return ErrNoAdopt
+	}
+	return a.Adopt(path, id)
+}
+
+// SyncAdopted makes what Adopt did safe, see blob.Disk.SyncAdopted.
+func (s *Store) SyncAdopted() error {
+	a, ok := s.blobs.(Adopter)
+	if !ok {
+		return ErrNoAdopt
+	}
+	return a.SyncAdopted()
+}
