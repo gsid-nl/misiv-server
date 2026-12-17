@@ -72,6 +72,8 @@ else
   export MISIV_SMTP_MAX_CONNECTIONS_PER_IP=1000
   export MISIV_IMAP_LISTEN=127.0.0.1:2143 MISIV_IMAP_TLS_LISTEN= MISIV_IMAP_MAX_CONNECTIONS_PER_IP=20000
   "$TMP/misiv-server" domain:add example.com 2>/dev/null
+  # One RSA signature, as OpenDKIM makes for Postfix: without the Ed25519 key (48 bytes).
+  docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench misiv -e 'DELETE FROM dkim_keys WHERE LENGTH(private_key) < 100'
   seq 0 99 | xargs -P 8 -I{} sh -c "echo testtest | '$TMP/misiv-server' account:add u{}@example.com"
   if [ -n "${BENCH_SEND:-}" ]; then
     docker exec misiv-bench mariadb -h127.0.0.1 -P33063 -uroot -pbench -e 'CREATE DATABASE lessormq'
@@ -94,7 +96,8 @@ fi
 LOAD=()
 if [ -n "${BENCH_SEND:-}" ]; then
   LOAD=(-from u0@example.com -domain example.org)
-  [ "$WHAT" != misiv ] || LOAD+=(-login testtest)
+  # Both with a login, as a mail client.
+  if [ "$WHAT" = misiv ]; then LOAD+=(-login testtest); elif [ "$WHAT" = postfix ]; then LOAD+=(-login test); fi
   delivered() { curl -s http://127.0.0.1:2601/; }
 fi
 wait_for bash -c "exec 3<>/dev/tcp/${ADDR%:*}/${ADDR#*:} && head -c 3 <&3 | grep -q 220"
@@ -162,6 +165,8 @@ N=${BENCH_N:-3000}
 # is slower the first time than it ever is again.
 WARM=${BENCH_WARM:-20000}
 "$TMP/load" -addr "$ADDR" -c 50 -n "$WARM" "${LOAD[@]}" >/dev/null
+# What the server added to a message it sent: both sign with one RSA key.
+[ "$DO" != send ] || echo "signed: $(curl -s http://127.0.0.1:2601/last | grep -i '^dkim-signature' | grep -o ' a=[a-z0-9-]*' | tr -d '\n')"
 "$TMP/load" -addr "$ADDR" -c 10 -n 1200 -size 240000 "${LOAD[@]}" >/dev/null
 total=$((WARM + 1200))
 while [ "$(delivered)" -lt "$total" ]; do sleep 0.1; done

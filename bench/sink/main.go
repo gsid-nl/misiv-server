@@ -25,6 +25,12 @@ func main() {
 	var count, open, most atomic.Int64
 	http.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, count.Load()) })
 	http.HandleFunc("GET /connections", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, most.Swap(0)) })
+	// To see what a server added, as its signatures.
+	http.HandleFunc("GET /last", func(w http.ResponseWriter, r *http.Request) {
+		if header := last.Load(); header != nil {
+			w.Write(*header)
+		}
+	})
 	go func() { log.Fatal(http.ListenAndServe(*status, nil)) }()
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -45,6 +51,9 @@ func main() {
 		}()
 	}
 }
+
+// last is the header of the last message.
+var last atomic.Pointer[[]byte]
 
 func serve(conn net.Conn, delay time.Duration, count *atomic.Int64) {
 	r, w := bufio.NewReaderSize(conn, 64<<10), bufio.NewWriter(conn)
@@ -67,6 +76,8 @@ func serve(conn net.Conn, delay time.Duration, count *atomic.Int64) {
 			answer("250-sink\r\n250-PIPELINING\r\n250-8BITMIME\r\n250 SIZE 100000000")
 		case "DATA":
 			answer("354 go ahead")
+			var header []byte
+			inHeader := true
 			for {
 				line, err := r.ReadSlice('\n')
 				if err != nil && err != bufio.ErrBufferFull {
@@ -75,7 +86,11 @@ func serve(conn net.Conn, delay time.Duration, count *atomic.Int64) {
 				if string(line) == ".\r\n" {
 					break
 				}
+				if inHeader = inHeader && string(line) != "\r\n"; inHeader && len(header) < 64<<10 {
+					header = append(header, line...)
+				}
 			}
+			last.Store(&header)
 			count.Add(1)
 			answer("250 2.0.0 thrown away")
 		case "QUIT":
