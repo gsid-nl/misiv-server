@@ -13,10 +13,10 @@ import (
 
 // Extensions are those this package knows, as require names them.
 var Extensions = []string{
-	"body", "comparator-i;ascii-numeric", "comparator-i;unicode-casemap", "copy", "date", "duplicate", "editheader", "encoded-character",
-	"enotify", "envelope", "environment", "ereject", "fcc", "fileinto", "ihave", "imap4flags", "include", "index", "mailbox", "mailboxid",
-	"regex", "reject", "relational", "spamtest", "spamtestplus", "special-use", "subaddress", "vacation", "vacation-seconds", "variables",
-	"virustest",
+	"body", "comparator-i;ascii-numeric", "comparator-i;unicode-casemap", "copy", "date", "duplicate", "editheader", "enclose",
+	"encoded-character", "enotify", "envelope", "environment", "ereject", "extracttext", "fcc", "fileinto", "foreverypart", "ihave",
+	"imap4flags", "include", "index", "mailbox", "mailboxid", "mime", "regex", "reject", "relational", "replace", "spamtest",
+	"spamtestplus", "special-use", "subaddress", "vacation", "vacation-seconds", "variables", "virustest",
 }
 
 type kind int
@@ -89,6 +89,16 @@ var (
 	}
 )
 
+var (
+	// mimeTags are those of RFC 5703 that look at the parts of a message, and mimeOptions what
+	// header looks at in a field.
+	mimeTags    = map[string]tag{"mime": {ext: "mime"}, "anychild": {ext: "mime"}}
+	mimeOptions = map[string]tag{
+		"type": {ext: "mime", group: "mimeopt"}, "subtype": {ext: "mime", group: "mimeopt"}, "contenttype": {ext: "mime", group: "mimeopt"},
+		"param": {param: kStrings, ext: "mime", group: "mimeopt"},
+	}
+)
+
 var commands = map[string]spec{
 	"require":  {args: []kind{kStrings}},
 	"if":       {tests: 1, block: true},
@@ -126,18 +136,28 @@ var commands = map[string]spec{
 	"addheader":    {ext: "editheader", args: []kind{kString, kString}, tags: map[string]tag{"last": {}}},
 	"deleteheader": {ext: "editheader", args: []kind{kString, kStrings}, tail: 1, tags: merge(compareTags, map[string]tag{"index": {param: kNumber}, "last": {}})},
 	"error":        {ext: "ihave", args: []kind{kString}},
+	"foreverypart": {ext: "foreverypart", tags: map[string]tag{"name": {param: kString}}, block: true},
+	"break":        {ext: "foreverypart", tags: map[string]tag{"name": {param: kString}}},
+	"replace": {ext: "replace", args: []kind{kString}, tags: map[string]tag{
+		"mime": {}, "subject": {param: kString}, "from": {param: kString},
+	}},
+	"enclose": {ext: "enclose", args: []kind{kString}, tags: map[string]tag{"subject": {param: kString}, "headers": {param: kStrings}}},
+	"extracttext": {ext: "extracttext", args: []kind{kString}, tags: map[string]tag{
+		"lower": {group: "case"}, "upper": {group: "case"}, "lowerfirst": {group: "first"}, "upperfirst": {group: "first"},
+		"quotewildcard": {}, "quoteregex": {ext: "regex"}, "length": {}, "encodeurl": {ext: "enotify"}, "first": {param: kNumber},
+	}},
 }
 
 var tests = map[string]spec{
-	"address":       {tags: merge(compareTags, addressTags, indexTags), args: []kind{kStrings, kStrings}},
+	"address":       {tags: merge(compareTags, addressTags, indexTags, mimeTags), args: []kind{kStrings, kStrings}},
 	"allof":         {tests: 2},
 	"anyof":         {tests: 2},
 	"not":           {tests: 1},
 	"envelope":      {ext: "envelope", tags: merge(compareTags, addressTags), args: []kind{kStrings, kStrings}},
-	"exists":        {args: []kind{kStrings}},
+	"exists":        {tags: mimeTags, args: []kind{kStrings}},
 	"false":         {},
 	"true":          {},
-	"header":        {tags: merge(compareTags, indexTags), args: []kind{kStrings, kStrings}},
+	"header":        {tags: merge(compareTags, indexTags, mimeTags, mimeOptions), args: []kind{kStrings, kStrings}},
 	"size":          {tags: map[string]tag{"over": {group: "size"}, "under": {group: "size"}}, args: []kind{kNumber}},
 	"body":          {ext: "body", tags: merge(compareTags, map[string]tag{"raw": {group: "transform"}, "content": {param: kStrings, group: "transform"}, "text": {group: "transform"}}), args: []kind{kStrings}},
 	"string":        {ext: "variables", tags: compareTags, args: []kind{kStrings, kStrings}},
@@ -265,6 +285,8 @@ type checker struct {
 	have map[string]bool
 	// known are the extensions of this server.
 	known map[string]bool
+	// loops are the names of the foreverypart loops around a command, the inner one last.
+	loops []string
 }
 
 func (c *checker) commands(list []*Command, top bool) error {
@@ -314,7 +336,14 @@ func (c *checker) commands(list []*Command, top bool) error {
 		// The block of "if ihave" with an extension this server does not have never runs, and
 		// may use it.
 		if cmd.Block != nil && !c.unknownIhave(cmd) {
-			if err := c.commands(cmd.Block, false); err != nil {
+			if cmd.Name == "foreverypart" {
+				c.loops = append(c.loops, r.str("name"))
+			}
+			err := c.commands(cmd.Block, false)
+			if cmd.Name == "foreverypart" {
+				c.loops = c.loops[:len(c.loops)-1]
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -376,6 +405,14 @@ func (c *checker) test(t *Test) error {
 			}
 		}
 	}
+	if r.has("anychild") && !r.has("mime") {
+		return errorAt(t.Line, "%s: :anychild needs :mime", t.Name)
+	}
+	for _, option := range []string{"type", "subtype", "contenttype", "param"} {
+		if r.has(option) && !r.has("mime") {
+			return errorAt(t.Line, "%s: :%s needs :mime", t.Name, option)
+		}
+	}
 	if r.has("last") && !r.has("index") && t.Name != "duplicate" {
 		return errorAt(t.Line, "%s: :last needs :index", t.Name)
 	}
@@ -435,6 +472,23 @@ func (c *checker) command(cmd *Command) error {
 	case "setflag", "addflag", "removeflag":
 		if len(r.args) == 2 && !validVariable(r.args[0].Strings[0]) {
 			return errorAt(cmd.Line, "%s: %q is not a name for a variable", cmd.Name, r.args[0].Strings[0])
+		}
+	case "break":
+		if len(c.loops) == 0 {
+			return errorAt(cmd.Line, "break is not in a foreverypart")
+		}
+		if name := r.str("name"); r.has("name") && !slices.Contains(c.loops, name) {
+			return errorAt(cmd.Line, "break: no foreverypart around it has the name %q", name)
+		}
+	case "extracttext":
+		if !c.have["variables"] {
+			return errorAt(cmd.Line, "extracttext needs require %q", "variables")
+		}
+		if len(c.loops) == 0 {
+			return errorAt(cmd.Line, "extracttext is not in a foreverypart")
+		}
+		if name := r.args[0].Strings[0]; !validVariable(name) {
+			return errorAt(cmd.Line, "extracttext: %q is not a name for a variable", name)
 		}
 	case "include":
 		if name := r.args[0].Strings[0]; strings.ContainsAny(name, "/\x00") || name == "" || name == "." || name == ".." {

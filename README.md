@@ -208,11 +208,13 @@ Every account can filter its mail with Sieve (RFC 5228): it keeps scripts, and o
 every message that comes in, also one sent from here. Mail programs change the scripts over
 ManageSieve (RFC 5804, port 4190) and JMAP clients with `SieveScript` (RFC 9661). The extensions are
 body, comparator-i;ascii-numeric, comparator-i;unicode-casemap, copy, date, duplicate, editheader,
-encoded-character, enotify (mailto), envelope, environment, ereject, fcc, fileinto, ihave,
-imap4flags, include, index, mailbox, mailboxid, regex, reject, relational, spamtest, spamtestplus,
-special-use, subaddress, vacation, vacation-seconds, variables and virustest. When the scripts of all
-recipients refuse a message, the sender hears it at once; otherwise a report goes to them later. An
-answer while away, or a report, never goes to the sender of spam.
+enclose, encoded-character, enotify (mailto), envelope, environment, ereject, extracttext, fcc,
+fileinto, foreverypart, ihave, imap4flags, include, index, mailbox, mailboxid, mime, regex, reject,
+relational, replace, spamtest, spamtestplus, special-use, subaddress, vacation, vacation-seconds,
+variables and virustest. When the scripts of all recipients refuse a message, the sender hears it at
+once; otherwise a report goes to them later. An answer while away, or a report, never goes to the
+sender of spam. A message that a script changed (editheader, replace, enclose) is a copy of its own
+for that account; redirect sends it as the script made it, but without enclose.
 
 Spam is recognised while the sender is still on the line:
 

@@ -500,7 +500,10 @@ func TestEditHeader(t *testing.T) {
 	if res.Keep {
 		t.Error("the new field was not seen")
 	}
-	h := res.Header
+	if res.Message == nil || res.Message.Body != nil || res.Redirect != res.Message {
+		t.Fatalf("message %+v, redirect %+v", res.Message, res.Redirect)
+	}
+	h := res.Message.Header
 	if h[0].Name != "X-Sieve" || h[len(h)-1].Name != "X-Last" || h[1].Name != "Received" {
 		t.Errorf("header %v", h)
 	}
@@ -512,7 +515,7 @@ func TestEditHeader(t *testing.T) {
 			t.Error("X-Caffeine is still there")
 		}
 	}
-	if res := run(t, `keep;`, in); res.Header != nil {
+	if res := run(t, `keep;`, in); res.Message != nil || res.Redirect != nil {
 		t.Error("an unchanged header is given")
 	}
 }

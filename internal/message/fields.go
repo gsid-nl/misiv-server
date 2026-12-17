@@ -502,3 +502,7 @@ func BaseSubject(subject string) string {
 		subject = short
 	}
 }
+
+// ParseParams reads a value with parameters, such as that of Content-Type: what comes before
+// them, and the parameters by their names in lower case.
+func ParseParams(value string) (string, map[string]string) { return parseParams(value) }

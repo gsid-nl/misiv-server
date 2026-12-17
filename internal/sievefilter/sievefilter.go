@@ -4,8 +4,7 @@
 // Package sievefilter runs the Sieve scripts of the accounts that a message comes in for, and
 // puts what they decide in its route: where it goes in each account (store.Placement), what
 // the worker sends (Action), and what the scripts remember. The caller makes the messages that
-// go on (Result.Redirects) and stores a copy of its own for an account whose script changed
-// the header (Result.Edited).
+// go on (Result.Redirects), and the copies of a message that scripts changed (Result.Copies).
 package sievefilter
 
 import (
@@ -62,13 +61,31 @@ type Message struct {
 
 // Result is what the caller has to do itself.
 type Result struct {
-	// Redirects are messages to send on, for outbox.Forward.
+	// Redirects are messages to send on as they came, for outbox.Forward.
 	Redirects []store.Forward
-	// Edited are the accounts whose script changed the header, with the header they want.
-	Edited map[uint64]message.Header
+	// Copies are the messages that scripts changed, an account after another.
+	Copies []Copy
 	// Rejected: the scripts of all accounts refuse the message, with this reason. Other
 	// servers can be told so at once, and then nothing else happens.
 	Rejected string
+}
+
+// Copy is a message that the script of an account changed, with the Return-Path of this
+// server on top. Keep: the account gets it in place of the message as it came, so it needs a
+// route of its own (Split). Redirects send it on.
+type Copy struct {
+	Account   uint64
+	Keep      bool
+	Message   *sieve.Changed
+	Redirects []store.Forward
+}
+
+// Size is how many bytes the copy of a message is.
+func (c Copy) Size(m Message) int64 { return c.Message.Size(m.Size - m.BodyStart) }
+
+// WriteTo writes the copy of a message.
+func (c Copy) WriteTo(w io.Writer, m Message) error {
+	return c.Message.WriteTo(w, io.NewSectionReader(m.Content, m.BodyStart, m.Size-m.BodyStart))
 }
 
 // Action is something for the worker to send about a message.
@@ -98,7 +115,8 @@ func (f *Filter) Run(ctx context.Context, route *store.Route, m Message) (Result
 			result.Rejected = done.Reject.Reason
 		}
 	}
-	if rejected == 0 || rejected < len(route.Accounts) || len(route.Forwards) > 0 || len(result.Redirects) > 0 {
+	redirected := len(result.Redirects) > 0 || slices.ContainsFunc(result.Copies, func(c Copy) bool { return len(c.Redirects) > 0 })
+	if rejected == 0 || rejected < len(route.Accounts) || len(route.Forwards) > 0 || redirected {
 		result.Rejected = ""
 	}
 	return result, nil
@@ -160,6 +178,7 @@ func (f *Filter) runOne(ctx context.Context, route *store.Route, result *Result,
 		route.Places[to.Account] = place
 	}
 
+	var redirects []store.Forward
 	if len(res.Redirects) > 0 {
 		forward := store.Forward{Address: to.To, Account: to.Account}
 		for _, r := range res.Redirects {
@@ -171,8 +190,24 @@ func (f *Filter) runOne(ctx context.Context, route *store.Route, result *Result,
 			forward.To = append(forward.To, a)
 		}
 		if len(forward.To) > 0 {
-			result.Redirects = append(result.Redirects, forward)
+			redirects = []store.Forward{forward}
 		}
+	}
+	// The account keeps the message as its script made it, and sends on that one, or the one
+	// before enclose.
+	if res.Message != nil {
+		own := Copy{Account: to.Account, Keep: true, Message: withReturnPath(m.Header, res.Message)}
+		if res.Redirect == res.Message {
+			own.Redirects = redirects
+		}
+		result.Copies = append(result.Copies, own)
+	}
+	switch {
+	case len(redirects) == 0 || res.Redirect == res.Message && res.Message != nil:
+	case res.Redirect == nil:
+		result.Redirects = append(result.Redirects, redirects...)
+	default:
+		result.Copies = append(result.Copies, Copy{Account: to.Account, Message: withReturnPath(m.Header, res.Redirect), Redirects: redirects})
 	}
 	add := func(a Action) error {
 		a.To, a.Sender = to.To.String(), m.Sender
@@ -200,27 +235,27 @@ func (f *Filter) runOne(ctx context.Context, route *store.Route, result *Result,
 	for _, d := range res.Duplicates {
 		route.Seen = append(route.Seen, store.SieveSeen{Account: to.Account, Hash: duplicateKey(d.Key), Until: m.Received.Add(d.Period), Refresh: d.Refresh})
 	}
-	if res.Header != nil {
-		if result.Edited == nil {
-			result.Edited = map[uint64]message.Header{}
-		}
-		result.Edited[to.Account] = returnPathFirst(m.Header, res.Header)
-	}
 	return res, nil
 }
 
-// returnPathFirst keeps the Return-Path of this server on top, where it was: addheader puts
-// new fields above it.
-func returnPathFirst(before, after message.Header) message.Header {
+// withReturnPath keeps the Return-Path of this server on top of a message a script changed:
+// addheader puts new fields above it, and enclose makes a header without it.
+func withReturnPath(before message.Header, changed *sieve.Changed) *sieve.Changed {
+	c := *changed
 	if len(before) == 0 || !strings.EqualFold(before[0].Name, "Return-Path") {
-		return after
+		return &c
 	}
-	i := slices.IndexFunc(after, func(f message.Field) bool { return string(f.Raw) == string(before[0].Raw) })
-	if i <= 0 {
-		return after
+	i := slices.IndexFunc(c.Header, func(f message.Field) bool { return string(f.Raw) == string(before[0].Raw) })
+	switch {
+	case i == 0:
+		return &c
+	case i < 0:
+		c.Header = append(message.Header{before[0]}, c.Header...)
+	default:
+		moved := append(message.Header{c.Header[i]}, c.Header[:i]...)
+		c.Header = append(moved, c.Header[i+1:]...)
 	}
-	moved := append(message.Header{after[i]}, after[:i]...)
-	return append(moved, after[i+1:]...)
+	return &c
 }
 
 func duplicateKey(key string) blob.ID { return sha256.Sum256([]byte("duplicate\x00" + key)) }
@@ -475,21 +510,6 @@ func (e *environment) Value(name string) (string, bool) {
 		return "1.0", true
 	}
 	return "", false
-}
-
-// Rewrite writes a message with another header: the one a script made, and the body of the
-// message as it is stored.
-func Rewrite(w io.Writer, header message.Header, content io.ReaderAt, size, bodyStart int64) error {
-	for _, field := range header {
-		if _, err := w.Write(field.Raw); err != nil {
-			return err
-		}
-	}
-	if _, err := io.WriteString(w, "\r\n"); err != nil {
-		return err
-	}
-	_, err := io.Copy(w, io.NewSectionReader(content, bodyStart, size-bodyStart))
-	return err
 }
 
 // Split takes an account out of a route, with what the scripts decided for it: the route of a

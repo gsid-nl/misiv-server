@@ -13,12 +13,15 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
-const graceScript = `require ["fileinto", "mailbox", "imap4flags", "editheader", "copy", "reject"];
+const graceScript = `require ["fileinto", "mailbox", "imap4flags", "editheader", "copy", "reject", "enclose", "replace"];
 if header :contains "subject" "list" { fileinto :create "Lists/IETF"; stop; }
 if header :contains "subject" "drop" { discard; stop; }
 if header :contains "subject" "bounce" { reject "No thanks"; stop; }
 if header :contains "subject" "pass" { redirect "carol@example.net"; stop; }
 if header :contains "subject" "edit" { addheader "X-Sieve" "edited"; redirect :copy "dave@example.net"; stop; }
+if header :contains "subject" "wrap" { enclose :subject "Gevonden" "Verdacht"; redirect :copy "erin@example.net"; stop; }
+if header :contains "subject" "mark" { addheader "X-Before" "1"; redirect :copy "frank@example.net"; enclose "Ingepakt"; stop; }
+if header :contains "subject" "strip" { replace :subject "Leeg" "Weg"; stop; }
 addflag "\\Flagged";
 `
 
@@ -90,5 +93,36 @@ func TestSieve(t *testing.T) {
 	}
 	if n := len(f.messages(f.grace, store.RoleInbox)); n != 2 {
 		t.Errorf("%d in the inbox", n)
+	}
+
+	f.next(q) // the forward of ada@example.com
+
+	// enclose: the account keeps the new message, redirect sends the one that came.
+	c.send(message("wrap it"), "250", "grace@example.com")
+	got = f.messages(f.grace, store.RoleInbox)
+	if len(got) != 3 || !strings.HasPrefix(got[2], "Return-Path: <ada@example.org>\r\n") || !strings.Contains(got[2], "Subject: Gevonden\r\n") ||
+		!strings.Contains(got[2], "Content-Type: message/rfc822\r\n\r\nReturn-Path: <ada@example.org>\r\n") {
+		t.Errorf("enclosed %q", got)
+	}
+	if d, content := f.next(q); len(d.Recipients) != 1 || d.Recipients[0].Address != "erin@example.net" || strings.Contains(content, "Gevonden") ||
+		!strings.Contains(content, "Subject: wrap it\r\n") {
+		t.Errorf("redirect of the enclosed one %+v\n%s", d, content)
+	}
+
+	// What changed before enclose goes on in a copy of its own.
+	c.send(message("mark it"), "250", "grace@example.com")
+	got = f.messages(f.grace, store.RoleInbox)
+	if len(got) != 4 || !strings.Contains(got[3], "Ingepakt") || !strings.Contains(got[3], "X-Before: 1\r\n") {
+		t.Errorf("enclosed %q", got)
+	}
+	if d, content := f.next(q); len(d.Recipients) != 1 || d.Recipients[0].Address != "frank@example.net" || strings.Contains(content, "Ingepakt") ||
+		!strings.Contains(content, "X-Before: 1\r\n") || strings.Contains(content, "Return-Path") {
+		t.Errorf("redirect before enclose %+v\n%s", d, content)
+	}
+
+	c.send(message("strip it"), "250", "grace@example.com")
+	got = f.messages(f.grace, store.RoleInbox)
+	if len(got) != 5 || !strings.Contains(got[4], "Subject: Leeg\r\nOriginal-Subject: strip it\r\n") || !strings.HasSuffix(got[4], "\r\n\r\nWeg") {
+		t.Errorf("replaced %q", got)
 	}
 }

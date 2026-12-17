@@ -77,9 +77,12 @@ type Result struct {
 	Reject    *Reject
 	Vacation  *Vacation
 	Notify    []Notify
-	// Header is the header that addheader and deleteheader made; nil when they did not change
-	// it.
-	Header message.Header
+	// Message is the message as editheader, replace and enclose made it, for keep and
+	// fileinto; nil when they did not change it.
+	Message *Changed
+	// Redirect is what redirect sends: Message, or the message as it was before enclose
+	// (RFC 5703, 6). nil: the message as it came.
+	Redirect *Changed
 	// Duplicates are what the duplicate test has to remember once the message is delivered.
 	Duplicates []Duplicate
 	// Error is what went wrong while the script ran. Then the message is only kept.
@@ -184,6 +187,8 @@ const (
 	goOn control = iota
 	stopAll
 	returnHere
+	// breakHere ends the foreverypart that breakTo names, or the inner one.
+	breakHere
 )
 
 type frame struct {
@@ -204,9 +209,17 @@ type runner struct {
 	actions   int
 	included  []string
 	once      map[string]bool
-	content   *message.Content
 	keepFlags []string
 	kept      bool
+	// body is the body that replace or enclose made; nil when it is that of the message.
+	newBody *patched
+	// current is the message as it is now, once a test or action needed it whole.
+	current  *view
+	loops    []*loop
+	breakTo  string
+	enclosed bool
+	// system are the fields that replace added, which editheader leaves alone.
+	system map[string]bool
 }
 
 // Run runs a script on a message.
@@ -217,7 +230,8 @@ func (s *Script) Run(in Input) *Result {
 	if in.Now.IsZero() {
 		in.Now = time.Now()
 	}
-	r := &runner{in: &in, res: &Result{}, header: in.Message.Header, global: map[string]string{}, implicit: true, once: map[string]bool{}}
+	r := &runner{in: &in, res: &Result{}, header: in.Message.Header, global: map[string]string{}, implicit: true, once: map[string]bool{},
+		system: map[string]bool{}}
 	_, err := r.block(&frame{script: s, vars: map[string]string{}, globals: map[string]bool{}}, s.commands)
 	if err == nil {
 		err = r.conflicts()
@@ -232,8 +246,9 @@ func (s *Script) Run(in Input) *Result {
 			r.res.KeepFlags = r.flags
 		}
 	}
-	if r.edited {
-		r.res.Header = r.header
+	r.res.Message = r.changed()
+	if !r.enclosed {
+		r.res.Redirect = r.res.Message
 	}
 	return r.res
 }
@@ -388,6 +403,17 @@ func (r *runner) command(f *frame, cmd *Command) (control, error) {
 		return goOn, r.deleteHeader(f, rd)
 	case "error":
 		return goOn, runtimeError("%s", r.one(f, rd.args[0]))
+	case "foreverypart":
+		return r.forEveryPart(f, cmd)
+	case "break":
+		r.breakTo = rd.str("name")
+		return breakHere, nil
+	case "replace":
+		return goOn, r.replace(f, rd)
+	case "enclose":
+		return goOn, r.enclose(f, rd)
+	case "extracttext":
+		return goOn, r.extractText(f, rd)
 	default:
 		return goOn, runtimeError("unknown command %s", cmd.Name)
 	}
@@ -441,7 +467,11 @@ func (r *runner) editFlags(f *frame, name string, rd *read) {
 }
 
 func (r *runner) set(f *frame, rd *read) error {
-	value := r.one(f, rd.args[1])
+	return r.store(f, rd.args[0].Strings[0], modify(rd, r.one(f, rd.args[1])))
+}
+
+// modify changes a value as the modifiers of set say.
+func modify(rd *read, value string) string {
 	// From the highest precedence down (RFC 5229, 4.1).
 	switch {
 	case rd.has("lower"):
@@ -467,7 +497,7 @@ func (r *runner) set(f *frame, rd *read) error {
 	if rd.has("length") {
 		value = strconv.Itoa(len([]rune(value)))
 	}
-	return r.store(f, rd.args[0].Strings[0], value)
+	return value
 }
 
 func quoteRegex(s string) string {
@@ -686,12 +716,12 @@ func (r *runner) addHeader(f *frame, rd *read) {
 	} else {
 		h = append(message.Header{field}, h...)
 	}
-	r.header, r.edited = h, true
+	r.header, r.edited, r.current = h, true, nil
 }
 
 func (r *runner) deleteHeader(f *frame, rd *read) error {
 	name := r.one(f, rd.args[0])
-	if protected(name) {
+	if protected(name) || r.system[strings.ToLower(name)] {
 		return nil
 	}
 	var m *matcher
@@ -736,18 +766,19 @@ func (r *runner) deleteHeader(f *frame, rd *read) error {
 			h = append(h, field)
 		}
 	}
-	r.header, r.edited = h, true
+	r.header, r.edited, r.current = h, true, nil
 	return nil
 }
 
 func fieldValue(f message.Field) string { return message.DecodeWords(f.Value()) }
 
-// values gives the values of header fields, all of them or the one :index chooses.
-func (r *runner) values(rd *read, names []string) []message.Field {
+// values gives the fields of a header with these names, all of them or the one :index
+// chooses.
+func values(rd *read, header message.Header, names []string) []message.Field {
 	var list []message.Field
 	for _, name := range names {
 		var fields []message.Field
-		for _, field := range r.header {
+		for _, field := range header {
 			if strings.EqualFold(field.Name, strings.TrimSpace(name)) {
 				fields = append(fields, field)
 			}
@@ -790,36 +821,32 @@ func (r *runner) test(f *frame, t *Test) (bool, error) {
 			}
 		}
 		return all, nil
-	case "exists":
-		for _, name := range r.arg(f, rd.args[0]) {
-			if len(r.values(rd, []string{name})) == 0 {
-				return false, nil
+	case "exists", "header", "address":
+		headers, err := r.headers(rd)
+		if err != nil {
+			return false, err
+		}
+		names := r.arg(f, rd.args[0])
+		for _, h := range headers {
+			if ok, err := r.headerTest(f, t.Name, rd, h, names); ok || err != nil {
+				return ok, err
 			}
 		}
-		return true, nil
+		return false, nil
 	case "size":
+		size := r.in.Message.Size
+		if r.edited || r.newBody != nil {
+			v, err := r.view()
+			if err != nil {
+				return false, err
+			}
+			size = v.size
+		}
 		limit := int64(rd.args[0].Number)
 		if rd.has("over") {
-			return r.in.Message.Size > limit, nil
+			return size > limit, nil
 		}
-		return r.in.Message.Size < limit, nil
-	case "header":
-		var values []string
-		for _, field := range r.values(rd, r.arg(f, rd.args[0])) {
-			values = append(values, fieldValue(field))
-		}
-		return r.compare(f, rd, values, rd.args[1])
-	case "address":
-		var values []string
-		part := addressPartOf(rd)
-		for _, field := range r.values(rd, r.arg(f, rd.args[0])) {
-			for _, a := range message.ParseAddresses(field.Value()) {
-				if v, ok := addressPart(a.Email, part); ok {
-					values = append(values, v)
-				}
-			}
-		}
-		return r.compare(f, rd, values, rd.args[1])
+		return size < limit, nil
 	case "envelope":
 		var values []string
 		part := addressPartOf(rd)
@@ -893,13 +920,13 @@ func (r *runner) test(f *frame, t *Test) (bool, error) {
 		}
 		return true, nil
 	case "date":
-		var values []string
+		var dates []string
 		part := strings.ToLower(r.one(f, rd.args[1]))
 		zone, err := r.zone(f, rd)
 		if err != nil {
 			return false, err
 		}
-		for _, field := range r.values(rd, []string{r.one(f, rd.args[0])}) {
+		for _, field := range values(rd, r.header, []string{r.one(f, rd.args[0])}) {
 			at, ok := message.ParseDate(field.Value())
 			if !ok {
 				continue
@@ -907,9 +934,9 @@ func (r *runner) test(f *frame, t *Test) (bool, error) {
 			if !rd.has("originalzone") {
 				at = at.In(zone)
 			}
-			values = append(values, datePart(at, part))
+			dates = append(dates, datePart(at, part))
 		}
-		return r.compare(f, rd, values, rd.args[2])
+		return r.compare(f, rd, dates, rd.args[2])
 	case "currentdate":
 		zone, err := r.zone(f, rd)
 		if err != nil {
@@ -951,6 +978,39 @@ func (r *runner) test(f *frame, t *Test) (bool, error) {
 		return r.compare(f, rd, []string{strconv.Itoa(r.in.Virus)}, rd.args[0])
 	}
 	return false, runtimeError("unknown test %s", t.Name)
+}
+
+// headerTest runs exists, header or address on one header.
+func (r *runner) headerTest(f *frame, name string, rd *read, h message.Header, names []string) (bool, error) {
+	switch name {
+	case "exists":
+		for _, name := range names {
+			if len(values(rd, h, []string{name})) == 0 {
+				return false, nil
+			}
+		}
+		return true, nil
+	case "header":
+		fields := values(rd, h, names)
+		if rd.has("type") || rd.has("subtype") || rd.has("contenttype") || rd.has("param") {
+			return r.compare(f, rd, r.mimeValues(f, rd, fields), rd.args[1])
+		}
+		var list []string
+		for _, field := range fields {
+			list = append(list, fieldValue(field))
+		}
+		return r.compare(f, rd, list, rd.args[1])
+	}
+	var list []string
+	part := addressPartOf(rd)
+	for _, field := range values(rd, h, names) {
+		for _, a := range message.ParseAddresses(field.Value()) {
+			if v, ok := addressPart(a.Email, part); ok {
+				list = append(list, v)
+			}
+		}
+	}
+	return r.compare(f, rd, list, rd.args[1])
 }
 
 func (r *runner) zone(f *frame, rd *read) (*time.Location, error) {
@@ -1014,11 +1074,11 @@ func (r *runner) duplicate(f *frame, rd *read) bool {
 	case rd.has("uniqueid"):
 		id = r.tagString(f, rd, "uniqueid")
 	case rd.has("header"):
-		if fields := r.values(&read{}, []string{r.tagString(f, rd, "header")}); len(fields) > 0 {
+		if fields := values(&read{}, r.header, []string{r.tagString(f, rd, "header")}); len(fields) > 0 {
 			id = fieldValue(fields[0])
 		}
 	default:
-		if fields := r.values(&read{}, []string{"message-id"}); len(fields) > 0 {
+		if fields := values(&read{}, r.header, []string{"message-id"}); len(fields) > 0 {
 			id = strings.TrimSpace(fields[0].Value())
 		}
 	}
@@ -1037,26 +1097,20 @@ func (r *runner) duplicate(f *frame, rd *read) bool {
 
 // body gives what the body test looks at.
 func (r *runner) body(f *frame, rd *read) ([]string, error) {
-	m := r.in.Message
-	if m.Bytes == nil {
+	if r.in.Message.Bytes == nil && r.newBody == nil {
 		return nil, nil
 	}
+	m, err := r.view()
+	if err != nil {
+		return nil, err
+	}
 	if rd.has("raw") {
-		section, err := message.Section(m.Bytes, m.BodyStart, min(m.Size, m.BodyStart+maxBody))
+		section, err := message.Section(m.r, m.bodyStart, min(m.size, m.bodyStart+maxBody))
 		if err != nil {
 			return nil, err
 		}
 		raw, err := io.ReadAll(section)
 		return []string{string(raw)}, err
-	}
-	if r.content == nil {
-		if r.content = m.Content; r.content == nil {
-			content, err := message.Parse(io.NewSectionReader(m.Bytes, 0, m.Size))
-			if err != nil {
-				return nil, err
-			}
-			r.content = content
-		}
 	}
 	types := []string{"text"}
 	text := true
@@ -1080,7 +1134,7 @@ func (r *runner) body(f *frame, rd *read) ([]string, error) {
 		if p.Multipart() || !contentMatches(p.Type, types) {
 			return nil
 		}
-		value, err := p.Text(m.Bytes, maxBody)
+		value, err := p.Text(m.r, maxBody)
 		if err != nil {
 			return err
 		}
@@ -1090,7 +1144,7 @@ func (r *runner) body(f *frame, rd *read) ([]string, error) {
 		out = append(out, value)
 		return nil
 	}
-	return out, walk(r.content.Body)
+	return out, walk(m.content.Body)
 }
 
 // contentMatches tells whether a type is one of the types of :content: "" is any, "text" is

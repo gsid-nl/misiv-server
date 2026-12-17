@@ -6,8 +6,6 @@ package smtpin
 import (
 	"context"
 	"io"
-	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -22,9 +20,8 @@ import (
 )
 
 // sieve runs the Sieve scripts of the accounts, and puts what they decide in the route. It
-// gives the messages that go on for them. An account whose script changed the header gets a
-// copy of its own in the queue folder. When every account refuses the message, the sender
-// hears that.
+// gives the messages that go on for them, and puts the copies that scripts changed in the
+// queue folder. When every account refuses the message, the sender hears that.
 func (s *session) sieve(ctx context.Context, route *store.Route, role string, incoming, stored *blob.Spool, header message.Header, bodyStart int64,
 	result mailauth.Result, received time.Time, judged map[uint64]float64) ([]store.NewOutgoing, error) {
 	if s.Sieve == nil || role != store.RoleInbox || len(route.Sieve) == 0 {
@@ -45,45 +42,33 @@ func (s *session) sieve(ctx context.Context, route *store.Route, role string, in
 	if sieved.Rejected != "" {
 		return nil, smtpserver.Reply(550, 5, 7, 1, oneLine(sieved.Rejected))
 	}
-	var redirects []store.Forward
-	for _, r := range sieved.Redirects {
-		if _, edited := sieved.Edited[r.Account]; !edited {
-			redirects = append(redirects, r)
-		}
-	}
-	for _, account := range slices.Sorted(maps.Keys(sieved.Edited)) {
-		if err := s.ownCopy(ctx, route, account, sieved, m, role, received, judged); err != nil {
+	for _, c := range sieved.Copies {
+		if err := s.copy(ctx, route, c, m, role, received, judged); err != nil {
 			return nil, err
 		}
 	}
-	if len(redirects) == 0 || s.Outbox == nil {
+	if len(sieved.Redirects) == 0 || s.Outbox == nil {
 		return nil, nil
 	}
-	return s.forward(ctx, redirects, incoming, header, bodyStart, result)
+	return s.forward(ctx, sieved.Redirects, incoming, header, bodyStart, result)
 }
 
-// ownCopy puts a copy with the header a script made in the queue folder, for its account
-// alone.
-func (s *session) ownCopy(ctx context.Context, route *store.Route, account uint64, sieved sievefilter.Result, m sievefilter.Message, role string,
+// copy puts a message that a script changed in the queue folder: for its account alone when
+// it keeps that one, with the messages that send it on.
+func (s *session) copy(ctx context.Context, route *store.Route, c sievefilter.Copy, m sievefilter.Message, role string,
 	received time.Time, judged map[uint64]float64) error {
-	own := sievefilter.Split(route, account)
-	header := sieved.Edited[account]
+	if !c.Keep && (len(c.Redirects) == 0 || s.Outbox == nil) {
+		return nil
+	}
 	copied := s.Spooler.New(1 << 62)
 	defer copied.Close()
-	size := m.Size - m.BodyStart + int64(len(header))*100
-	if err := copied.Fill(size, func(w io.Writer) error { return sievefilter.Rewrite(w, header, m.Content, m.Size, m.BodyStart) }); err != nil {
+	if err := copied.Fill(c.Size(m), func(w io.Writer) error { return c.WriteTo(w, m) }); err != nil {
 		return err
 	}
 	var forwards []store.NewOutgoing
-	var redirects []store.Forward
-	for _, r := range sieved.Redirects {
-		if r.Account == account {
-			redirects = append(redirects, r)
-		}
-	}
-	if len(redirects) > 0 && s.Outbox != nil {
+	if len(c.Redirects) > 0 && s.Outbox != nil {
 		offset := int64(0)
-		if len(header) > 0 && strings.EqualFold(header[0].Name, "Return-Path") {
+		if header := c.Message.Header; len(header) > 0 && strings.EqualFold(header[0].Name, "Return-Path") {
 			offset = int64(len(header[0].Raw))
 		}
 		copiedHeader, copiedBody, err := message.ReadHeader(io.NewSectionReader(copied.Reader(), offset, copied.Size()-offset))
@@ -97,16 +82,25 @@ func (s *session) ownCopy(ctx context.Context, route *store.Route, account uint6
 		if err != nil {
 			return err
 		}
+		notify := store.NotifyFailure
+		if m.Forged {
+			notify = 0
+		}
 		// The script changed what was checked, so it gets no ARC set.
 		if forwards, err = s.Outbox.Forward(ctx, outbox.Incoming{
-			Header: copiedHeader, Body: body, Offset: offset, Sender: s.from, Flags: flags, Notify: store.NotifyFailure,
-		}, redirects); err != nil {
+			Header: copiedHeader, Body: body, Offset: offset, Sender: s.from, Flags: flags, Notify: notify,
+		}, c.Redirects); err != nil {
 			return err
 		}
 	}
+	// A copy that only goes on is a message of its own, for no account here.
+	own := store.Route{Trusted: route.Trusted, Author: route.Author}
 	var junk map[uint64]float64
-	if score, ok := judged[account]; ok {
-		junk = map[uint64]float64{account: score}
+	if c.Keep {
+		own = sievefilter.Split(route, c.Account)
+		if score, ok := judged[c.Account]; ok {
+			junk = map[uint64]float64{c.Account: score}
+		}
 	}
 	_, err := s.Folder.Put(queuedir.Envelope{Kind: queuedir.In, Route: &own, Role: role, Received: received, Forwards: forwards, Junk: junk}, copied)
 	return err

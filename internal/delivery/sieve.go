@@ -5,8 +5,6 @@ package delivery
 
 import (
 	"io"
-	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -37,8 +35,7 @@ func (r *rejected) reply() smtpout.Reply {
 }
 
 // sieve runs the Sieve scripts of the accounts, and puts what they decide in the route. It gives
-// the messages that go on for them. An account whose script changed the header gets a copy of
-// its own.
+// the messages that go on for them, and delivers the copies that scripts changed.
 func (d *deliverer) sieve(route *store.Route, w *item, spool *blob.Spool, now time.Time, notify store.Notify) ([]store.NewOutgoing, error) {
 	if d.Sieve == nil || len(route.Sieve) == 0 {
 		return nil, nil
@@ -55,45 +52,45 @@ func (d *deliverer) sieve(route *store.Route, w *item, spool *blob.Spool, now ti
 	if sieved.Rejected != "" {
 		return nil, &rejected{sieved.Rejected}
 	}
-	for _, account := range slices.Sorted(maps.Keys(sieved.Edited)) {
-		if err := d.ownCopy(route, account, sieved, m, w, now, notify); err != nil {
+	for _, c := range sieved.Copies {
+		if err := d.copy(route, c, m, w, now, notify); err != nil {
 			return nil, err
 		}
 	}
-	return d.redirect(*route, sieved, 0, w, spool, int64(len("Return-Path: <"+w.Sender+">\r\n")), notify)
+	return d.redirect(*route, sieved.Redirects, w, spool, int64(len("Return-Path: <"+w.Sender+">\r\n")), notify)
 }
 
-// redirect makes the messages that go on for the scripts of the accounts in the route: of one
-// account, or of those whose script left the header as it was when account is 0.
-func (d *deliverer) redirect(route store.Route, sieved sievefilter.Result, account uint64, w *item, spool *blob.Spool, offset int64,
+// redirect makes the messages that go on for the scripts of the accounts in the route.
+func (d *deliverer) redirect(route store.Route, redirects []store.Forward, w *item, spool *blob.Spool, offset int64,
 	notify store.Notify) ([]store.NewOutgoing, error) {
-	route.Forwards = nil
-	for _, r := range sieved.Redirects {
-		if _, edited := sieved.Edited[r.Account]; account == 0 && !edited || r.Account == account {
-			route.Forwards = append(route.Forwards, r)
-		}
-	}
+	route.Forwards = redirects
 	if len(route.Forwards) == 0 || d.Outbox == nil {
 		return nil, nil
 	}
 	return d.forward(route, w, spool, offset, notify)
 }
 
-// ownCopy delivers a copy with the header a script made, for its account alone.
-func (d *deliverer) ownCopy(route *store.Route, account uint64, sieved sievefilter.Result, m sievefilter.Message, w *item, now time.Time,
-	notify store.Notify) error {
-	own := sievefilter.Split(route, account)
-	header := sieved.Edited[account]
+// copy delivers a message that a script changed: for its account alone when it keeps that
+// one, with the messages that send it on.
+func (d *deliverer) copy(route *store.Route, c sievefilter.Copy, m sievefilter.Message, w *item, now time.Time, notify store.Notify) error {
+	if !c.Keep && (len(c.Redirects) == 0 || d.Outbox == nil) {
+		return nil
+	}
+	// A copy that only goes on is a message of its own, for no account here.
+	own := store.Route{Trusted: route.Trusted, Author: route.Author}
+	if c.Keep {
+		own = sievefilter.Split(route, c.Account)
+	}
 	copied := d.Spooler.New(1 << 62)
 	defer copied.Close()
-	if err := copied.Fill(m.Size, func(to io.Writer) error { return sievefilter.Rewrite(to, header, m.Content, m.Size, m.BodyStart) }); err != nil {
+	if err := copied.Fill(c.Size(m), func(to io.Writer) error { return c.WriteTo(to, m) }); err != nil {
 		return err
 	}
 	offset := int64(0)
-	if len(header) > 0 && strings.EqualFold(header[0].Name, "Return-Path") {
+	if header := c.Message.Header; len(header) > 0 && strings.EqualFold(header[0].Name, "Return-Path") {
 		offset = int64(len(header[0].Raw))
 	}
-	forwards, err := d.redirect(own, sieved, account, w, copied, offset, notify)
+	forwards, err := d.redirect(own, c.Redirects, w, copied, offset, notify)
 	if err != nil {
 		return err
 	}
