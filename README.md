@@ -152,6 +152,11 @@ signed with a key of this server (VAPID), which the server makes by itself. The 
 them, and calls only public addresses, because it is the client that says where the push service is.
 A new password ends all of them, and a client has to say once in 30 days that it is still there.
 
+A client that comes back after a while asks only what changed since it last looked. For that the
+server remembers what was removed for 90 days, and then the worker forgets it. A JMAP client that
+was away longer reads the mailbox again from the start; an IMAP client that asks with QRESYNC also
+hears about messages that went before it last looked, which it already knew.
+
 People can publish the public OpenPGP key of their address here, and then GnuPG, Thunderbird and
 Misiv find it when somebody writes to them: see [docs/openpgp.md](docs/openpgp.md).
 

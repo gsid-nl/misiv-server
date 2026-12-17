@@ -106,6 +106,12 @@ func Run(ctx context.Context, o Options) error {
 		})
 		return nil
 	})
+	jobs.Go(func() error {
+		repeat(ctx, time.Hour, time.Hour, func() error { return errors.Join(s.MarkHistory(ctx), s.ForgetOldHistory(ctx)) }, func(err error) {
+			log.Error("removing what is known of mail that was removed long ago failed", "error", err)
+		})
+		return nil
+	})
 	if o.Outbox != nil {
 		jobs.Go(func() error {
 			a := answerer{s, o.Outbox, o.Spooler, log}

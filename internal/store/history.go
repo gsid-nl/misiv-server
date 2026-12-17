@@ -41,13 +41,22 @@ func ParseState(text string) (State, error) {
 // State gives the state of an account now. Read it before anything it is the state of:
 // what changes in between is then given once more, and never missed.
 func (s *Store) State(ctx context.Context, account uint64) (State, error) {
-	var state State
-	statement, err := s.often(ctx, "SELECT modseq FROM accounts WHERE id = ?")
-	if err != nil {
-		return state, err
-	}
-	return state, notFound(statement.QueryRowContext(ctx, account).Scan(&state.ModSeq))
+	now, _, err := s.history(ctx, account)
+	return now, err
 }
+
+// history gives the state of an account now, and the MODSEQ from which it is known what was
+// destroyed. See ForgetOldHistory.
+func (s *Store) history(ctx context.Context, account uint64) (now State, from uint64, err error) {
+	statement, err := s.often(ctx, "SELECT modseq, history_from FROM accounts WHERE id = ?")
+	if err != nil {
+		return now, 0, err
+	}
+	return now, from, notFound(statement.QueryRowContext(ctx, account).Scan(&now.ModSeq, &from))
+}
+
+// errTooOld is for a state of before the history that is kept.
+var errTooOld = fmt.Errorf("a state of long ago: %w", ErrInvalid)
 
 // Changes is what changed after a State.
 type Changes struct {
@@ -102,13 +111,16 @@ var changeQueries = map[Kind]string{
 }
 
 // Changes gives what changed of a kind after a state: at most limit objects, in the order of
-// their IDs.
+// their IDs. It returns ErrInvalid for a state that is too old, or not one of the account.
 func (s *Store) Changes(ctx context.Context, account uint64, kind Kind, since State, limit int) (Changes, error) {
 	// What changes from here on is left for the next time, except for an object that was
 	// there already: it is given now and then once more.
-	now, err := s.State(ctx, account)
+	now, from, err := s.history(ctx, account)
 	if err != nil {
 		return Changes{}, err
+	}
+	if since.ModSeq < from {
+		return Changes{}, errTooOld
 	}
 	until := since.Until
 	if until == 0 {
@@ -163,6 +175,7 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 		return now, nil, err
 	}
 	var message, mailbox, thread, delivery, identity, submission, vacation bool
+	var from uint64
 	err = s.db.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ?),
 		EXISTS (SELECT 1 FROM mailboxes WHERE account_id = a.id AND GREATEST(modseq, counts_modseq) > ?)
@@ -173,9 +186,13 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'identity'),
 		EXISTS (SELECT 1 FROM submissions WHERE account_id = a.id AND modseq > ?)
 			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'submission'),
-		EXISTS (SELECT 1 FROM vacations WHERE account_id = a.id AND modseq > ?)
+		EXISTS (SELECT 1 FROM vacations WHERE account_id = a.id AND modseq > ?), a.history_from
 		FROM accounts a WHERE a.id = ?`, append(slices.Repeat([]any{since.ModSeq}, 11), account)...).
-		Scan(&message, &mailbox, &thread, &delivery, &identity, &submission, &vacation)
+		Scan(&message, &mailbox, &thread, &delivery, &identity, &submission, &vacation, &from)
+	if since.ModSeq < from {
+		// Something can have been destroyed that nobody remembers.
+		message, mailbox, thread, identity, submission = true, true, true, true, true
+	}
 	for _, k := range []struct {
 		kind    Kind
 		changed bool

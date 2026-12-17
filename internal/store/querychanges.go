@@ -4,6 +4,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -85,6 +86,9 @@ func (s *Store) QueryChanges(ctx context.Context, account uint64, request Query,
 		upTo = 0
 	}
 	limit = min(limit, MaxQueryChanges)
+	if _, from, err := s.history(ctx, account); err != nil || since.ModSeq < from {
+		return result, cmp.Or(err, errTooOld)
+	}
 	now, steady, err := s.Steady(ctx, account, func(now State) error {
 		if since.Until != 0 || since.ModSeq > now.ModSeq {
 			return fmt.Errorf("the state %s: %w", since, ErrInvalid)

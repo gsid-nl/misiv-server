@@ -31,6 +31,32 @@ func TestSet(t *testing.T) {
 	}
 }
 
+func TestPack(t *testing.T) {
+	for _, s := range []Set{nil, {{1, 1}}, {{1, math.MaxUint32}}, {{5, 7}, {9, 9}, {1000, 90000}, {math.MaxUint32, math.MaxUint32}}} {
+		packed := s.Pack()
+		if got, err := Unpack(packed); err != nil || !slices.Equal(got, s) {
+			t.Errorf("%s: got %s, %v", s, got, err)
+		}
+		if len(packed) > 0 {
+			if got, err := Unpack(packed[:len(packed)-1]); err == nil {
+				t.Errorf("a part of %s is %s", s, got)
+			}
+		}
+	}
+	var large Set
+	for n := uint32(1); n < 200_000; n += 2 {
+		large.Add(n)
+	}
+	if n := len(large.Pack()); n != 200_000 {
+		t.Errorf("%d bytes", n)
+	}
+	for _, wrong := range []string{"\x00\x01", "\x01", "\x80", "\x01\x01\x00\x00", "\x02\xff\xff\xff\xff\x0f", "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"} {
+		if got, err := Unpack([]byte(wrong)); err == nil {
+			t.Errorf("%q is %s", wrong, got)
+		}
+	}
+}
+
 // Every operation gives what it gives with the numbers one by one.
 func TestOperations(t *testing.T) {
 	random := rand.New(rand.NewPCG(1, 2))

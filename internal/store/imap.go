@@ -82,9 +82,20 @@ func (s *Store) uids(ctx context.Context, m Mailbox) (uidset.Set, error) {
 	}
 	if given-here <= here {
 		expunged, err := s.uidList(ctx, "SELECT uid FROM expunged_uids WHERE mailbox_id = ? AND uid < ? ORDER BY uid", m.ID, m.UIDNext)
+		if err != nil {
+			return nil, err
+		}
+		if expunged.Len() < given-here {
+			// After the others, because ForgetOldHistory takes them from there to here.
+			old, err := s.oldExpunged(ctx, s.db, m.ID, "")
+			if err != nil {
+				return nil, err
+			}
+			expunged = uidset.Of(slices.Concat(expunged, old.uids)...)
+		}
 		// Otherwise something was expunged just now.
-		if err != nil || expunged.Len() == given-here {
-			return all.Without(expunged), err
+		if expunged.Len() == given-here {
+			return all.Without(expunged), nil
 		}
 	}
 	return s.uidList(ctx, `SELECT uid FROM mailbox_messages WHERE mailbox_id = ? AND uid < ?
@@ -111,7 +122,8 @@ func (s *Store) uidList(ctx context.Context, query string, args ...any) (uidset.
 const highestModSeq = `GREATEST(b.created_modseq,
 	COALESCE((SELECT MAX(modseq) FROM mailbox_messages WHERE mailbox_id = b.id), 0),
 	COALESCE((SELECT MAX(modseq) FROM deleted_messages WHERE mailbox_id = b.id), 0),
-	COALESCE((SELECT MAX(modseq) FROM expunged_uids WHERE mailbox_id = b.id), 0))`
+	COALESCE((SELECT MAX(modseq) FROM expunged_uids WHERE mailbox_id = b.id), 0),
+	COALESCE((SELECT modseq FROM expunged_sets WHERE mailbox_id = b.id), 0))`
 
 // HighestModSeq gives the MODSEQ of the last change in a mailbox.
 func (s *Store) HighestModSeq(ctx context.Context, account, mailbox uint64) (modseq uint64, err error) {
@@ -142,7 +154,8 @@ type MailboxChanges struct {
 	// Changed are the messages that are new or have other flags, in the order of their UIDs.
 	// They are as with FlagsOnly.
 	Changed []MailboxMessage
-	// Expunged are the UIDs that are gone.
+	// Expunged are the UIDs that are gone. After a state of long ago they can be more than those
+	// that went since then (RFC 7162, 3.2.10.1 allows it).
 	Expunged uidset.Set
 }
 
@@ -159,10 +172,11 @@ func (s *Store) MailboxChanges(ctx context.Context, account, mailbox, since uint
 	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM mailboxes WHERE id = ? AND account_id = ?", mailbox, account).Scan(&one); err != nil {
 		return c, notFound(err)
 	}
-	// One statement sees one state, so a message is in only one of the three.
+	// One statement sees one state, so a message is in only one of them.
 	rows, err := s.db.QueryContext(ctx, `SELECT 0 AS place, uid, flags, keywords, modseq FROM mailbox_messages WHERE mailbox_id = ? AND modseq > ?
 		UNION ALL SELECT 1, uid, flags, keywords, modseq FROM deleted_messages WHERE mailbox_id = ? AND modseq > ?
-		UNION ALL SELECT 2, uid, 0, '', modseq FROM expunged_uids WHERE mailbox_id = ? AND modseq > ?`, mailbox, since, mailbox, since, mailbox, since)
+		UNION ALL SELECT 2, uid, 0, '', modseq FROM expunged_uids WHERE mailbox_id = ? AND modseq > ?
+		UNION ALL SELECT 3, 0, 0, uids, modseq FROM expunged_sets WHERE mailbox_id = ? AND modseq > ?`, mailbox, since, mailbox, since, mailbox, since, mailbox, since)
 	if err != nil {
 		return c, err
 	}
@@ -174,9 +188,14 @@ func (s *Store) MailboxChanges(ctx context.Context, account, mailbox, since uint
 		if err := rows.Scan(&place, &m.UID, &m.Flags, &keywords, &m.ModSeq); err != nil {
 			return err
 		}
-		if place == 2 {
+		switch place {
+		case 2:
 			expunged = append(expunged, uidset.Range{First: m.UID, Last: m.UID})
 			return nil
+		case 3:
+			old, err := uidset.Unpack([]byte(keywords))
+			expunged = append(expunged, old...)
+			return err
 		}
 		m.Keywords, m.Deleted = strings.Fields(keywords), place == 1
 		c.Changed = append(c.Changed, m)

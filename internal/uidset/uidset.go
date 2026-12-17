@@ -6,7 +6,10 @@
 package uidset
 
 import (
+	"encoding/binary"
+	"errors"
 	"iter"
+	"math"
 	"slices"
 	"strconv"
 )
@@ -143,6 +146,36 @@ func (s Set) Append(b []byte) []byte {
 }
 
 func (s Set) String() string { return string(s.Append(nil)) }
+
+// Pack writes the set in few bytes, for Unpack.
+func (s Set) Pack() []byte {
+	var b []byte
+	before := uint32(0)
+	for _, r := range s {
+		b = binary.AppendUvarint(b, uint64(r.First-before))
+		b = binary.AppendUvarint(b, uint64(r.Last-r.First))
+		before = r.Last
+	}
+	return b
+}
+
+// Unpack reads what Pack wrote.
+func Unpack(b []byte) (Set, error) {
+	var s Set
+	before := uint64(0)
+	for len(b) > 0 {
+		gap, n := binary.Uvarint(b)
+		more, m := binary.Uvarint(b[max(n, 0):])
+		if n <= 0 || m <= 0 || gap == 0 || gap > math.MaxUint32 || more > math.MaxUint32 || before+gap+more > math.MaxUint32 {
+			return nil, errors.New("not a set of numbers")
+		}
+		first := before + gap
+		before = first + more
+		s = append(s, Range{uint32(first), uint32(before)})
+		b = b[n+m:]
+	}
+	return s, nil
+}
 
 // Chunks cuts the set in sets of at most numbers numbers in at most ranges ranges.
 func (s Set) Chunks(numbers, ranges int) iter.Seq[Set] {
