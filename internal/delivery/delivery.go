@@ -55,6 +55,12 @@ const (
 	readTogether = 64 << 10
 )
 
+// recordWait is how long a result waits at most for others, to be written down with them: one
+// write to the disk for many deliveries, which leaves the disk to the messages that come in.
+// When the server stops in that time, the message is delivered once more. Postfix has that for
+// seconds too, as it does not sync the removal of a file from its queue.
+var recordWait = time.Second
+
 // Queue says which delivery to try when. See package queue.
 type Queue interface {
 	Add(ctx context.Context, due []store.Due) error
@@ -137,8 +143,10 @@ func Run(ctx context.Context, o Options) error {
 		inHand: map[*item]struct{}{}, destinations: map[string]*destination{},
 	}
 	var tasks errgroup.Group
+	batches := make(chan []result)
+	tasks.Go(func() error { d.collect(batches); return nil })
 	for range recorders {
-		tasks.Go(func() error { d.record(); return nil })
+		tasks.Go(func() error { d.record(batches); return nil })
 	}
 	others, stopOthers := context.WithCancel(work)
 	tasks.Go(func() error { d.repeat(others, lookForLost, d.addLost); return nil })

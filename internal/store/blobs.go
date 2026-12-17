@@ -131,11 +131,21 @@ func (s *Store) LastPendingBlob(ctx context.Context) (last uint64, err error) {
 	return last, err
 }
 
+// sendSoon is how long a message that is only here to be sent stays in the database at most: it
+// is gone within seconds most of the time, and then it never needed a file. One that waits for
+// a slow server longer goes to the disk.
+const sendSoon = 10 * time.Minute
+
 // MovePendingBlobs moves a number of the oldest pending blobs to the blob store, up to the
-// one with the number last, and returns how many, 0 when there are none. Several servers can
-// run it at the same time.
+// one with the number last, and returns how many, 0 when there are none. A message that is
+// being sent and is nowhere else stays, for sendSoon: a finished one has no blob any more.
+// Several servers can run it at the same time.
 func (s *Store) MovePendingBlobs(ctx context.Context, last uint64) (int, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT hash FROM pending_blobs WHERE id <= ? ORDER BY id LIMIT 200", last)
+	rows, err := s.db.QueryContext(ctx, `SELECT p.hash FROM pending_blobs p WHERE p.id <= ? AND NOT (
+		EXISTS (SELECT 1 FROM outgoing o WHERE o.blob_hash = p.hash AND o.created_at > ?)
+		AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.blob_hash = p.hash)
+		AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.hash = p.hash))
+		ORDER BY p.id LIMIT 200`, last, s.now().Add(-sendSoon))
 	if err != nil {
 		return 0, err
 	}

@@ -286,6 +286,10 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	stats.Take()
+	// Most tests do not wait for the results of others.
+	wait := recordWait
+	recordWait = 5 * time.Millisecond
+	t.Cleanup(func() { recordWait = wait })
 	dir := t.TempDir()
 	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
 	if err != nil {
@@ -791,8 +795,12 @@ func TestCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.MovePendingBlobs(t.Context(), 1<<62); err != nil {
+	// Sent long ago, so it is on the disk.
+	if _, err := f.db.Exec("UPDATE outgoing SET created_at = created_at - INTERVAL 1 DAY"); err != nil {
 		t.Fatal(err)
+	}
+	if n, err := f.MovePendingBlobs(t.Context(), 1<<62); err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
 	ref, err := content.Ref()
 	if err != nil {
@@ -850,4 +858,37 @@ func (s *safeBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// What ends close together is written down in one transaction, and a server that stops does not
+// wait for more.
+func TestRecordTogether(t *testing.T) {
+	f := newFixture(t)
+	recordWait = 300 * time.Millisecond
+	f.start()
+	for range 3 {
+		f.send("bob@example.org")
+		time.Sleep(50 * time.Millisecond)
+	}
+	f.eventually("everything is done", f.finished)
+	if n := f.count("SELECT COUNT(DISTINCT finished_at) FROM outgoing"); n != 1 {
+		t.Errorf("written down in %d transactions", n)
+	}
+
+	recordWait = time.Minute
+	f.send("bob@example.org")
+	f.eventually("the message at the other server", func() bool { return len(f.remote.received()) == 4 })
+	stopped := time.Now()
+	f.stop()
+	if time.Since(stopped) > 5*time.Second || !f.finished() {
+		t.Errorf("stopped after %s, finished %t", time.Since(stopped), f.finished())
+	}
+}
+
+func (f *fixture) count(query string) (n int) {
+	f.t.Helper()
+	if err := f.db.QueryRow(query).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
 }

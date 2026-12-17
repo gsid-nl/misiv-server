@@ -73,7 +73,7 @@ go run ./cmd/misiv-server serve
 | Setting | Default | |
 |---|---|---|
 | `MISIV_DATABASE_URL` | | `mysql://user:password@host:3306/name`, or `?socket=/run/mysqld/mysqld.sock` |
-| `MISIV_DATABASE_MAX_CONNECTIONS` | `32` | size of the connection pool |
+| `MISIV_DATABASE_MAX_CONNECTIONS` | `100` | size of the connection pool; each message that comes in or is sent holds one until the database has it on its disk. The database must allow them all: MariaDB and MySQL allow 151 connections unless `max_connections` says otherwise |
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
 | `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |

@@ -150,21 +150,35 @@ func count(w *item, o outcome, state store.RecipientState, expired bool, domain 
 	}
 }
 
-// record writes down results, those that are there at the same moment together: that is one
-// write to the disk.
-func (d *deliverer) record() {
+// collect gathers the results to write down together: what comes within recordWait after the
+// first, up to recordTogether. A server that stops does not wait.
+func (d *deliverer) collect(batches chan<- []result) {
+	defer close(batches)
 	for first := range d.results {
 		list := []result{first}
-		for more := true; more && len(list) < recordTogether; {
+		wait := time.NewTimer(recordWait)
+	gather:
+		for len(list) < recordTogether {
 			select {
 			case r, ok := <-d.results:
-				if more = ok; ok {
-					list = append(list, r)
+				if !ok {
+					break gather
 				}
-			default:
-				more = false
+				list = append(list, r)
+			case <-wait.C:
+				break gather
+			case <-d.stopping:
+				break gather
 			}
 		}
+		wait.Stop()
+		batches <- list
+	}
+}
+
+// record writes down results, each list in one transaction.
+func (d *deliverer) record(batches <-chan []result) {
+	for list := range batches {
 		err := d.write(list)
 		if err == nil {
 			continue

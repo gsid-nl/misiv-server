@@ -139,7 +139,7 @@ const (
 
 var defaults = map[string]string{
 	databaseURL:            "",
-	databaseMaxConnections: "32",
+	databaseMaxConnections: "100",
 	dataDir:                "/var/lib/misiv-server",
 	httpListen:             "127.0.0.1:8090",
 	hostname:               "",

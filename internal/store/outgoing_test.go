@@ -254,6 +254,7 @@ func TestOutgoingKeepsBytes(t *testing.T) {
 
 	// On the disk already: it goes after a day, as everything.
 	_, ids = f.send(NewOutgoing{Content: f.spool("moved"), Recipients: to("a@example.org")})
+	f.clock = f.clock.Add(sendSoon)
 	if _, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil {
 		t.Fatal(err)
 	}
@@ -277,6 +278,7 @@ func TestPendingContent(t *testing.T) {
 		return ref
 	}
 	moved := send("moved")
+	f.clock = f.clock.Add(sendSoon)
 	if _, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil {
 		t.Fatal(err)
 	}
@@ -287,6 +289,30 @@ func TestPendingContent(t *testing.T) {
 	}
 	if got, err := f.PendingContent(f.ctx, nil); err != nil || len(got) != 0 {
 		t.Errorf("of nothing: %v and %v", got, err)
+	}
+}
+
+// A message that is being sent stays in the database for a while, unless it is in a mailbox too.
+func TestMoveWhileSending(t *testing.T) {
+	f := newFixture(t)
+	send := func(text string) blob.ID {
+		ref, _ := f.spool(text).Ref()
+		f.send(NewOutgoing{Content: f.spool(text), Recipients: to("a@example.org")})
+		return ref.ID
+	}
+	sending := send("being sent")
+	// Forwarded, and kept in the inbox too.
+	kept, _ := f.spool("in a mailbox").Ref()
+	if _, err := f.Deliver(f.ctx, Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool("in a mailbox"), f.clock,
+		[]NewOutgoing{{Recipients: to("a@example.org")}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil || n != 1 || f.onDisk(sending) || !f.onDisk(kept.ID) {
+		t.Errorf("moved %d, %v", n, err)
+	}
+	f.clock = f.clock.Add(sendSoon)
+	if n, err := f.MovePendingBlobs(f.ctx, 1<<62); err != nil || n != 1 || !f.onDisk(sending) {
+		t.Errorf("after a while moved %d, %v", n, err)
 	}
 }
 
@@ -448,6 +474,7 @@ func TestFinishWhileMoving(t *testing.T) {
 			}
 			attempts[i] = Attempt{Outgoing: id, Delivery: due[0].Delivery}
 		}
+		f.clock = f.clock.Add(sendSoon)
 		var wg sync.WaitGroup
 		for part := range slices.Chunk(attempts, together/5) {
 			wg.Go(func() {

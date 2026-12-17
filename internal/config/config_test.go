@@ -63,7 +63,7 @@ MISIV_OUTGOING_ADDRESS=192.0.2.5, 2001:db8::5
 	if c.LogLevel != slog.LevelDebug {
 		t.Errorf("the environment does not override the file: %v", c.LogLevel)
 	}
-	if c.DataDir != "/var/lib/misiv-server" || c.DatabaseMaxConnections != 32 {
+	if c.DataDir != "/var/lib/misiv-server" || c.DatabaseMaxConnections != 100 {
 		t.Errorf("defaults: %+v", c)
 	}
 }
