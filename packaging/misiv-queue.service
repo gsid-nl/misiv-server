@@ -15,7 +15,7 @@ ExecStart=/usr/bin/misiv-server serve
 # every machine where misiv-server takes mail in: the queue folder is in StateDirectory.
 Environment=MISIV_ROLES=queue,delivery,worker
 # misiv-server has the default one.
-Environment=MISIV_HTTP_LISTEN=127.0.0.1:8092
+Environment=MISIV_HTTP_LISTEN=127.0.0.1:8093
 Restart=on-failure
 RestartSec=5
 # A new version can have to change large tables first.

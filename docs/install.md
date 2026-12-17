@@ -202,7 +202,7 @@ wrong password, so nobody is blocked for that.
 ## Good to know
 
 - **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -u misiv-queue -f`.
-- **Monitoring:** `http://127.0.0.1:8090/healthz` (misiv-server) and `http://127.0.0.1:8092/healthz`
+- **Monitoring:** `http://127.0.0.1:8090/healthz` (misiv-server) and `http://127.0.0.1:8093/healthz`
   (misiv-queue) answer 200 as long as the database and the disk work. Mail that waits in
   `/var/lib/misiv-server/queue` for more than a few seconds means that misiv-queue does not run.
 - **A control panel** uses the [administration API](admin-api.md) on `127.0.0.1:8091`, with a key of

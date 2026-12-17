@@ -78,8 +78,8 @@ step "start"
 systemctl enable -q --now misiv-server
 curl -fsS http://127.0.0.1:8090/healthz
 # It starts misiv-queue, which takes in what comes in.
-for _ in $(seq 60); do curl -sf http://127.0.0.1:8092/healthz >/dev/null && break; sleep 0.5; done
-curl -fsS http://127.0.0.1:8092/healthz
+for _ in $(seq 60); do curl -sf http://127.0.0.1:8093/healthz >/dev/null && break; sleep 0.5; done
+curl -fsS http://127.0.0.1:8093/healthz
 issuer() { echo | openssl s_client -connect "127.0.0.1:$1" ${2:+-starttls $2} 2>/dev/null | sed -n 's/^issuer=.*CN *= *//p'; }
 for _ in $(seq 60); do [ -z "$(issuer 993)" ] || break; sleep 0.5; done
 for port in 993 465 443 "25 smtp" "143 imap"; do
