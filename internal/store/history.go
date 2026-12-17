@@ -83,6 +83,8 @@ const (
 	KindVacation Kind = "vacation"
 	// KindDelivery changes when there is a new message. It has no Changes.
 	KindDelivery Kind = "delivery"
+	// KindSieve are the Sieve scripts.
+	KindSieve Kind = "sieve"
 
 	// kindReturned are messages that were destroyed and came back with the same ID. To a client
 	// they are new, but who still has an old result of a query can have them in it.
@@ -108,6 +110,8 @@ var changeQueries = map[Kind]string{
 		UNION ALL SELECT object_id, modseq, 0, 0 FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'identity'`,
 	KindSubmission: `SELECT outgoing_id AS id, modseq AS changed, created_modseq AS created, 0 AS own FROM submissions WHERE account_id = ? AND modseq > ?
 		UNION ALL SELECT object_id, modseq, 0, 0 FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'submission'`,
+	KindSieve: `SELECT id, modseq AS changed, created_modseq AS created, 0 AS own FROM sieve_scripts WHERE account_id = ? AND modseq > ?
+		UNION ALL SELECT object_id, modseq, 0, 0 FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'sieve'`,
 }
 
 // Changes gives what changed of a kind after a state: at most limit objects, in the order of
@@ -174,7 +178,7 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 	if now, err = s.State(ctx, account); err != nil || now.ModSeq <= since.ModSeq {
 		return now, nil, err
 	}
-	var message, mailbox, thread, delivery, identity, submission, vacation bool
+	var message, mailbox, thread, delivery, identity, submission, vacation, sieve bool
 	var from uint64
 	err = s.db.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM messages WHERE account_id = a.id AND modseq > ?),
@@ -186,17 +190,19 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'identity'),
 		EXISTS (SELECT 1 FROM submissions WHERE account_id = a.id AND modseq > ?)
 			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'submission'),
-		EXISTS (SELECT 1 FROM vacations WHERE account_id = a.id AND modseq > ?), a.history_from
-		FROM accounts a WHERE a.id = ?`, append(slices.Repeat([]any{since.ModSeq}, 11), account)...).
-		Scan(&message, &mailbox, &thread, &delivery, &identity, &submission, &vacation, &from)
+		EXISTS (SELECT 1 FROM vacations WHERE account_id = a.id AND modseq > ?),
+		EXISTS (SELECT 1 FROM sieve_scripts WHERE account_id = a.id AND modseq > ?)
+			OR EXISTS (SELECT 1 FROM destroyed WHERE account_id = a.id AND modseq > ? AND kind = 'sieve'), a.history_from
+		FROM accounts a WHERE a.id = ?`, append(slices.Repeat([]any{since.ModSeq}, 13), account)...).
+		Scan(&message, &mailbox, &thread, &delivery, &identity, &submission, &vacation, &sieve, &from)
 	if since.ModSeq < from {
 		// Something can have been destroyed that nobody remembers.
-		message, mailbox, thread, identity, submission = true, true, true, true, true
+		message, mailbox, thread, identity, submission, sieve = true, true, true, true, true, true
 	}
 	for _, k := range []struct {
 		kind    Kind
 		changed bool
-	}{{KindMessage, message || thread}, {KindMailbox, mailbox}, {KindThread, thread || delivery}, {KindDelivery, delivery}, {KindIdentity, identity}, {KindSubmission, submission}, {KindVacation, vacation}} {
+	}{{KindMessage, message || thread}, {KindMailbox, mailbox}, {KindThread, thread || delivery}, {KindDelivery, delivery}, {KindIdentity, identity}, {KindSubmission, submission}, {KindVacation, vacation}, {KindSieve, sieve}} {
 		if k.changed {
 			kinds = append(kinds, k.kind)
 		}

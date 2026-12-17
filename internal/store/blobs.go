@@ -265,13 +265,21 @@ func (s *Store) PendingContent(ctx context.Context, ids []blob.ID) (map[blob.ID]
 	})
 }
 
-// OpenBlob opens a blob for an account: one of its messages, or something it uploaded. The
-// ID of a blob is no secret, so for any other it is ErrNotFound.
+// OpenBlob opens a blob for an account: one of its messages, something it uploaded, or one of
+// its Sieve scripts. The ID of a blob is no secret, so for any other it is ErrNotFound.
 func (s *Store) OpenBlob(ctx context.Context, account uint64, id blob.ID) (blob.File, error) {
 	var one int
 	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM messages WHERE blob_hash = ? AND account_id = ?
-		UNION SELECT 1 FROM uploads WHERE hash = ? AND account_id = ? LIMIT 1`, id[:], account, id[:], account).Scan(&one); err != nil {
-		return nil, notFound(err)
+		UNION SELECT 1 FROM uploads WHERE hash = ? AND account_id = ? LIMIT 1`, id[:], account, id[:], account).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+		// A Sieve script is in the database.
+		var content []byte
+		err := s.db.QueryRowContext(ctx, "SELECT content FROM sieve_scripts WHERE account_id = ? AND hash = ? LIMIT 1", account, id[:]).Scan(&content)
+		if err != nil {
+			return nil, notFound(err)
+		}
+		return blob.Blob{ID: id, Data: content}.File(), nil
+	} else if err != nil {
+		return nil, err
 	}
 	f, err := s.OpenKnownBlob(ctx, id)
 	if errors.Is(err, blob.ErrNotFound) {
@@ -356,7 +364,8 @@ func (s *Store) knownBlobs(ctx context.Context, part byte) (known map[blob.ID]bo
 const andUnused = `
 	AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.blob_hash = blobs.hash)
 	AND NOT EXISTS (SELECT 1 FROM deleted_messages WHERE deleted_messages.blob_hash = blobs.hash)
-	AND NOT EXISTS (SELECT 1 FROM outgoing WHERE outgoing.blob_hash = blobs.hash)`
+	AND NOT EXISTS (SELECT 1 FROM outgoing WHERE outgoing.blob_hash = blobs.hash)
+	AND NOT EXISTS (SELECT 1 FROM sieve_actions WHERE sieve_actions.blob_hash = blobs.hash)`
 
 // RemoveUnusedBlobs removes the blobs no message has used for a day, and returns how many.
 // Several servers can run it at the same time.

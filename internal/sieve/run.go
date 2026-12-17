@@ -150,9 +150,11 @@ type Duplicate struct {
 	Refresh bool
 }
 
+// MaxRedirects is how many times a script can send a message on at most.
+const MaxRedirects = 4
+
 const (
 	maxActions   = 32
-	maxRedirects = 4
 	maxIncludes  = 10
 	maxVariables = 255
 	maxValue     = 4096
@@ -333,8 +335,8 @@ func (r *runner) command(f *frame, cmd *Command) (control, error) {
 			return goOn, runtimeError("redirect: %q is not an address", to)
 		}
 		if !slices.ContainsFunc(r.res.Redirects, func(d Redirect) bool { return strings.EqualFold(d.Address, to) }) {
-			if len(r.res.Redirects) == maxRedirects {
-				return goOn, runtimeError("more than %d redirects", maxRedirects)
+			if len(r.res.Redirects) == MaxRedirects {
+				return goOn, runtimeError("more than %d redirects", MaxRedirects)
 			}
 			if err := r.action(); err != nil {
 				return goOn, err

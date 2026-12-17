@@ -43,7 +43,7 @@ type object map[string]any
 // has tells whether the server has a capability.
 func (h *Handler) has(capability string) bool {
 	switch capability {
-	case coreCapability, mailCapability, vapidCapability, openpgpCapability:
+	case coreCapability, mailCapability, vapidCapability, openpgpCapability, sieveCapability:
 		return true
 	case submissionCapability, vacationCapability:
 		return h.Outbox != nil
@@ -103,6 +103,7 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 			mailCapability:    object{},
 			vapidCapability:   object{"applicationServerKey": h.PushKey},
 			openpgpCapability: object{"keyUrl": base + "/jmap/openpgp/{address}", "maxSizeKey": openpgp.MaxKey},
+			sieveCapability:   object{"implementation": "Misiv server"},
 		},
 		"accounts": object{account: object{
 			"name": address, "isPersonal": true, "isReadOnly": false,
@@ -110,9 +111,9 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 				"maxMailboxesPerEmail": nil, "maxMailboxDepth": store.MaxMailboxDepth, "maxSizeMailboxName": 255,
 				// In a message a file is a third larger, because of base64.
 				"maxSizeAttachmentsPerEmail": h.MaxUploadBytes / 4 * 3, "emailQuerySortOptions": sortOptions, "mayCreateTopLevelMailbox": true,
-			}},
+			}, sieveCapability: sieveAccountCapability()},
 		}},
-		"primaryAccounts": object{mailCapability: account},
+		"primaryAccounts": object{mailCapability: account, sieveCapability: account},
 		"username":        address,
 		"apiUrl":          base + "/jmap/api",
 		"downloadUrl":     base + "/jmap/download/{accountId}/{blobId}/{name}?type={type}",

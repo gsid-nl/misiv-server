@@ -135,7 +135,7 @@ func (f *fixture) call(calls ...string) []string {
 	for i := 0; i < len(calls); i += 2 {
 		list = append(list, fmt.Sprintf("[%q, %s, \"c%d\"]", calls[i], f.fill(calls[i+1]), i/2))
 	}
-	using := `"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"`
+	using := `"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:sieve"`
 	if f.handler.Outbox != nil {
 		using += `, "urn:ietf:params:jmap:submission"`
 	}

@@ -167,7 +167,7 @@ var (
 )
 
 // readArgs sorts the arguments into tags and the rest, as the spec says.
-func readArgs(name string, s spec, args []Arg, have map[string]bool) (*read, error) {
+func readArgs(name string, line int, s spec, args []Arg, have map[string]bool) (*read, error) {
 	r := &read{tags: map[string]Arg{}}
 	groups := map[string]string{}
 	for i := 0; i < len(args); i++ {
@@ -207,7 +207,7 @@ func readArgs(name string, s spec, args []Arg, have map[string]bool) (*read, err
 	}
 	n := len(s.args)
 	if len(r.args) < n-s.lead-s.tail || len(r.args) > n {
-		return nil, errorAt(lineOf(args), "%s takes %s, not %d", name, count(s), len(r.args))
+		return nil, errorAt(line, "%s takes %s, not %d", name, count(s), len(r.args))
 	}
 	kinds := s.args
 	if len(r.args) < n {
@@ -223,13 +223,6 @@ func readArgs(name string, s spec, args []Arg, have map[string]bool) (*read, err
 		}
 	}
 	return r, nil
-}
-
-func lineOf(args []Arg) int {
-	if len(args) > 0 {
-		return args[0].Line
-	}
-	return 0
 }
 
 func fits(k kind, a Arg) bool {
@@ -296,7 +289,7 @@ func (c *checker) commands(list []*Command, top bool) error {
 			return errorAt(cmd.Line, "%s without if", cmd.Name)
 		}
 		previous = cmd.Name
-		r, err := readArgs(cmd.Name, s, cmd.Args, c.have)
+		r, err := readArgs(cmd.Name, cmd.Line, s, cmd.Args, c.have)
 		if err != nil {
 			return err
 		}
@@ -356,7 +349,7 @@ func (c *checker) test(t *Test) error {
 	if s.ext != "" && !c.have[s.ext] {
 		return errorAt(t.Line, "%s needs require %q", t.Name, s.ext)
 	}
-	r, err := readArgs(t.Name, s, t.Args, c.have)
+	r, err := readArgs(t.Name, t.Line, s, t.Args, c.have)
 	if err != nil {
 		return err
 	}

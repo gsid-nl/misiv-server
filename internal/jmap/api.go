@@ -64,6 +64,13 @@ func init() {
 
 		"VacationResponse/get": {vacationCapability, vacationGet},
 		"VacationResponse/set": {vacationCapability, vacationSet},
+
+		"SieveScript/get":          {sieveCapability, sieveGet},
+		"SieveScript/changes":      {sieveCapability, sieveChanges},
+		"SieveScript/query":        {sieveCapability, sieveQuery},
+		"SieveScript/queryChanges": {sieveCapability, noQueryChanges},
+		"SieveScript/set":          {sieveCapability, sieveSet},
+		"SieveScript/validate":     {sieveCapability, sieveValidate},
 	}
 }
 

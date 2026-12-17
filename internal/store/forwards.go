@@ -37,11 +37,20 @@ type Route struct {
 	// account that wrote to them before.
 	Author address.Address
 	// Away are those of them that can have an answer for who writes to them.
-	Away     []uint64
+	Away []uint64
+	// Sieve are those of them that have an active Sieve script, with the address the message
+	// came to.
+	Sieve    []SieveRecipient `json:",omitempty"`
 	Forwards []Forward
 	// Skipped says which destinations get nothing, and why. Others do get it. It does not go in
 	// the queue folder.
 	Skipped []error `json:"-"`
+}
+
+// SieveRecipient is an account with an active Sieve script, and the address of the envelope.
+type SieveRecipient struct {
+	Account uint64
+	To      address.Address
 }
 
 // Forward is an address here that sends its mail on to other servers.
@@ -67,6 +76,11 @@ func (r *Route) Add(other Route) {
 	for _, account := range other.Away {
 		if !slices.Contains(r.Away, account) {
 			r.Away = append(r.Away, account)
+		}
+	}
+	for _, sr := range other.Sieve {
+		if !slices.ContainsFunc(r.Sieve, func(o SieveRecipient) bool { return o.Account == sr.Account }) {
+			r.Sieve = append(r.Sieve, sr)
 		}
 	}
 	for _, f := range other.Forwards {
@@ -140,6 +154,7 @@ func (r *router) add(ctx context.Context, a address.Address) error {
 		return fmt.Errorf("%s: it goes through more than %d addresses", a, maxRoute)
 	}
 	r.seen[found.address] = true
+	to := a
 	a = found.address
 	var account uint64
 	if found.account != 0 && (found.keep || len(found.forwards) == 0) {
@@ -152,6 +167,9 @@ func (r *router) add(ctx context.Context, a address.Address) error {
 			}
 			if found.away {
 				r.route.Away = append(r.route.Away, account)
+			}
+			if found.sieve {
+				r.route.Sieve = append(r.route.Sieve, SieveRecipient{Account: account, To: to})
 			}
 		}
 	}
@@ -195,7 +213,9 @@ type found struct {
 	// filters: the account has a spam filter that learned enough.
 	filters bool
 	// away: it has an answer for who writes to it.
-	away     bool
+	away bool
+	// sieve: it has an active Sieve script.
+	sieve    bool
 	forwards []destination
 }
 
@@ -217,12 +237,12 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 	var forwards bool
 	var f found
 	var catchAll sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
 		LEFT JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).
-		Scan(&domain, &catchAll, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away)
+		Scan(&domain, &catchAll, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away, &f.sieve)
 	if errors.Is(err, sql.ErrNoRows) {
 		return found{}, ErrNoDomain
 	}
@@ -267,7 +287,7 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 // away, which would tell who sends spam that somebody reads it.
 func (s *Store) caught(ctx context.Context, a address.Address, account int64) (found, error) {
 	f := found{address: a, keep: true}
-	err := s.db.QueryRowContext(ctx, "SELECT id, used_bytes, quota_bytes, filters_spam FROM accounts WHERE id = ?", account).Scan(&f.account, &f.used, &f.quota, &f.filters)
+	err := s.db.QueryRowContext(ctx, "SELECT id, used_bytes, quota_bytes, filters_spam, has_sieve FROM accounts WHERE id = ?", account).Scan(&f.account, &f.used, &f.quota, &f.filters, &f.sieve)
 	return f, notFound(err)
 }
 
