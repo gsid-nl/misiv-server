@@ -181,7 +181,8 @@ type incoming struct {
 	// Then synced is set, and safe must be called after the commit.
 	early  bool
 	synced func() error
-	// placed: its bytes are a blob already, see Adopt.
+	// placed: its bytes are a blob already, see Adopt. Otherwise they go to the blob store in the
+	// transaction.
 	placed bool
 }
 
@@ -312,7 +313,7 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 	if err != nil {
 		return Arrival{}, err
 	}
-	message.early, message.placed = !queued, queued
+	message.early, message.placed = !queued, queued && s.adopts()
 	if role == RoleInbox {
 		if queued {
 			out.Junk = junk

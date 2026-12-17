@@ -36,6 +36,9 @@ type Config struct {
 	// DataDir holds the messages (blobs/), messages being received (spool/) and the queue folder
 	// (queue/): one file system, so a file there becomes a blob as it is.
 	DataDir string
+	// WarrenFSURL, WarrenFSBucket and WarrenFSToken are a WarrenFS that keeps the messages instead
+	// of blobs/ in DataDir: its address, the app bucket and the token of that app.
+	WarrenFSURL, WarrenFSBucket, WarrenFSToken string
 	// HTTPListen is the address of the HTTP server, with /healthz.
 	HTTPListen string
 	// Hostname is the name of this server in the MX records; the server greets with it.
@@ -106,6 +109,9 @@ const (
 	databaseURL            = "MISIV_DATABASE_URL"
 	databaseMaxConnections = "MISIV_DATABASE_MAX_CONNECTIONS"
 	dataDir                = "MISIV_DATA_DIR"
+	warrenFSURL            = "MISIV_WARRENFS_URL"
+	warrenFSBucket         = "MISIV_WARRENFS_BUCKET"
+	warrenFSToken          = "MISIV_WARRENFS_TOKEN"
 	httpListen             = "MISIV_HTTP_LISTEN"
 	hostname               = "MISIV_HOSTNAME"
 	smtpListen             = "MISIV_SMTP_LISTEN"
@@ -162,6 +168,9 @@ var defaults = map[string]string{
 	sendmailAccount:        "",
 	lessorMQURL:            "",
 	lessorMQKey:            "",
+	warrenFSURL:            "",
+	warrenFSBucket:         "misiv",
+	warrenFSToken:          "",
 	relay:                  "",
 	outgoingAddress:        "",
 	deliveriesAtOnce:       "500",
@@ -260,6 +269,9 @@ func parse(values map[string]string) (Config, error) {
 		ManageSieveListen:   values[manageSieveListen],
 		LessorMQURL:         values[lessorMQURL],
 		LessorMQKey:         values[lessorMQKey],
+		WarrenFSURL:         values[warrenFSURL],
+		WarrenFSBucket:      values[warrenFSBucket],
+		WarrenFSToken:       values[warrenFSToken],
 		Relay:               values[relay],
 		FilterURL:           values[filterURL],
 		FilterPassword:      values[filterPassword],
@@ -328,6 +340,9 @@ func parse(values map[string]string) (Config, error) {
 	}
 	if (c.LessorMQURL == "") != (c.LessorMQKey == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", lessorMQURL, lessorMQKey)
+	}
+	if (c.WarrenFSURL == "") != (c.WarrenFSToken == "") {
+		return c, fmt.Errorf("%s and %s belong together: set both or none", warrenFSURL, warrenFSToken)
 	}
 	mb, err := strconv.ParseInt(values[maxMessageMB], 10, 64)
 	if err != nil || mb < 1 || mb > 1024 {

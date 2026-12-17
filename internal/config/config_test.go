@@ -79,6 +79,7 @@ func TestLoadRefuses(t *testing.T) {
 		"relative path":   {db + "MISIV_DATA_DIR=data", "not an absolute path"},
 		"hostname":        {db + "MISIV_HOSTNAME=mail", "MISIV_HOSTNAME"},
 		"no key":          {db + "MISIV_TLS_CERTIFICATE=/etc/ssl/mail.pem", "set both or none"},
+		"no token":        {db + "MISIV_WARRENFS_URL=http://127.0.0.1:7480", "MISIV_WARRENFS_URL and MISIV_WARRENFS_TOKEN belong together"},
 		"two ways":        {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=letsencrypt\nMISIV_TLS_CERTIFICATE=/a.pem\nMISIV_TLS_KEY=/b.pem", "one of them is enough"},
 		"no name":         {db + "MISIV_ACME=letsencrypt", "MISIV_ACME needs MISIV_HOSTNAME"},
 		"authority":       {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=yes", "not letsencrypt or an https address"},

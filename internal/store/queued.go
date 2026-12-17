@@ -72,7 +72,7 @@ func (s *Store) Judge(ctx context.Context, to Route, role string, content *blob.
 }
 
 // DeliverQueued is Deliver for a message from the queue folder, with the name of its file:
-// Judge said what is junk, and its file is a blob already (Adopt). It gives ErrExists for a file
+// Judge said what is junk, and its file is a blob already when the store adopts it. It gives ErrExists for a file
 // that was taken in before: the server stopped before it was removed.
 func (s *Store) DeliverQueued(ctx context.Context, name string, to Route, role string, content *blob.Spool, receivedAt time.Time,
 	forwards []NewOutgoing, junk map[uint64]float64) (Arrival, error) {
@@ -95,6 +95,13 @@ func (s *Store) RemoveOldTaken(ctx context.Context) error {
 type Adopter interface {
 	Adopt(path string, id blob.ID) error
 	SyncAdopted() error
+}
+
+// adopts tells whether the blob store takes the files of the queue folder as they are. When it
+// does not, such as WarrenFS, the bytes of a message from there go to it as those of any other.
+func (s *Store) adopts() bool {
+	_, ok := s.blobs.(Adopter)
+	return ok
 }
 
 // ErrNoAdopt: the blob store cannot take a file as it is.

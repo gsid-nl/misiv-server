@@ -450,7 +450,15 @@ func (s *Server) certifyKeyDirectories() error {
 
 // Open connects to the database, brings its schema up to date and opens the messages.
 func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, error) {
-	blobs, err := blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
+	var (
+		blobs blob.Store
+		err   error
+	)
+	if c.WarrenFSURL != "" {
+		blobs, err = blob.NewWarrenFS(c.WarrenFSURL, c.WarrenFSBucket, c.WarrenFSToken)
+	} else {
+		blobs, err = blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
+	}
 	if err != nil {
 		return nil, err
 	}

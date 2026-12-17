@@ -208,10 +208,14 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 			w.Log.Warn("a queue file that is not whole is removed", "name", name)
 			return false, nil
 		}
-		if err := w.Store.Adopt(w.Dir.Path(name), e.Ref.ID); err != nil {
+		// A blob store that cannot adopt it gets its bytes with the message.
+		switch err := w.Store.Adopt(w.Dir.Path(name), e.Ref.ID); {
+		case err == nil:
+			adopted = true
+		case !errors.Is(err, store.ErrNoAdopt):
 			return false, err
 		}
-		adopted, content = true, blob.FileSpool(f, e.Ref)
+		content = blob.FileSpool(f, e.Ref)
 	}
 	var due []store.Due
 	switch {

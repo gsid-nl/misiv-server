@@ -5,10 +5,12 @@ package queueworker
 
 import (
 	"context"
+	"crypto/sha256"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,12 +35,18 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWith(t, func(d *blob.Disk) blob.Store { return d })
+}
+
+// newFixtureWith gives the store the blob store that blobs makes of a Disk.
+func newFixtureWith(t *testing.T, blobs func(*blob.Disk) blob.Store) *fixture {
+	t.Helper()
 	dir := t.TempDir()
 	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, store: store.New(testdb.New(t), disk, changes.NewHub())}
+	f := &fixture{t: t, store: store.New(testdb.New(t), blobs(disk), changes.NewHub())}
 	if f.spooler, err = blob.NewSpooler(filepath.Join(dir, "spool")); err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +181,51 @@ func TestRun(t *testing.T) {
 	}
 	if len(got) != 3 || !got["there before"] || !got["left"] || !got["new"] {
 		t.Errorf("the inbox has %v", got)
+	}
+}
+
+// remote is a blob store that cannot take a file as it is, as WarrenFS.
+type remote struct{ blob.Store }
+
+// A blob store that cannot adopt a queue file gets its bytes with the message.
+func TestRunWithoutAdopt(t *testing.T) {
+	var blobs blob.Store
+	f := newFixtureWith(t, func(d *blob.Disk) blob.Store {
+		blobs = remote{d}
+		return blobs
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	w := New(Options{Dir: f.dir, Store: f.store, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	go func() { stopped <- w.Run(ctx) }()
+	text := "Subject: uploaded\r\n\r\nhello\r\n"
+	f.in(text)
+	id, err := f.store.OutgoingID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := store.NewOutgoing{ID: id, Account: f.ada, Recipients: []store.NewRecipient{{Address: address.Address{Local: "bob", Domain: "example.org"}}}}
+	out.Content = f.spool("Subject: out\r\n\r\nbye\r\n")
+	if _, err := f.dir.Put(queuedir.Envelope{Kind: queuedir.Out, Out: &out}, out.Content); err != nil {
+		t.Fatal(err)
+	}
+	f.empty()
+	cancel()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if got := f.inbox(); !slices.Equal(got, []string{"uploaded"}) {
+		t.Errorf("the inbox has %v", got)
+	}
+	for _, body := range []string{text, "Subject: out\r\n\r\nbye\r\n"} {
+		b, err := blobs.Open(t.Context(), blob.ID(sha256.Sum256([]byte(body))))
+		if err != nil {
+			t.Fatalf("%q: %v", body, err)
+		}
+		if got, err := io.ReadAll(b); err != nil || string(got) != body {
+			t.Errorf("the blob has %q, %v", got, err)
+		}
+		b.Close()
 	}
 }
 

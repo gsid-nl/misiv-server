@@ -81,6 +81,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_DATABASE_URL` | | `mysql://user:password@host:3306/name`, or `?socket=/run/mysqld/mysqld.sock` |
 | `MISIV_DATABASE_MAX_CONNECTIONS` | `100` | size of the connection pool; each message that comes in or is sent holds one until the database has it on its disk. The database must allow them all: MariaDB and MySQL allow 151 connections unless `max_connections` says otherwise |
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
+| `MISIV_WARRENFS_URL`, `MISIV_WARRENFS_BUCKET`, `MISIV_WARRENFS_TOKEN` | bucket `misiv` | a WarrenFS that keeps the messages instead of `MISIV_DATA_DIR`, which then has only the queue folder: its address, the app it knows this server by, and the token of that app |
 | `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |
 | `MISIV_SMTP_MAX_CONNECTIONS`, `MISIV_SMTP_MAX_CONNECTIONS_PER_IP` | `1000`, `50` | connections from other servers at one time |
@@ -137,7 +138,8 @@ the server counts on a file being there after a power failure once it is synced.
 Every message that comes in over SMTP or is sent is first a file in `MISIV_DATA_DIR/queue`, with
 its envelope in an extended attribute (so the file system must have those: ext4, XFS and Btrfs do),
 and the server answers once that file is synced: one write to the disk. The role `queue` puts it
-in the mailboxes or the queue for delivery, and the file becomes the stored message as it is. The
+in the mailboxes or the queue for delivery, and the file becomes the stored message as it is (with
+WarrenFS it sends the file there, and the database gets the message once WarrenFS has it). The
 file leaves the folder once the database has the commit on its disk: at once with
 `innodb_flush_log_at_trx_commit` at `1`, its default, and a few seconds later otherwise. When the
 server stops, what is in the folder is taken in when it starts again; a message that came in right
