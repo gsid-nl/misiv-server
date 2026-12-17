@@ -89,6 +89,7 @@ func (h *handler) addAccount(r *http.Request) (answer, error) {
 		Address, Name string
 		Aliases       []string
 		Password      *string
+		PasswordHash  *string
 		QuotaBytes    *int64
 	}
 	if err := read(r, &in); err != nil {
@@ -112,7 +113,7 @@ func (h *handler) addAccount(r *http.Request) (answer, error) {
 	if a.Quota, err = quota(in.QuotaBytes); err != nil {
 		return answer{}, err
 	}
-	if a.PasswordHash, err = hash(in.Password); err != nil {
+	if a.PasswordHash, err = hashOf(in.Password, in.PasswordHash); err != nil {
 		return answer{}, err
 	}
 	if _, err := h.Store.AddAccount(r.Context(), a); err != nil {
@@ -140,8 +141,19 @@ func quota(bytes *int64) (int64, error) {
 	return *bytes, nil
 }
 
-// hash gives the hash of a password, which is empty for none.
-func hash(pw *string) (string, error) {
+// hashOf gives the hash of a password, or the one of another mail server, which is empty for
+// none.
+func hashOf(pw, imported *string) (string, error) {
+	if imported != nil {
+		if pw != nil {
+			return "", invalid("password and passwordHash: one of them is enough")
+		}
+		h, err := password.Imported(*imported)
+		if err != nil {
+			return "", invalid("passwordHash: %v", err)
+		}
+		return h, nil
+	}
 	if pw == nil {
 		return "", nil
 	}
@@ -170,10 +182,11 @@ func (h *handler) changeAccount(r *http.Request) (answer, error) {
 		return answer{}, err
 	}
 	var in struct {
-		Name       *string
-		Password   maybe[string]
-		QuotaBytes maybe[int64]
-		Suspended  *bool
+		Name         *string
+		Password     maybe[string]
+		PasswordHash *string
+		QuotaBytes   maybe[int64]
+		Suspended    *bool
 	}
 	if err := read(r, &in); err != nil {
 		return answer{}, err
@@ -191,8 +204,8 @@ func (h *handler) changeAccount(r *http.Request) (answer, error) {
 		}
 		u.Quota = &n
 	}
-	if in.Password.set {
-		text, err := hash(in.Password.value)
+	if in.Password.set || in.PasswordHash != nil {
+		text, err := hashOf(in.Password.value, in.PasswordHash)
 		if err != nil {
 			return answer{}, err
 		}

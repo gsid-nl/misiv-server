@@ -105,6 +105,46 @@ func TestLogin(t *testing.T) {
 }
 
 // counted gives what was counted since the last time, as name/domain.
+// An account from another mail server gets a hash of Argon2id when it logs in.
+func TestUpgrade(t *testing.T) {
+	blobs, err := blob.NewDisk(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(testdb.New(t), blobs, changes.NewHub())
+	ctx := context.Background()
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	old := "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+	ada, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "ada", Domain: "example.com"}, PasswordHash: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(s, slog.New(slog.DiscardHandler))
+	from := netip.MustParseAddr("192.0.2.1")
+	if _, err := a.Login(ctx, from, "ada@example.com", "Hello world"); !errors.Is(err, ErrWrong) {
+		t.Errorf("a wrong password: %v", err)
+	}
+	if _, hash, _ := s.Login(ctx, "ada", "example.com"); hash != old {
+		t.Errorf("a wrong password changed the hash to %q", hash)
+	}
+	user, err := a.Login(ctx, from, "ada@example.com", "Hello world!")
+	if err != nil || user.Account != ada {
+		t.Fatalf("%+v, %v", user, err)
+	}
+	_, hash, err := s.Login(ctx, "ada", "example.com")
+	if err != nil || password.Outdated(hash) || user.PasswordHash() != hash {
+		t.Errorf("the hash is %q, the login has %q: %v", hash, user.PasswordHash(), err)
+	}
+	if still, err := a.Still(ctx, user); !still || err != nil {
+		t.Errorf("still: %v, %v", still, err)
+	}
+	if again, err := a.Login(ctx, from, "ada@example.com", "Hello world!"); err != nil || again.PasswordHash() != hash {
+		t.Errorf("again: %+v, %v", again, err)
+	}
+}
+
 func counted() map[string]int64 {
 	m := map[string]int64{}
 	for _, st := range stats.Take() {

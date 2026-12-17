@@ -335,8 +335,16 @@ func TestAccounts(t *testing.T) {
 	f.steps(step{"PATCH /v1/accounts/ada@example.com", `{"password": "battery staple"}`, `200 {"hasPassword": true}`})
 	login("correct horse", false)
 	login("battery staple", true)
-	f.steps(step{"PATCH /v1/accounts/ada@example.com", `{"password": null}`, `200 {"hasPassword": false}`})
+	// From another mail server.
+	f.steps(
+		step{"PATCH /v1/accounts/ada@example.com", `{"passwordHash": "{BLF-CRYPT}$2y$05$ACTljjeqRDalvgRiT/C2iuWFs1SXBtbXRJ2mW8kmDB.luxj8g9epC"}`, `200 {"hasPassword": true}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"passwordHash": "{SSHA}abc"}`, `400`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"passwordHash": "$6$x$y", "password": "correct horse"}`, `400 {"message": "password and passwordHash: one of them is enough"}`},
+	)
 	login("battery staple", false)
+	login("secret", true)
+	f.steps(step{"PATCH /v1/accounts/ada@example.com", `{"password": null}`, `200 {"hasPassword": false}`})
+	login("secret", false)
 
 	f.steps(
 		step{"POST /v1/accounts/ada@example.com/aliases", `{"address": "sales@example.com"}`, `201 {"aliases": ["sales@example.com", "info@example.org"]}`},

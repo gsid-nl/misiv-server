@@ -242,6 +242,17 @@ func (s *Store) UpdateAccount(ctx context.Context, account uint64, u AccountUpda
 	})
 }
 
+// UpgradePassword gives an account a new hash of the same password, when it still has the old
+// one, and tells whether it did. Unlike a new password, devices that hear about changes go on.
+func (s *Store) UpgradePassword(ctx context.Context, account uint64, old, hash string) (bool, error) {
+	result, err := s.exec(ctx, "UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ?", hash, account, old)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 // lockAccount locks the row of an account, or returns ErrNotFound when that was removed.
 func lockAccount(ctx context.Context, tx *sql.Tx, account uint64) error {
 	var id uint64

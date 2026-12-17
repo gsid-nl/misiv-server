@@ -118,7 +118,7 @@ A new account needs only an address:
 {"address": "ada@example.com", "name": "Ada Lovelace", "password": "correct horse", "quotaBytes": 10737418240, "aliases": ["info@example.com"]}
 ```
 
-This is what comes back, and `PATCH` takes `name`, `password`, `quotaBytes` and `suspended`:
+This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `quotaBytes` and `suspended`:
 
 ```json
 {"id": 7, "address": "ada@example.com", "aliases": ["info@example.com"], "name": "Ada Lovelace", "usedBytes": 52428800,
@@ -127,6 +127,11 @@ This is what comes back, and `PATCH` takes `name`, `password`, `quotaBytes` and 
 
 - `password` has at least 8 characters. The server keeps only a hash of it (Argon2id). With `null`
   nobody can log in.
+- `passwordHash`, instead of `password`, is the hash that another mail server has, so an account
+  moves with its password: as Dovecot writes it, such as `{BLF-CRYPT}$2y$05$...`, with
+  `{SHA512-CRYPT}`, `{SHA256-CRYPT}`, `{MD5-CRYPT}`, `{CRYPT}` or `{ARGON2ID}`, or a hash of
+  `crypt(3)` without the part in braces (`$6$...`, `$5$...`, `$1$...`, `$2y$...`). The first time
+  somebody logs in with it, the server makes an Argon2id hash of the password.
 - `quotaBytes` is `null` for no limit. A full account gets no new mail.
 - `suspended` keeps people out without losing their password: nobody can log in or send, and mail
   still comes in. What is in [the queue](#the-queue) still goes out. Who is connected is out within a few minutes. The same goes for a new password.

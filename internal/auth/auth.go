@@ -149,7 +149,7 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 			}
 			ok, err := password.Verify(compare, pw)
 			if err != nil {
-				return false, err
+				return verified{}, err
 			}
 			ok = ok && hash != ""
 			a.remember(k, ok)
@@ -158,13 +158,17 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 				stats.Count(stats.LoginsFailed, user.Address.Domain)
 				// packaging/crowdsec reads this line.
 				a.log.Warn("login failed", "address", username, "ip", from.String())
+				return verified{}, nil
 			}
-			return ok, nil
+			return verified{ok: true, hash: a.upgrade(ctx, user.Account, username, hash, pw)}, nil
 		})
 		if err != nil {
 			return User{}, err
 		}
-		ok = result.(bool)
+		v := result.(verified)
+		if ok = v.ok; v.hash != "" {
+			user.hash = v.hash
+		}
 	}
 	if !ok {
 		return User{}, ErrWrong
@@ -177,6 +181,35 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 	}
 	a.recent[short] = recent{user, now.Add(recentTime)}
 	return user, nil
+}
+
+// verified is what a check of a password found: whether it was right, and the new hash of an
+// outdated one.
+type verified struct {
+	ok   bool
+	hash string
+}
+
+// upgrade gives an account that came from another mail server, with a hash of another kind, one
+// of Argon2id for the password that was right, and returns that hash. It returns "" when the hash
+// was not outdated, or when it changed meanwhile. Who logged in with the old hash elsewhere is
+// out within minutes, as after a new password, and logs in again with the new one.
+func (a *Authenticator) upgrade(ctx context.Context, account uint64, username, hash, pw string) string {
+	if !password.Outdated(hash) {
+		return ""
+	}
+	newHash := password.Hash(pw)
+	changed, err := a.store.UpgradePassword(ctx, account, hash, newHash)
+	if err != nil {
+		a.log.Error("storing a new hash of a password", "address", username, "error", err)
+		return ""
+	}
+	if !changed {
+		return ""
+	}
+	a.remember(a.key(username, newHash, pw), true)
+	a.log.Info("a password got a hash of Argon2id", "address", username)
+	return newHash
 }
 
 // Still tells whether somebody who logged in before still can: a connection can be open for

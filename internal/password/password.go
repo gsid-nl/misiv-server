@@ -1,7 +1,8 @@
 // Copyright 2026 GSID
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Package password hashes passwords with Argon2id.
+// Package password hashes passwords with Argon2id. It also checks the hashes that other mail
+// servers keep, so that their accounts can move here with the passwords they have.
 package password
 
 import (
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // The cost of a new hash: 19 MiB, two passes, one thread (the OWASP recommendation). Mail
@@ -27,8 +29,8 @@ const (
 	keyLen  = 32
 )
 
-// ErrFormat: the hash is not one this package made.
-var ErrFormat = errors.New("not an argon2id hash")
+// ErrFormat: the hash is not one this package knows.
+var ErrFormat = errors.New("not a password hash of a kind that is known")
 
 // shortest is how many characters a password has at least.
 const shortest = 8
@@ -50,8 +52,62 @@ func Hash(password string) string {
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key))
 }
 
-// Verify tells whether password is the one that was hashed.
+// Verify tells whether password is the one that was hashed: with Argon2id, or one of the hashes
+// that Imported takes.
 func Verify(hash, password string) (bool, error) {
+	switch {
+	case strings.HasPrefix(hash, "$argon2id$"):
+		return verifyArgon2(hash, password)
+	case strings.HasPrefix(hash, "$2a$"), strings.HasPrefix(hash, "$2b$"), strings.HasPrefix(hash, "$2y$"):
+		err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+			return false, nil
+		}
+		if err != nil {
+			return false, ErrFormat
+		}
+		return true, nil
+	}
+	return verifyCrypt(hash, password)
+}
+
+// Outdated tells whether a hash is of another kind than Hash makes now, so that it is made again
+// when somebody logs in with the right password.
+func Outdated(hash string) bool {
+	return !strings.HasPrefix(hash, fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$", argon2.Version, memory, passes, threads))
+}
+
+// Imported gives the hash that this package keeps for a password of another mail server, as
+// Dovecot has it: {BLF-CRYPT}, {SHA512-CRYPT}, {SHA256-CRYPT}, {MD5-CRYPT}, {CRYPT} or
+// {ARGON2ID} with the hash, or the hash of crypt(3) without a scheme. A password in plain text,
+// {PLAIN} or {CLEARTEXT}, gets an Argon2id hash.
+func Imported(text string) (string, error) {
+	scheme, hash := "CRYPT", text
+	if rest, ok := strings.CutPrefix(text, "{"); ok {
+		var found bool
+		if scheme, hash, found = strings.Cut(rest, "}"); !found {
+			return "", ErrFormat
+		}
+		scheme = strings.ToUpper(scheme)
+	}
+	switch scheme {
+	case "PLAIN", "CLEARTEXT", "CLEAR":
+		if hash == "" {
+			return "", ErrFormat
+		}
+		return Hash(hash), nil
+	case "BLF-CRYPT", "SHA512-CRYPT", "SHA256-CRYPT", "MD5-CRYPT", "CRYPT", "ARGON2ID":
+	default:
+		return "", fmt.Errorf("%w: %s", ErrFormat, scheme)
+	}
+	// Whether it is one: no password is right then.
+	if _, err := Verify(hash, ""); err != nil {
+		return "", err
+	}
+	return hash, nil
+}
+
+func verifyArgon2(hash, password string) (bool, error) {
 	parts := strings.Split(hash, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" || parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
 		return false, ErrFormat
