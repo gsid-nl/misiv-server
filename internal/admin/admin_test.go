@@ -25,17 +25,19 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
 type fixture struct {
-	t     *testing.T
-	store *store.Store
-	url   string
-	key   string
-	log   *bytes.Buffer
-	queue early
+	t      *testing.T
+	store  *store.Store
+	url    string
+	key    string
+	log    *bytes.Buffer
+	queue  early
+	folder *queuedir.Dir
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -48,8 +50,12 @@ func newFixture(t *testing.T) *fixture {
 	if f.key, err = f.store.AddAPIKey(t.Context(), "panel"); err != nil {
 		t.Fatal(err)
 	}
+	if f.folder, err = queuedir.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewServer(New(Options{
-		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Log: slog.New(slog.NewTextHandler(f.log, nil)),
+		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Folder: f.folder,
+		Log: slog.New(slog.NewTextHandler(f.log, nil)),
 	}))
 	t.Cleanup(server.Close)
 	f.url = server.URL

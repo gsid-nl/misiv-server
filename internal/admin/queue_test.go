@@ -13,6 +13,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -135,4 +136,35 @@ func TestParseWaiting(t *testing.T) {
 			t.Errorf("%q: %+v and %v", text, got, err)
 		}
 	}
+}
+
+func TestFailed(t *testing.T) {
+	f := newFixture(t)
+	out := store.NewOutgoing{ID: 7, Sender: "ada@example.com", Recipients: []store.NewRecipient{{Address: address.Address{Local: "bob", Domain: "example.org"}}}}
+	name, err := f.folder.Put(queuedir.Envelope{Kind: queuedir.Out, Out: &out}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.folder.Fail(name, "blob 1234: not found"); err != nil {
+		t.Fatal(err)
+	}
+	f.steps(
+		step{"GET /v1/queue/failed", "", `200 {"messages": [{"name": "out-7", "kind": "out", "reason": "blob 1234: not found",
+			"sender": "ada@example.com", "recipients": ["bob@example.org"]}]}`},
+		step{"GET /v1/queue/failed/out-7", "", `200 {"name": "out-7", "kind": "out"}`},
+		step{"GET /v1/queue/failed/out-8", "", `404 {"error": "not_found"}`},
+		step{"GET /v1/queue/failed/in-1%2F..%2F..%2Fx", "", `404 {"error": "not_found"}`},
+		step{"POST /v1/queue/failed/out-7/retry", "", "204"},
+		step{"GET /v1/queue/failed", "", `200 {"messages": []}`},
+	)
+	if _, _, err := f.folder.Read(name); err != nil {
+		t.Errorf("not back in the queue folder: %v", err)
+	}
+	if err := f.folder.Fail(name, "again"); err != nil {
+		t.Fatal(err)
+	}
+	f.steps(
+		step{"DELETE /v1/queue/failed/out-7", "", "204"},
+		step{"DELETE /v1/queue/failed/out-7", "", `404 {"error": "not_found"}`},
+	)
 }

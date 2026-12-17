@@ -78,6 +78,8 @@ var (
 	ErrNoAttributes = errors.New("the queue folder needs a file system with extended attributes, such as ext4, XFS or Btrfs")
 	// ErrDone: the file is done, and is being removed.
 	ErrDone = errors.New("a queue file that is done")
+	// ErrUnreadable: the envelope of a queue file cannot be read, and never will be.
+	ErrUnreadable = errors.New("a queue file whose envelope cannot be read")
 )
 
 // Putter puts messages in the queue folder: a Dir, or something that does more with them.
@@ -90,6 +92,8 @@ type Dir struct {
 	path string
 	// syncNames: a name is only safe when its directory is synced as well, see blob.Disk.
 	syncNames bool
+	// failedDir is the folder failed in it; nil in that one.
+	failedDir *Dir
 }
 
 // Open opens the queue folder in path, and makes it when it is not there.
@@ -114,6 +118,7 @@ func Open(path string) (*Dir, error) {
 	if err := unix.Fsetxattr(int(f.Fd()), attribute, []byte("{}"), 0); err != nil {
 		return nil, fmt.Errorf("%w: %s: %v", ErrNoAttributes, path, err)
 	}
+	d.failedDir = &Dir{path: filepath.Join(path, failedFolder), syncNames: d.syncNames}
 	return d, nil
 }
 
@@ -265,7 +270,7 @@ func (d *Dir) envelope(f *os.File, name string) (Envelope, error) {
 	}
 	var e Envelope
 	if err := json.Unmarshal(data, &e); err != nil {
-		return Envelope{}, fmt.Errorf("queue file %s: %w", name, err)
+		return Envelope{}, fmt.Errorf("%w: %s: %v", ErrUnreadable, name, err)
 	}
 	return e, nil
 }
@@ -418,8 +423,13 @@ func left(entry fs.DirEntry) bool {
 }
 
 // Leftovers removes envelopes whose message never got its name, because the server stopped in
-// between.
+// between, also in the failed folder.
 func (d *Dir) Leftovers() error {
+	if d.failedDir != nil {
+		if err := d.failedDir.Leftovers(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
 	entries, err := os.ReadDir(d.path)
 	if err != nil {
 		return err

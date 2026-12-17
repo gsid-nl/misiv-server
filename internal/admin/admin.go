@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -36,7 +37,9 @@ type Options struct {
 	Sends bool
 	// Queue is nil when it cannot.
 	Queue Queue
-	Log   *slog.Logger
+	// Folder is the queue folder, nil when there is none.
+	Folder *queuedir.Dir
+	Log    *slog.Logger
 }
 
 type handler struct{ Options }
@@ -86,6 +89,11 @@ func New(o Options) http.Handler {
 		"GET /v1/queue/{id}":        h.showWaiting,
 		"DELETE /v1/queue/{id}":     h.removeWaiting,
 		"POST /v1/queue/{id}/retry": h.retryWaiting,
+
+		"GET /v1/queue/failed":               h.listFailed,
+		"GET /v1/queue/failed/{name}":        h.showFailed,
+		"POST /v1/queue/failed/{name}/retry": h.retryFailed,
+		"DELETE /v1/queue/failed/{name}":     h.removeFailed,
 
 		"GET /v1/stats":         h.statDays,
 		"GET /v1/stats/minutes": h.statMinutes,

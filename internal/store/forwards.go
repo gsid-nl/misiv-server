@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -109,6 +110,57 @@ func (r *Route) forward(from address.Address, account uint64, to address.Address
 }
 
 func (r *Route) empty() bool { return len(r.Accounts) == 0 && len(r.Forwards) == 0 }
+
+// Drop takes an account out of a route, with what its Sieve script decided. The lists are new
+// ones, so another route that had them keeps them.
+func (r *Route) Drop(account uint64) {
+	other := func(a uint64) bool { return a == account }
+	r.Accounts = slices.DeleteFunc(slices.Clone(r.Accounts), other)
+	r.Taught = slices.DeleteFunc(slices.Clone(r.Taught), other)
+	r.Away = slices.DeleteFunc(slices.Clone(r.Away), other)
+	r.Sieve = slices.DeleteFunc(slices.Clone(r.Sieve), func(sr SieveRecipient) bool { return sr.Account == account })
+	r.Actions = slices.DeleteFunc(slices.Clone(r.Actions), func(a SieveAction) bool { return a.Account == account })
+	r.Seen = slices.DeleteFunc(slices.Clone(r.Seen), func(seen SieveSeen) bool { return seen.Account == account })
+	if _, ok := r.Places[account]; ok {
+		places := maps.Clone(r.Places)
+		delete(places, account)
+		r.Places = places
+	}
+}
+
+// RemovedAccounts gives the accounts of a list that are no more.
+func (s *Store) RemovedAccounts(ctx context.Context, accounts []uint64) ([]uint64, error) {
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(accounts))
+	for i, a := range accounts {
+		args[i] = a
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM accounts WHERE removed_at IS NULL AND id IN (?"+strings.Repeat(", ?", len(accounts)-1)+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	live := map[uint64]bool{}
+	for rows.Next() {
+		var id uint64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		live[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var removed []uint64
+	for _, a := range accounts {
+		if !live[a] && !slices.Contains(removed, a) {
+			removed = append(removed, a)
+		}
+	}
+	return removed, nil
+}
 
 // Route gives where mail for an address goes: to the account that has it, and to where that
 // address forwards it. ada+shop@example.com is ada@example.com, unless that whole address

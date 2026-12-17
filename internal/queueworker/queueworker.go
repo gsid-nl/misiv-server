@@ -3,7 +3,8 @@
 
 // Package queueworker is the role queue: it takes the messages in the queue folder into the
 // database, makes their files the blobs as they are, and hands what must be sent to the role
-// delivery. A file goes once the database and the blob store have it on their disks.
+// delivery. A file goes once the database and the blob store have it on their disks. One that
+// cannot be taken in goes to the folder failed after a while (see queuedir.Dir.Fail).
 package queueworker
 
 import (
@@ -24,6 +25,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -38,16 +40,27 @@ type Options struct {
 	Log     *slog.Logger
 }
 
+// again is when a message that failed is tried again the first time; each time after that it
+// waits twice as long, up to wait. Tests make it shorter.
+var again = 10 * time.Second
+
 const (
-	// again is when a message that failed is tried again the first time; each time after that it
-	// waits twice as long, up to wait.
-	again = 10 * time.Second
-	wait  = time.Hour
+	wait = time.Hour
 	// cleanEvery is how often the files that are done are removed.
 	cleanEvery = 50 * time.Millisecond
 	// leftEvery is how often envelopes that lost their message are looked for.
 	leftEvery = time.Minute
+	// permanentTries is how often a message is tried with an error that does not go away by
+	// itself, and lifetime how long with another one, before it goes to the folder failed.
+	permanentTries = 3
+	lifetime       = 5 * 24 * time.Hour
 )
+
+// errGone: the queue file is gone, so another worker took it.
+var errGone = errors.New("the queue file is gone")
+
+// errNowhere: the accounts of a message were removed, and it goes nowhere else.
+var errNowhere = fmt.Errorf("%w: the accounts of the message were removed", store.ErrNotFound)
 
 type job struct {
 	name string
@@ -131,13 +144,16 @@ func (w *Worker) forget(name string) {
 func (w *Worker) process(ctx context.Context, j job) {
 	adopted, err := w.take(ctx, j.name, j.check)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, errGone):
 		w.forget(j.name)
 	case err != nil && ctx.Err() == nil:
 		w.mu.Lock()
 		tries := w.tries[j.name]
 		w.tries[j.name]++
 		w.mu.Unlock()
+		if w.giveUp(j.name, err, tries+1) {
+			return
+		}
 		after := min(again<<min(tries, 20), wait)
 		w.Log.Error("a message in the queue folder waits", "name", j.name, "again", after, "error", err)
 		time.AfterFunc(after, func() { w.jobs <- j })
@@ -146,11 +162,36 @@ func (w *Worker) process(ctx context.Context, j job) {
 	}
 }
 
+// permanent tells whether an error stays when a message is tried again.
+func permanent(err error) bool {
+	return errors.Is(err, queuedir.ErrUnreadable) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalid)
+}
+
+// giveUp moves a message to the folder failed when it was tried long enough, and tells whether
+// it did.
+func (w *Worker) giveUp(name string, err error, tries int) bool {
+	info, statErr := os.Stat(w.Dir.Path(name))
+	if statErr != nil || !(permanent(err) && tries >= permanentTries || time.Since(info.ModTime()) > lifetime) {
+		return false
+	}
+	if err := w.Dir.Fail(name, err.Error()); err != nil {
+		w.Log.Error("a message in the queue folder cannot go to the folder failed", "name", name, "error", err)
+		return false
+	}
+	stats.Count(stats.QueueFailed)
+	w.Log.Error("a message in the queue folder failed for good, and is in the folder failed now", "name", name, "tries", tries, "error", err)
+	w.forget(name)
+	return true
+}
+
 // take takes a message into the database. adopted tells that its file is a blob now.
 func (w *Worker) take(ctx context.Context, name string, check bool) (adopted bool, err error) {
 	e, f, err := w.Dir.Read(name)
 	if errors.Is(err, queuedir.ErrDone) {
 		return false, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, errGone
 	}
 	if err != nil {
 		return false, err
@@ -173,6 +214,14 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 	case e.Kind == queuedir.In && e.Route != nil && content != nil:
 		var arrival store.Arrival
 		arrival, err = w.Store.DeliverQueued(ctx, *e.Route, e.Role, content, e.Received, e.Forwards, e.Junk)
+		if err != nil {
+			if route, changed := w.withoutRemoved(ctx, name, *e.Route); changed {
+				if len(route.Accounts) == 0 && len(e.Forwards) == 0 {
+					return adopted, errNowhere
+				}
+				arrival, err = w.Store.DeliverQueued(ctx, route, e.Role, content, e.Received, e.Forwards, e.Junk)
+			}
+		}
 		due = arrival.Due
 	case e.Kind == queuedir.Out && e.Out != nil:
 		o := *e.Out
@@ -182,7 +231,7 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 			err = nil
 		}
 	default:
-		err = fmt.Errorf("a queue file that cannot be read, of kind %q", e.Kind)
+		err = fmt.Errorf("%w: of kind %q", queuedir.ErrUnreadable, e.Kind)
 	}
 	if err != nil {
 		return adopted, err
@@ -191,6 +240,20 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 		w.Outbox.Publish(due)
 	}
 	return adopted, nil
+}
+
+// withoutRemoved takes the accounts that were removed since a message came out of its route,
+// and tells whether there were any. Those of a message have gone.
+func (w *Worker) withoutRemoved(ctx context.Context, name string, route store.Route) (store.Route, bool) {
+	removed, err := w.Store.RemovedAccounts(ctx, route.Accounts)
+	if err != nil || len(removed) == 0 {
+		return route, false
+	}
+	w.Log.Warn("accounts were removed before a message for them was taken in, so it is not for them", "name", name, "accounts", removed)
+	for _, account := range removed {
+		route.Drop(account)
+	}
+	return route, true
 }
 
 // whole tells whether a file has the bytes of the hash.

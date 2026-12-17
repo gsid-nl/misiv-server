@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
@@ -171,5 +173,101 @@ func TestRun(t *testing.T) {
 	}
 	if len(got) != 3 || !got["there before"] || !got["left"] || !got["new"] {
 		t.Errorf("the inbox has %v", got)
+	}
+}
+
+// waitFor waits until a test is true.
+func waitFor(t *testing.T, what string, test func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !test(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s", what)
+		}
+	}
+}
+
+func TestFailed(t *testing.T) {
+	again = time.Millisecond
+	t.Cleanup(func() { again = 10 * time.Second })
+	f := newFixture(t)
+	ctx := t.Context()
+	bob, err := f.store.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "bob", Domain: "example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.RemoveAccount(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
+	put := func(subject string, accounts ...uint64) string {
+		t.Helper()
+		name, err := f.dir.Put(queuedir.Envelope{Kind: queuedir.In, Route: &store.Route{Accounts: accounts}, Role: store.RoleInbox, Received: time.Now()},
+			f.spool("Subject: "+subject+"\r\n\r\nhello\r\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+	// An account that was removed after the message came in: the others get it.
+	put("both", f.ada, bob)
+	only := put("only bob", bob)
+	// An envelope that cannot be read.
+	broken := put("broken", f.ada)
+	if err := unix.Setxattr(f.dir.Path(broken), "user.misiv.envelope", []byte("{not json"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	run, cancel := context.WithCancel(ctx)
+	stopped := make(chan error, 1)
+	w := New(Options{Dir: f.dir, Store: f.store, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	go func() { stopped <- w.Run(run) }()
+	defer func() {
+		cancel()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	}()
+	failed := func() []queuedir.FailedMessage {
+		list, err := f.dir.Failed()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+	waitFor(t, "two failed messages", func() bool { return len(failed()) == 2 })
+	if got := f.inbox(); len(got) != 1 || got[0] != "both" {
+		t.Errorf("the inbox has %v", got)
+	}
+	reasons := map[string]string{}
+	for _, m := range failed() {
+		reasons[m.Name] = m.Reason
+		if m.Made.IsZero() || m.At.IsZero() || m.Size == 0 {
+			t.Errorf("failed %+v", m)
+		}
+	}
+	if !strings.Contains(reasons[only], "removed") || !strings.Contains(reasons[broken], "cannot be read") {
+		t.Errorf("reasons %v", reasons)
+	}
+	if _, err := os.Stat(f.dir.Path(only)); !os.IsNotExist(err) {
+		t.Errorf("still in the queue folder: %v", err)
+	}
+
+	// Tried again, it fails again; then it is removed.
+	if err := f.dir.Retry(only); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := f.dir.FailedOne(only); err == nil {
+		t.Errorf("still failed: %+v", m)
+	}
+	waitFor(t, "the message failed again", func() bool { m, err := f.dir.FailedOne(only); return err == nil && !m.At.IsZero() })
+	for _, name := range []string{only, broken} {
+		if err := f.dir.RemoveFailed(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if list := failed(); len(list) != 0 {
+		t.Errorf("failed %+v", list)
+	}
+	if err := f.dir.RemoveFailed("../queue"); err != queuedir.ErrNoName {
+		t.Errorf("a name outside: %v", err)
 	}
 }

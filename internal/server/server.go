@@ -399,7 +399,7 @@ func startAdmin(s *Server) (func(context.Context) error, error) {
 	if err != nil {
 		return nil, err
 	}
-	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Log: log}
+	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Folder: s.folder, Log: log}
 	if s.queue != nil {
 		options.Queue = s.queue
 	}

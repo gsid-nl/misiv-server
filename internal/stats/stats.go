@@ -93,6 +93,9 @@ const (
 	Logins        = "logins"
 	LoginsFailed  = "logins.failed"
 	LoginsBlocked = "logins.blocked"
+	// QueueFailed are the messages that the role queue gave up on: they are in the folder
+	// failed in the queue folder.
+	QueueFailed = "queue.failed"
 	// IMAPConnections are the connections of mail programs over IMAP, and
 	// ManageSieveConnections those that change Sieve scripts.
 	IMAPConnections        = "imap.connections"

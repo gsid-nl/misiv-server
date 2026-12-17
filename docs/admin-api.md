@@ -206,6 +206,32 @@ instead, what is in the queue still goes out, and cannot be found by account any
 The sender gets no message about what is taken out. What is on its way at that very moment can still
 arrive.
 
+### Failed
+
+Every message, coming in or going out, is first a file in the queue folder (`queue` in
+`MISIV_DATA_DIR`), until the role `queue` has it in the database. One that it cannot take in goes to
+the folder `failed` in there: after three tries when the error does not go away by itself (the
+envelope cannot be read, a blob or account is gone), and after five days with any other error. A
+message for accounts that were removed meanwhile goes to the others; only when nobody is left it
+fails. Each counts as `queue.failed` in the statistics, and the log says why.
+
+| | |
+|---|---|
+| `GET /v1/queue/failed` | the messages in the folder `failed` |
+| `GET /v1/queue/failed/in-0189a2b3c4d5e6f7-ABCDEFGHJK` | one |
+| `POST /v1/queue/failed/in-0189a2b3c4d5e6f7-ABCDEFGHJK/retry` | put it back, so it is tried again |
+| `DELETE /v1/queue/failed/in-0189a2b3c4d5e6f7-ABCDEFGHJK` | remove it |
+
+```json
+{"messages": [
+  {"name": "out-123", "kind": "out", "sizeBytes": 2048, "createdAt": "2026-12-16T12:00:00Z", "failedAt": "2026-12-16T12:01:10Z",
+   "reason": "blob 1b7c...: not found", "sender": "ada@example.com", "recipients": ["bob@example.org"]}
+ ]}
+```
+
+`kind` is `in` for a message that came in and `out` for one to send; `sender` and `recipients` are
+those of one to send, and `null` and `[]` for one that came in.
+
 ## Statistics
 
 The server counts what it does: the mail that comes in, is sent, delivered, refused or bounced, what
@@ -264,6 +290,7 @@ domain of the sender, or of the address that forwards it.
 | `logins.failed`, `logins.blocked` | logins with a wrong password, and of a network that tried too often. The same wrong password again counts once |
 | `imap.connections` | connections of mail programs over IMAP |
 | `managesieve.connections` | connections of mail programs that change Sieve filters |
+| `queue.failed` | messages that the server could not take in, see [Failed](#failed) |
 | `learned.spam`, `learned.ham` | messages that people put in Junk or took out of it, from which their filter learns |
 
 ## DKIM keys
