@@ -25,6 +25,9 @@ type Disk struct {
 	// syncNames: a file that is synced can still lose a name it was given, unless its
 	// directory is synced as well.
 	syncNames bool
+	// ordered: the journal writes the changes of names in the order they were made, so one that
+	// is on the disk has all before it there as well.
+	ordered bool
 }
 
 // NewDisk opens the store in dir and makes its directories when they are not there. Files
@@ -39,9 +42,12 @@ func NewDisk(dir string) (*Disk, error) {
 		return nil, err
 	}
 	switch uint32(fileSystem.Type) {
-	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC:
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC:
 		// A link changes the file and the directory in one transaction of their journal, and
 		// the sync of the file writes that transaction. Postfix counts on this everywhere.
+		d.syncNames, d.ordered = false, true
+	case unix.BTRFS_SUPER_MAGIC:
+		// The same, but the sync of one file writes only what is about that file.
 		d.syncNames = false
 	}
 	// All at once and synced here, so Put never has to make and sync one.
@@ -349,21 +355,15 @@ func (d *Disk) Adopt(path string, id ID) error {
 	return err
 }
 
-// SyncAdopted makes the names that Adopt gave before safe, all with one wait for the disk: on
-// ext4, XFS and Btrfs the sync of one change writes all changes before it. On another file
-// system it syncs the whole of it.
+// SyncAdopted makes the names that Adopt gave before safe, before the queue files they came
+// from go. On ext4 and XFS that needs nothing: their journal writes changes in the order they
+// were made, so the removal of a queue file is never on the disk without the name of its blob,
+// which came first. A sync here would cost a wait for the disk that each new queue file waits
+// for too (srv02: from 14 to 17 messages a second on one connection). On another file system
+// it syncs the whole of it.
 func (d *Disk) SyncAdopted() error {
-	if d.syncNames {
-		return d.syncAll()
+	if d.ordered {
+		return nil
 	}
-	f, err := os.OpenFile(filepath.Join(d.tmp(), "adopted"), os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	now := unix.NsecToTimeval(time.Now().UnixNano())
-	if err := unix.Futimes(int(f.Fd()), []unix.Timeval{now, now}); err != nil {
-		return err
-	}
-	return f.Sync()
+	return d.syncAll()
 }

@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func newDisk(t *testing.T) *Disk {
@@ -322,5 +324,18 @@ func TestAdopt(t *testing.T) {
 	}
 	if ok, err := d.Verify(context.Background(), id); !ok || err != nil {
 		t.Fatalf("verify: %v, %v", ok, err)
+	}
+	// ext4 and XFS write names in the order they were made, so there is nothing to wait for.
+	// Elsewhere the whole file system is synced.
+	var fileSystem unix.Statfs_t
+	if err := unix.Statfs(d.dir, &fileSystem); err != nil {
+		t.Fatal(err)
+	}
+	if ordered := fileSystem.Type == unix.EXT4_SUPER_MAGIC || fileSystem.Type == unix.XFS_SUPER_MAGIC; d.ordered != ordered {
+		t.Errorf("ordered is %v on file system %#x", d.ordered, fileSystem.Type)
+	}
+	d.ordered = false
+	if err := d.SyncAdopted(); err != nil {
+		t.Fatal(err)
 	}
 }
