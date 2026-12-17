@@ -100,6 +100,10 @@ func New(o Options) *Worker {
 func (w *Worker) Run(ctx context.Context) error {
 	var err error
 	if w.keep, err = w.Store.Durable(ctx); err != nil {
+		if ctx.Err() != nil {
+			// Stopped right after it started.
+			return nil
+		}
 		return err
 	}
 	if w.keep > 0 {
