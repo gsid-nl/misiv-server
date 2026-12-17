@@ -271,3 +271,18 @@ func TestFailed(t *testing.T) {
 		t.Errorf("a name outside: %v", err)
 	}
 }
+
+// The server stopped after a message was taken in, before its file was removed.
+func TestTakenTwice(t *testing.T) {
+	f := newFixture(t)
+	name := f.in("Subject: once\r\n\r\nhello\r\n")
+	w := New(Options{Dir: f.dir, Store: f.store, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	for range 2 {
+		if _, err := w.take(t.Context(), name, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.inbox(); len(got) != 1 {
+		t.Errorf("the inbox has %v", got)
+	}
+}

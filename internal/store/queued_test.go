@@ -83,12 +83,19 @@ func TestQueued(t *testing.T) {
 	text := "Subject: queued\r\n\r\nhello\r\n"
 	f.adopt(text)
 	junk := map[uint64]float64{f.account: 0.9}
-	arrival, err := f.DeliverQueued(f.ctx, Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool(text), f.clock, nil, junk)
+	arrival, err := f.DeliverQueued(f.ctx, "in-1", Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool(text), f.clock, nil, junk)
 	if err != nil || arrival.Junk[f.account] != 0.9 {
 		t.Fatalf("got %+v, %v", arrival, err)
 	}
+	// The server stopped before the file was removed: it is not delivered twice.
+	if _, err := f.DeliverQueued(f.ctx, "in-1", Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool(text), f.clock, nil, junk); !errors.Is(err, ErrExists) {
+		t.Errorf("taken in twice: %v", err)
+	}
 	if n := len(f.list(f.account, f.mailbox(f.account, RoleJunk))); n != 1 {
 		t.Errorf("%d messages in Junk", n)
+	}
+	if err := f.RemoveOldTaken(f.ctx); err != nil {
+		t.Error(err)
 	}
 
 	text = "Subject: out\r\n\r\nbye\r\n"

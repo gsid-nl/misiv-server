@@ -181,6 +181,10 @@ func (w *Worker) giveUp(name string, err error, tries int) bool {
 	stats.Count(stats.QueueFailed)
 	w.Log.Error("a message in the queue folder failed for good, and is in the folder failed now", "name", name, "tries", tries, "error", err)
 	w.forget(name)
+	// Somebody can have put it back already, before it was forgotten.
+	if _, err := os.Stat(w.Dir.Path(name)); err == nil {
+		w.found(name, false)
+	}
 	return true
 }
 
@@ -213,13 +217,19 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 	switch {
 	case e.Kind == queuedir.In && e.Route != nil && content != nil:
 		var arrival store.Arrival
-		arrival, err = w.Store.DeliverQueued(ctx, *e.Route, e.Role, content, e.Received, e.Forwards, e.Junk)
+		arrival, err = w.Store.DeliverQueued(ctx, name, *e.Route, e.Role, content, e.Received, e.Forwards, e.Junk)
+		if errors.Is(err, store.ErrExists) {
+			// It was taken in before the server stopped.
+			return adopted, nil
+		}
 		if err != nil {
 			if route, changed := w.withoutRemoved(ctx, name, *e.Route); changed {
 				if len(route.Accounts) == 0 && len(e.Forwards) == 0 {
 					return adopted, errNowhere
 				}
-				arrival, err = w.Store.DeliverQueued(ctx, route, e.Role, content, e.Received, e.Forwards, e.Junk)
+				if arrival, err = w.Store.DeliverQueued(ctx, name, route, e.Role, content, e.Received, e.Forwards, e.Junk); errors.Is(err, store.ErrExists) {
+					return adopted, nil
+				}
 			}
 		}
 		due = arrival.Due

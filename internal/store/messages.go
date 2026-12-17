@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
@@ -278,13 +279,15 @@ type Arrival struct {
 // The quota is not looked at. Route did when the recipient was accepted, and by now the
 // message cannot be refused for one of them.
 func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing) (Arrival, error) {
-	return s.deliver(ctx, to, role, content, receivedAt, forwards, nil, false)
+	return s.deliver(ctx, to, role, content, receivedAt, forwards, nil, "")
 }
 
-// deliver is Deliver. queued: the message comes from the queue folder, where it was judged
-// already (junk says how), and its file is a blob already.
+// deliver is Deliver. queued is the name of the file in the queue folder that the message comes
+// from, where it was judged already (junk says how), and which is a blob already; empty for
+// another message.
 func (s *Store) deliver(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing,
-	junk map[uint64]float64, queued bool) (Arrival, error) {
+	junk map[uint64]float64, queuedAs string) (Arrival, error) {
+	queued := queuedAs != ""
 	forwards = slices.Clone(forwards)
 	for i := range forwards {
 		if err := s.number(ctx, &forwards[i]); err != nil {
@@ -320,6 +323,13 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
 		out.Due = nil
+		if queued {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO queue_taken (name) VALUES (?)", queuedAs); db.IsDuplicate(err) {
+				return fmt.Errorf("queue file %s: %w", queuedAs, ErrExists)
+			} else if err != nil {
+				return err
+			}
+		}
 		stored, err := addBlob(ctx, tx, message)
 		if err != nil {
 			return fmt.Errorf("blob %s: %w", message.ref.ID, err)

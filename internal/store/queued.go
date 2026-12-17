@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -70,11 +71,24 @@ func (s *Store) Judge(ctx context.Context, to Route, role string, content *blob.
 	return s.judge(ctx, to, slices.Compact(accounts), message)
 }
 
-// DeliverQueued is Deliver for a message from the queue folder: Judge said what is junk, and its
-// file is a blob already (Adopt).
-func (s *Store) DeliverQueued(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing,
-	junk map[uint64]float64) (Arrival, error) {
-	return s.deliver(ctx, to, role, content, receivedAt, forwards, junk, true)
+// DeliverQueued is Deliver for a message from the queue folder, with the name of its file:
+// Judge said what is junk, and its file is a blob already (Adopt). It gives ErrExists for a file
+// that was taken in before: the server stopped before it was removed.
+func (s *Store) DeliverQueued(ctx context.Context, name string, to Route, role string, content *blob.Spool, receivedAt time.Time,
+	forwards []NewOutgoing, junk map[uint64]float64) (Arrival, error) {
+	if name == "" {
+		return Arrival{}, fmt.Errorf("%w: a queue file without its name", ErrInvalid)
+	}
+	return s.deliver(ctx, to, role, content, receivedAt, forwards, junk, name)
+}
+
+// keepTaken is how long the names of queue files that were taken in are kept.
+const keepTaken = 7 * 24 * time.Hour
+
+// RemoveOldTaken forgets the names of queue files that were taken in long ago.
+func (s *Store) RemoveOldTaken(ctx context.Context) error {
+	_, err := s.exec(ctx, "DELETE FROM queue_taken WHERE taken_at < ? LIMIT 10000", time.Now().Add(-keepTaken))
+	return err
 }
 
 // Adopter is a blob store that can take a file as it is, as blob.Disk does.
