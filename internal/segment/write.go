@@ -59,7 +59,10 @@ func Create(path string, info Info) (*Writer, error) {
 		return nil, err
 	}
 	w := &Writer{f: f, info: info, size: headerSize}
-	err = w.allocate(0)
+	err = lock(f)
+	if err == nil {
+		err = w.allocate(0)
+	}
 	if err == nil {
 		_, err = f.WriteAt(fileHeader(info.ID, info.Account, info.Created), 0)
 	}
@@ -84,12 +87,25 @@ func OpenWriter(path string, size int64) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := lock(f); err != nil {
+		f.Close()
+		return nil, err
+	}
 	w := &Writer{f: f, size: size, allocated: size}
 	if err := w.open(); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return w, nil
+}
+
+// lock makes a Writer the only one, also among processes, until its file is closed.
+func lock(f *os.File) error {
+	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return fmt.Errorf("%s: %w", f.Name(), ErrLocked)
+	}
+	return err
 }
 
 func (w *Writer) open() error {

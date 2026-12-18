@@ -32,6 +32,10 @@ const movePause = 3 * time.Second
 // maildirPause is how far the maildirs are behind the database at most, when they keep up.
 const maildirPause = time.Second
 
+// upkeepPause is how long the upkeep of the segments waits between two runs, each of which does
+// a part of the work.
+const upkeepPause = 5 * time.Minute
+
 // emptyPause is how long the mail of an account can stay after somebody removed the account.
 const emptyPause = 10 * time.Second
 
@@ -57,6 +61,8 @@ type Options struct {
 	Spooler *blob.Spooler
 	// Maildirs keeps the maildirs with MISIV_MAIL_STORE=maildir, or is nil.
 	Maildirs *maildirsync.Sync
+	// Segments compacts and checks the segments with MISIV_MAIL_STORE=segments, or is nil.
+	Segments interface{ Upkeep(context.Context) error }
 	Log      *slog.Logger
 }
 
@@ -126,6 +132,14 @@ func Run(ctx context.Context, o Options) error {
 		})
 		return nil
 	})
+	if o.Segments != nil {
+		jobs.Go(func() error {
+			repeat(ctx, upkeepPause, 15*time.Minute, func() error { return o.Segments.Upkeep(ctx) }, func(err error) {
+				log.Error("compacting or checking the segments failed", "error", err)
+			})
+			return nil
+		})
+	}
 	if o.Maildirs != nil {
 		jobs.Go(func() error {
 			repeat(ctx, maildirPause, time.Minute, func() error { return o.Maildirs.Run(ctx) }, func(err error) {

@@ -110,6 +110,11 @@ When the server stops halfway, its active segment is cut back to the size the da
 is opened again: what came after it is not known to anyone, and the queue or the database still
 has it.
 
+Several processes of one server write segments: the two services of the package, and commands such
+as `import:maildir`. Each active segment is locked (`flock`) while a process writes in it, so a
+second process of the same account takes another one, or makes one. The segment of a process that
+stopped is free again, and the next one that writes for the account goes on in it.
+
 ### Reading
 
 The place is in the database; the server keeps the segments it reads open (a cache of file
@@ -132,7 +137,14 @@ Mail helps here: almost everything that is removed is young (spam, the trash aft
 newsletters). Records that live through a compaction go to segments of an older generation, which
 seldom change again, so that a byte is written about once more on average, not over and over.
 
-Compaction runs in the background with a low priority for the disk, a few segments at a time.
+Compaction runs in the role worker every 5 minutes, up to 100 segments at a time, in a thread
+with the idle priority for the disk (`ioprio_set`). The live records of segments of one account
+and generation go into new segments of the next generation (at most 3), each record copied as it is
+after a check of its CRC. Once a source segment is copied and the new one synced, one transaction
+moves the places of its records and removes its row; then its file goes. A record that was removed
+during the copy is dead in the new segment; a reader that opens the old file after it went reads
+the place again. A segment of which nothing lives is removed without a copy. A new segment of a
+compaction that stopped halfway is sealed at the next run, with what the database knows of it.
 
 Until its hole is punched or its segment is compacted, a removed message is still in the bytes of
 the segment, as a file is on a disk until its blocks are used again. Encryption with a key per
@@ -143,6 +155,11 @@ account would make removing the key enough; that is for later.
 A task reads the sealed segments now and then, and checks the CRC of every record. A record that
 does not match is reported; once segments are kept in more than one place, it is repaired from
 another.
+
+Each sealed segment is checked once every 30 days, 256 MiB per run of the upkeep: the CRC of every
+record, and whether each place in the database points to a record with that blob. Once a day the
+upkeep also removes files of segments that the database does not know and that are older than an
+hour, which a compaction or a new segment that stopped halfway leaves.
 
 ## The queue log
 

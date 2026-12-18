@@ -80,8 +80,9 @@ type Server struct {
 	direct *delivery.Direct
 	// sieve runs the Sieve scripts of the accounts, for smtp-in and delivery.
 	sieve *sievefilter.Filter
-	// maildirs is nil unless MISIV_MAIL_STORE is maildir.
+	// maildirs is nil unless MISIV_MAIL_STORE is maildir, segments unless it is segments.
 	maildirs *maildirsync.Sync
+	segments *segstore.Store
 	close    func() error
 }
 
@@ -223,7 +224,7 @@ func startWorker(s *Server) (func(context.Context) error, error) {
 	return func(ctx context.Context) error {
 		group, ctx := errgroup.WithContext(ctx)
 		group.Go(func() error {
-			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Maildirs: s.maildirs, Log: s.log})
+			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Maildirs: s.maildirs, Segments: s.upkeep(), Log: s.log})
 		})
 		group.Go(func() error { return pusher.Run(ctx) })
 		if reporter != nil {
@@ -497,13 +498,14 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		return nil, err
 	}
 	closeAll := database.Close
+	var segments *segstore.Store
 	if blobs == nil {
 		// Segments know their places in the database.
 		name := c.Hostname
 		if name == "" {
 			name, _ = os.Hostname()
 		}
-		segments, err := segstore.New(database, filepath.Join(c.DataDir, "store"), name, log)
+		segments, err = segstore.New(database, filepath.Join(c.DataDir, "store"), name, log)
 		if err != nil {
 			database.Close()
 			return nil, err
@@ -517,9 +519,17 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		maildirs.Store = messages
 	}
 	return &Server{
-		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs,
+		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs, segments: segments,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
 	}, nil
+}
+
+// upkeep is what the worker keeps up besides the database: the segments, or nothing.
+func (s *Server) upkeep() interface{ Upkeep(context.Context) error } {
+	if s.segments == nil {
+		return nil
+	}
+	return s.segments
 }
 
 // Close closes the database.

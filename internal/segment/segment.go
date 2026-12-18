@@ -73,6 +73,8 @@ var (
 	ErrRemoved = errors.New("segment: record removed")
 	// ErrSealed: the segment does not take records any more.
 	ErrSealed = errors.New("segment: sealed")
+	// ErrLocked: another Writer, maybe of another process, writes in the segment.
+	ErrLocked = errors.New("segment: another writes in it")
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)

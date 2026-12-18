@@ -199,6 +199,38 @@ func TestWrongID(t *testing.T) {
 	}
 }
 
+// Only one Writer at a time, also in another process: flock does not tell them apart.
+func TestLocked(t *testing.T) {
+	w, path := create(t)
+	appendBlob(t, w, text(100, 1))
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenWriter(path, w.Size()); !errors.Is(err, ErrLocked) {
+		t.Fatalf("while another writes: %v", err)
+	}
+	// Readers do not wait.
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	size := w.Size()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err = OpenWriter(path, size)
+	if err != nil {
+		t.Fatalf("after Close: %v", err)
+	}
+	if err := w.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenWriter(path, size); errors.Is(err, ErrLocked) {
+		t.Fatalf("after Seal: %v", err)
+	}
+}
+
 func TestCutBack(t *testing.T) {
 	w, path := create(t)
 	for i := range 3 {

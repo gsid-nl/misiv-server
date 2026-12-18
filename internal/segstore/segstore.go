@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
@@ -55,6 +56,8 @@ type Store struct {
 	mu     sync.Mutex
 	active map[uint64]*active
 	paths  sync.Map
+	// orphansAt is when Upkeep last looked for files without a segment.
+	orphansAt time.Time
 }
 
 // active is the segment of an account that this server writes in.
@@ -154,27 +157,47 @@ func (s *Store) drop(a *active) {
 	s.mu.Unlock()
 }
 
-// open opens the segment this server was writing in for the account, or makes a new one.
+// open opens a segment of the account that nobody writes in, or makes a new one. A segment of a
+// process that stopped is used again, cut back to what the database has; one that another process
+// of this server writes in is locked (see segment.Writer).
 func (s *Store) open(ctx context.Context, a *active) error {
-	var size int64
-	err := s.db.QueryRowContext(ctx, `SELECT id, size, created_at FROM segments
-		WHERE account_id = ? AND server = ? AND sealed = 0 ORDER BY id DESC LIMIT 1`, a.account, s.server).Scan(&a.id, &size, &a.created)
-	if err == nil {
-		a.path = s.path(a.account, a.id)
-		w, err := segment.OpenWriter(a.path, size)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, size, created_at FROM segments
+		WHERE account_id = ? AND server = ? AND sealed = 0 AND generation = 0 ORDER BY id DESC LIMIT 10`, a.account, s.server)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		id      uint64
+		size    int64
+		created time.Time
+	}
+	var list []candidate
+	if err := scanRows(rows, func() error {
+		var c candidate
+		err := rows.Scan(&c.id, &c.size, &c.created)
+		list = append(list, c)
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, c := range list {
+		path := s.path(a.account, c.id)
+		w, err := segment.OpenWriter(path, c.size)
 		if err == nil {
-			a.w = w
+			a.id, a.path, a.created, a.w = c.id, path, c.created, w
 			a.written.Store(w.Size())
 			a.synced = w.Size()
 			return nil
 		}
+		if errors.Is(err, segment.ErrLocked) || s.now().Sub(c.created) < time.Minute {
+			// Another writes in it, or is making it right now.
+			continue
+		}
 		// What the database knows of it is safe; it only takes no more records.
-		s.log.Error("a segment cannot be written in any more", "segment", a.id, "error", err)
-		if _, err := s.db.ExecContext(ctx, "UPDATE segments SET sealed = 1 WHERE id = ?", a.id); err != nil {
+		s.log.Error("a segment cannot be written in any more", "segment", c.id, "error", err)
+		if _, err := s.db.ExecContext(ctx, "UPDATE segments SET sealed = 1 WHERE id = ?", c.id); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
 	}
 	a.created = s.now()
 	res, err := s.db.ExecContext(ctx, "INSERT INTO segments (account_id, server, size, created_at) VALUES (?, ?, ?, ?)",
@@ -196,6 +219,17 @@ func (s *Store) open(ctx context.Context, a *active) error {
 	a.written.Store(w.Size())
 	a.synced = w.Size()
 	return nil
+}
+
+// scanRows calls scan for every row, and closes them.
+func scanRows(rows *sql.Rows, scan func() error) error {
+	defer rows.Close()
+	for rows.Next() {
+		if err := scan(); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // seal seals the segment and takes it from the active ones. The caller holds its mu.
@@ -453,6 +487,16 @@ func (s *Store) Open(ctx context.Context, id blob.ID) (blob.File, error) {
 		return nil, err
 	}
 	seg, err := segment.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Compacted just now: the blob has another place.
+		if segmentID, at, err = s.location(ctx, id); err != nil {
+			return nil, err
+		}
+		if path, err = s.segmentPath(ctx, segmentID); err != nil {
+			return nil, err
+		}
+		seg, err = segment.Open(path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -481,40 +525,55 @@ func (f file) Close() error { return errors.Join(f.File.Close(), f.seg.Close()) 
 // Delete removes a blob. Its record is dead from then on, and a large one gets a hole punched in it
 // at once.
 func (s *Store) Delete(ctx context.Context, id blob.ID) error {
-	segmentID, at, err := s.location(ctx, id)
-	if errors.Is(err, blob.ErrNotFound) {
-		return nil
-	} else if err != nil {
-		return err
+	// Twice: a compaction can move the blob between reading its place and removing it.
+	for range 2 {
+		segmentID, at, removed, err := s.delete(ctx, id)
+		if err != nil || !removed {
+			if errors.Is(err, blob.ErrNotFound) {
+				err = nil
+			}
+			if err != nil || segmentID == 0 {
+				return err
+			}
+			continue
+		}
+		if at.Length < punchFrom {
+			return nil
+		}
+		path, err := s.segmentPath(ctx, segmentID)
+		if err != nil {
+			return err
+		}
+		return segment.Remove(path, at.Offset)
+	}
+	return nil
+}
+
+// delete removes the place of a blob, and tells where it was. Without removed, a compaction moved
+// it meanwhile when segmentID is not 0.
+func (s *Store) delete(ctx context.Context, id blob.ID) (segmentID uint64, at segment.Location, removed bool, err error) {
+	segmentID, at, err = s.location(ctx, id)
+	if err != nil {
+		return 0, at, false, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, at, false, err
 	}
 	defer tx.Rollback()
 	// The segment first, as record does.
 	if _, err := tx.ExecContext(ctx, "UPDATE segments SET dead = dead + ? WHERE id = ?", at.Length, segmentID); err != nil {
-		return err
+		return 0, at, false, err
 	}
 	res, err := tx.ExecContext(ctx, "DELETE FROM blob_locations WHERE hash = ? AND segment_id = ? AND position = ?", id[:], segmentID, at.Offset)
 	if err != nil {
-		return err
+		return 0, at, false, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		// Another removed it.
-		return err
+		// Removed by another, or moved.
+		return segmentID, at, false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if at.Length < punchFrom {
-		return nil
-	}
-	path, err := s.segmentPath(ctx, segmentID)
-	if err != nil {
-		return err
-	}
-	return segment.Remove(path, at.Offset)
+	return segmentID, at, true, tx.Commit()
 }
 
 // List gives the blobs whose ID starts with a byte.
