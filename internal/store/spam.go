@@ -378,6 +378,37 @@ func (s *Store) addExamples(ctx context.Context, account uint64, total bayes.Cou
 	return err
 }
 
+// LearnFromJunk has the filter of an account learn from the messages that are in its Junk mailbox
+// already, such as after it came from another mail server: the newest, at most most of them, that
+// it did not learn from yet. For each the worker adds two messages that were read elsewhere as
+// examples of mail that is no spam, as it does when somebody moves one. It gives how many it took.
+func (s *Store) LearnFromJunk(ctx context.Context, account uint64, most int) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT e.blob_hash FROM (SELECT m.blob_hash FROM messages m
+		JOIN mailbox_messages mm ON mm.message_id = m.id JOIN mailboxes b ON b.id = mm.mailbox_id
+		WHERE m.account_id = ? AND b.role = ?
+		AND NOT EXISTS (SELECT 1 FROM spam_learned l WHERE l.account_id = m.account_id AND l.blob_hash = m.blob_hash)
+		AND NOT EXISTS (SELECT 1 FROM spam_lessons l WHERE l.account_id = m.account_id AND l.blob_hash = m.blob_hash)
+		ORDER BY m.received_at DESC LIMIT ?) e`, account, RoleJunk, most)
+	if err != nil {
+		return 0, err
+	}
+	var args []any
+	if err := scanAll(rows, func() error {
+		var hash []byte
+		err := rows.Scan(&hash)
+		args = append(args, account, hash, s.now())
+		return err
+	}); err != nil || len(args) == 0 {
+		return 0, err
+	}
+	for part := range slices.Chunk(args, 3*chunk) {
+		if _, err := s.exec(ctx, "INSERT INTO spam_lessons (account_id, blob_hash, created_at, is_spam) VALUES "+marks(len(part)/3, "(?, ?, ?, 1)"), part...); err != nil {
+			return 0, err
+		}
+	}
+	return len(args) / 3, nil
+}
+
 // Lesson is a message that somebody said is spam, or that it is not.
 type Lesson struct {
 	// Account is the main address of whoever said so.

@@ -81,6 +81,39 @@ func (crashingFile) Read([]byte) (int, error) { panic("a bug") }
 
 func (crashingFile) ReadAt([]byte, int64) (int, error) { panic("a bug") }
 
+// Mail that came from another server has spam in Junk already: the filter learns from it, and from
+// mail that was read elsewhere as examples of what is no spam.
+func TestLearnFromJunk(t *testing.T) {
+	f := newFixture(t)
+	junk, archive := f.mailbox(f.account, RoleJunk), f.mailbox(f.account, RoleArchive)
+	for i := range 12 {
+		f.add(f.account, f.put(spamText(i)), junk)
+	}
+	for i := range 30 {
+		if _, err := f.AddMessage(f.ctx, f.account, NewMessage{Blob: f.put(hamText(i)), Mailboxes: []uint64{archive}, ReceivedAt: f.clock, Flags: Seen}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Not read: it says nothing.
+	f.add(f.account, f.put(hamText(99)), f.inbox)
+	if n, err := f.LearnFromJunk(f.ctx, f.account, 10); err != nil || n != 10 {
+		t.Fatalf("took %d, want the newest 10 (%v)", n, err)
+	}
+	if n, err := f.LearnFromJunk(f.ctx, f.account, 10); err != nil || n != 2 {
+		t.Fatalf("took %d again, want the 2 that were left (%v)", n, err)
+	}
+	if got, want := f.learnAll(false), (bayes.Counts{Spam: 12, Ham: 30}); got != want {
+		t.Errorf("learned %+v, want %+v", got, want)
+	}
+	if n, err := f.LearnFromJunk(f.ctx, f.account, 10); err != nil || n != 0 {
+		t.Errorf("took %d after it learned all, want 0 (%v)", n, err)
+	}
+	var filters bool
+	if err := f.db.QueryRow("SELECT filters_spam FROM accounts WHERE id = ?", f.account).Scan(&filters); err != nil || !filters {
+		t.Errorf("the filter is not used after it learned enough (%v)", err)
+	}
+}
+
 func TestLearnFromMoves(t *testing.T) {
 	f := newFixture(t)
 	junk, trash, archive := f.mailbox(f.account, RoleJunk), f.mailbox(f.account, RoleTrash), f.mailbox(f.account, RoleArchive)

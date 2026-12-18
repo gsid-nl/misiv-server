@@ -163,8 +163,30 @@ func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler,
 			return fmt.Errorf("%s: %w", f.Name(), err)
 		}
 	}
+	if err := learnFromJunk(ctx, s, account, out); err != nil {
+		return err
+	}
 	if len(failed) > 0 {
 		return fmt.Errorf("%d folders were skipped: %s", len(failed), strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+// junkLessons is how many messages in Junk the spam filter of an account learns from at most when
+// they came from elsewhere: the newest.
+const junkLessons = 500
+
+// learnFromJunk has the spam filter of the account learn from the spam that is in its Junk mailbox.
+func learnFromJunk(ctx context.Context, s *store.Store, account uint64, out io.Writer) error {
+	n, err := s.LearnFromJunk(ctx, account, junkLessons)
+	if err != nil {
+		return fmt.Errorf("learning from Junk: %w", err)
+	}
+	switch {
+	case n == 1:
+		fmt.Fprintln(out, "Junk: the spam filter learns from 1 message, and from mail that was read elsewhere, in the background")
+	case n > 1:
+		fmt.Fprintf(out, "Junk: the spam filter learns from %d messages, and from mail that was read elsewhere, in the background\n", n)
 	}
 	return nil
 }

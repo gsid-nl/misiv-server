@@ -72,6 +72,7 @@ func TestImportMaildir(t *testing.T) {
 	writeFile(t, filepath.Join(root, ".Archive.2023", "dovecot-uidlist"), "3 V1500000000 N2\n1 :1500000001.M1P1.host\n")
 	writeFile(t, filepath.Join(root, ".Archive.2023", "cur", "1500000001.M1P1.host:2,S"), message(1))
 	writeFile(t, filepath.Join(root, ".Old", "cur", "1400000001.M1P1.host:2,F"), message(100))
+	writeFile(t, filepath.Join(root, ".Junk", "cur", "1400000002.M2P2.host:2,S"), message(200))
 	writeFile(t, filepath.Join(root, "subscriptions"), "V\t2\nSent Messages\nArchive\t2023\n")
 
 	var out bytes.Buffer
@@ -80,6 +81,12 @@ func TestImportMaildir(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "INBOX: 3 added, 0 changed, 0 removed, 1 without a UID yet") {
 		t.Errorf("said: %s", out.String())
+	}
+	// The spam filter learns from what was in Junk.
+	var lessons int
+	if err := database.QueryRow("SELECT COUNT(*) FROM spam_lessons WHERE account_id = ? AND is_spam = 1", account).Scan(&lessons); err != nil || lessons != 1 ||
+		!strings.Contains(out.String(), "Junk: the spam filter learns from 1 message,") {
+		t.Errorf("%d lessons from Junk (%v), said: %s", lessons, err, out.String())
 	}
 	mailboxes, err := s.Mailboxes(ctx, account)
 	if err != nil {

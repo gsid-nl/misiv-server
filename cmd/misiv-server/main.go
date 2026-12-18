@@ -115,9 +115,13 @@ const usage = `misiv-server [--config FILE] COMMAND
                               account of ADDRESS, with its folders, flags and UIDs. Again: what is new, changed or
                               gone there since. Not any more once the account gets mail here.
                               --in-place (before ADDRESS, with MISIV_MAIL_STORE=maildir): leave the mail where it is,
-                              and keep DIR up to date as the maildir of the account from now on
+                              and keep DIR up to date as the maildir of the account from now on. Then the spam filter
+                              of the account learns from its Junk folder, as with spam:learn
   import:mbox ADDRESS PATH    add the mail of the mbox file PATH to the folder with its name, or of every mbox in the
                               folder PATH (also of Thunderbird). Again: everything again
+  spam:learn ADDRESS          have the spam filter of the account learn from the newest 500 messages in its Junk
+                              mailbox (as spam) and from mail that was read in the others (as no spam), such as
+                              after it came from another mail server. The server does that in the background
   import:sieve ADDRESS DIR    copy the Sieve scripts in DIR (NAME.sieve) into the account of ADDRESS, and make the one
                               active that .dovecot.sieve in DIR or the folder above it points to
   version
@@ -159,7 +163,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1}, "store:move": {0, 0}, "account:backup": {2, 4}, "import:mbox": {2, 2}, "domain:backup": {2, 2}, "account:restore": {1, 2}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
+		"stats": {0, 1}, "store:move": {0, 0}, "account:backup": {2, 4}, "import:mbox": {2, 2}, "domain:backup": {2, 2}, "account:restore": {1, 2}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2}, "spam:learn": {1, 1},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -328,6 +332,16 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return importAliases(ctx, s.Store, args[0], out)
 	case "import:sieve":
 		return importSieve(ctx, s.Store, args[0], args[1], out)
+	case "spam:learn":
+		a, err := address.Parse(args[0])
+		if err != nil {
+			return err
+		}
+		account, err := s.Store.FindAccount(ctx, a)
+		if err != nil {
+			return fmt.Errorf("account %s: %w", a, err)
+		}
+		return learnFromJunk(ctx, s.Store, account, out)
 	}
 	return nil // migrate: Open did it
 }

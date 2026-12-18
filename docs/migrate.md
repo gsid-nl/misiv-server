@@ -6,8 +6,8 @@ they downloaded: the folders keep their UIDs. The old server goes on working unt
 the import can run as often as you like before then.
 
 What does not come along: POP3 (Misiv has none), what the spam filter of the old server learned
-(the filter of Misiv learns again, also from the Junk folders), and the search indexes (Misiv
-makes its own).
+(the filter of Misiv learns again: at once from the Junk folders, see below), and the search
+indexes (Misiv makes its own).
 
 On the same machine, Misiv server can also leave the mail where Dovecot has it, and keep the
 maildirs up to date from then on: see [The mail stays where it is](#the-mail-stays-where-it-is).
@@ -91,6 +91,12 @@ become the folders with those roles under the names that mail programs know, als
 `Deleted Items` and the like. A message that Dovecot did not give a UID yet is left for the next
 round. The Sieve script that `.dovecot.sieve` points to is the active one; a script with
 extensions of Dovecot only is skipped, and said.
+
+The spam filter of the account learns from the newest 500 messages in Junk, as if the person had
+moved them there, and from mail that was read in the other folders as mail that is no spam. So it
+works from the first day, with what the old server put in Junk. The server does that in the
+background; `misiv-server spam:learn ADDRESS` does it again for one account, such as after more
+came into its Junk.
 
 ## 5. Again, until the move
 

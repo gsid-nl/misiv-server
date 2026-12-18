@@ -237,9 +237,11 @@ Spam is recognised while the sender is still on the line:
 - Every account has a filter of its own, which learns when somebody moves a message to Junk or
   back, in any mail program. People do not tell it what is right, so it takes mail that was read
   and stayed where it was as examples of that. It starts to work once ten messages were moved to
-  Junk, and what it takes for spam goes there too. `go run ./bench/spam` measures it on a collection
-  of mail. Of the one of SpamAssassin it finds 91% of the spam once it has seen 700 spam and 1400
-  other messages, and takes 0.16% of the other mail for spam.
+  Junk, and what it takes for spam goes there too. Mail that comes from another server with
+  `import:maildir` teaches it at once, from what is in Junk there (see
+  [docs/migrate.md](docs/migrate.md)). `go run ./bench/spam` measures it on a collection of mail.
+  Of the one of SpamAssassin it finds 91% of the spam once it has seen 700 spam and 1400 other
+  messages, and takes 0.16% of the other mail for spam.
 - Who did not teach theirs yet gets the help of one that learns from everybody. It starts when it has
   100 spam and 200 other messages, and as nobody can have given more than a quarter of those, it
   needs at least five people. Later it fills in what somebody's own filter does not know, and what
