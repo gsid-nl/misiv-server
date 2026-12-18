@@ -30,6 +30,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/objstore"
 	"github.com/gsid-nl/misiv-server/internal/segment"
 )
 
@@ -58,6 +59,11 @@ type Store struct {
 	paths  sync.Map
 	// orphansAt is when Upkeep last looked for files without a segment.
 	orphansAt time.Time
+
+	// remote has copies of the sealed segments, and cache is how much of their files stay
+	// here, see remote.go.
+	remote objstore.Store
+	cache  int64
 
 	// old is where the blobs were before, until Move moved them all, see move.go.
 	old    atomic.Pointer[blob.Disk]
@@ -614,20 +620,13 @@ func (s *Store) openSegment(ctx context.Context, id blob.ID) (blob.File, error) 
 	if err != nil {
 		return nil, err
 	}
-	path, err := s.segmentPath(ctx, segmentID)
-	if err != nil {
-		return nil, err
-	}
-	seg, err := segment.Open(path)
+	seg, err := s.openSeg(ctx, segmentID)
 	if errors.Is(err, fs.ErrNotExist) {
 		// Compacted just now: the blob has another place.
 		if segmentID, at, err = s.location(ctx, id); err != nil {
 			return nil, err
 		}
-		if path, err = s.segmentPath(ctx, segmentID); err != nil {
-			return nil, err
-		}
-		seg, err = segment.Open(path)
+		seg, err = s.openSeg(ctx, segmentID)
 	}
 	if err != nil {
 		return nil, err
@@ -656,16 +655,12 @@ func (s *Store) Record(ctx context.Context, id blob.ID) (*segment.Segment, int64
 		var (
 			segmentID uint64
 			at        segment.Location
-			path      string
 			seg       *segment.Segment
 		)
 		if segmentID, at, err = s.location(ctx, id); err != nil {
 			return nil, 0, err
 		}
-		if path, err = s.segmentPath(ctx, segmentID); err != nil {
-			return nil, 0, err
-		}
-		if seg, err = segment.Open(path); err == nil {
+		if seg, err = s.openSeg(ctx, segmentID); err == nil {
 			return seg, at.Offset, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -710,7 +705,12 @@ func (s *Store) Delete(ctx context.Context, id blob.ID) error {
 		if err != nil {
 			return err
 		}
-		return segment.Remove(path, at.Offset)
+		err = segment.Remove(path, at.Offset)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Only in object storage: its copy keeps the bytes until a compaction.
+			err = nil
+		}
+		return err
 	}
 	return nil
 }

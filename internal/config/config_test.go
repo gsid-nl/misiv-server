@@ -83,7 +83,11 @@ func TestLoadRefuses(t *testing.T) {
 		"mail store":      {db + "MISIV_MAIL_STORE=mbox", "not files, segments or maildir"},
 		"maildir where":   {db + "MISIV_MAIL_STORE=maildir", "needs MISIV_MAILDIR"},
 		"maildir alone":   {db + "MISIV_MAILDIR=/var/vmail/%d/%n", "only for MISIV_MAIL_STORE=maildir"},
-		"segments where":  {db + "MISIV_MAIL_STORE=segments\nMISIV_WARRENFS_URL=http://127.0.0.1:7480\nMISIV_WARRENFS_TOKEN=t", "not in WarrenFS yet"},
+		"s3 key":          {db + "MISIV_MAIL_STORE=segments\nMISIV_S3_ENDPOINT=http://127.0.0.1:9000", "needs MISIV_S3_ACCESS_KEY and MISIV_S3_SECRET_KEY"},
+		"s3 files":        {db + "MISIV_S3_ENDPOINT=http://127.0.0.1:9000\nMISIV_S3_ACCESS_KEY=a\nMISIV_S3_SECRET_KEY=b", "for MISIV_MAIL_STORE=segments"},
+		"s3 and warrenfs": {db + "MISIV_MAIL_STORE=segments\nMISIV_S3_ENDPOINT=http://127.0.0.1:9000\nMISIV_S3_ACCESS_KEY=a\nMISIV_S3_SECRET_KEY=b\nMISIV_WARRENFS_URL=http://127.0.0.1:7480\nMISIV_WARRENFS_TOKEN=t", "go to one of them"},
+		"cache size":      {db + "MISIV_MAIL_STORE=segments\nMISIV_WARRENFS_URL=http://127.0.0.1:7480\nMISIV_WARRENFS_TOKEN=t\nMISIV_SEGMENT_CACHE=lots", "not all or a size"},
+		"cache alone":     {db + "MISIV_MAIL_STORE=segments\nMISIV_SEGMENT_CACHE=10G", "with MISIV_S3_ENDPOINT or MISIV_WARRENFS_URL"},
 		"two ways":        {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=letsencrypt\nMISIV_TLS_CERTIFICATE=/a.pem\nMISIV_TLS_KEY=/b.pem", "one of them is enough"},
 		"no name":         {db + "MISIV_ACME=letsencrypt", "MISIV_ACME needs MISIV_HOSTNAME"},
 		"authority":       {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=yes", "not letsencrypt or an https address"},
@@ -102,5 +106,37 @@ func TestLoadRefuses(t *testing.T) {
 	}
 	if _, err := Load("/nonexistent/misiv-server.conf"); err == nil {
 		t.Error("a file that was asked for and is missing is not an error")
+	}
+}
+
+func TestSegmentsRemote(t *testing.T) {
+	c, err := Load(write(t, `MISIV_DATABASE_URL=mysql://misiv@127.0.0.1/misiv
+MISIV_MAIL_STORE=segments
+MISIV_S3_ENDPOINT=https://s3.example.com
+MISIV_S3_ACCESS_KEY=key
+MISIV_S3_SECRET_KEY=secret
+MISIV_SEGMENT_CACHE=50G
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.S3Endpoint != "https://s3.example.com" || c.S3Bucket != "misiv" || c.S3Region != "us-east-1" || c.S3AccessKey != "key" || c.S3SecretKey != "secret" {
+		t.Errorf("s3: %+v", c)
+	}
+	if c.SegmentCache != 50<<30 {
+		t.Errorf("cache: %d", c.SegmentCache)
+	}
+	if c, err := Load(write(t, "MISIV_DATABASE_URL=mysql://misiv@127.0.0.1/misiv\n")); err != nil || c.SegmentCache != -1 {
+		t.Errorf("cache by default: %d, %v", c.SegmentCache, err)
+	}
+	for value, want := range map[string]int64{"0": 0, "123": 123, "4k": 4 << 10, "2M": 2 << 20, "1T": 1 << 40} {
+		if got, ok := parseSize(value); !ok || got != want {
+			t.Errorf("%s: %d, %v", value, got, ok)
+		}
+	}
+	for _, value := range []string{"", "G", "-1", "1.5G", "9999999999T"} {
+		if _, ok := parseSize(value); ok {
+			t.Errorf("%q is a size", value)
+		}
 	}
 }

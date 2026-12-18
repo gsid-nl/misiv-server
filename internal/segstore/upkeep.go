@@ -44,7 +44,8 @@ func (s *Store) Upkeep(ctx context.Context) error {
 		// A thread of its own, which ends with this goroutine, so that its priority stays here.
 		runtime.LockOSThread()
 		idleIO()
-		done <- errors.Join(s.sealLeftovers(ctx), s.compact(ctx), s.check(ctx), s.removeOrphans(ctx))
+		done <- errors.Join(s.sealLeftovers(ctx), s.compact(ctx), s.check(ctx), s.removeOrphans(ctx),
+			s.upload(ctx), s.evict(ctx), s.removeRemote(ctx))
 	}()
 	return <-done
 }
@@ -195,7 +196,7 @@ func (s *Store) compactOne(ctx context.Context, src source, t *target) (*target,
 			return nil, err
 		}
 	}
-	seg, err := segment.Open(path)
+	seg, err := s.openSeg(ctx, src.id)
 	if err != nil {
 		return t, err
 	}
@@ -284,6 +285,9 @@ func (s *Store) move(ctx context.Context, src source, t *target, live []location
 	if _, err := tx.ExecContext(ctx, "UPDATE segments SET size = ?, dead = ? WHERE id = ?", t.w.Size(), t.w.Size()-segment.HeaderSize-used, t.id); err != nil {
 		return err
 	}
+	if err := s.forget(ctx, tx, src.id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM segments WHERE id = ?", src.id); err != nil {
 		return fmt.Errorf("segment %d: %w", src.id, err)
 	}
@@ -305,9 +309,20 @@ func (s *Store) finish(ctx context.Context, t *target) error {
 
 // removeSegment removes a segment without a live record.
 func (s *Store) removeSegment(ctx context.Context, id uint64, path string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.forget(ctx, tx, id); err != nil {
+		return err
+	}
 	// The foreign key of the places keeps it when a record is live after all.
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM segments WHERE id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM segments WHERE id = ?", id); err != nil {
 		return fmt.Errorf("segment %d: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	return removeFile(path)
 }
@@ -362,6 +377,14 @@ func (s *Store) check(ctx context.Context) error {
 // checkOne checks a segment and tells how many of its records are wrong.
 func (s *Store) checkOne(ctx context.Context, id, account uint64) (int, error) {
 	seg, err := segment.Open(s.path(account, id))
+	if errors.Is(err, fs.ErrNotExist) && s.remote != nil {
+		// Only in object storage: reading all of it back costs too much, so only that it is there.
+		if _, err := s.remote.Size(ctx, objectName(account, id)); err != nil {
+			s.log.Error("a segment is not here, and not in object storage either", "segment", id, "error", err)
+			return 1, nil
+		}
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}

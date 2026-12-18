@@ -315,9 +315,30 @@ file again, and other programs lock it in ways of their own. It is there to impo
 
 ## Object storage
 
-Sealed segments do not change, which is what S3 and WarrenFS are good at: they can be copied there
-and read from there, with a cache on the local disk. Active segments and the queue log stay on the
-local disk. This comes after everything above.
+Sealed segments do not change, which is what S3 and WarrenFS are good at: a few large objects
+that are written once. With `MISIV_MAIL_STORE=segments` and `MISIV_S3_ENDPOINT` (or
+`MISIV_WARRENFS_URL`), the worker copies every sealed segment of its server there and notes that in
+`segments.remote_at`. Active segments and the queue log stay on the local disk: they change, and a
+message is only safe once it is synced there.
+
+- **Names:** `segments/<last byte of the account, hex>/<account>/<segment>.seg`, as on the disk.
+- **The disk is a cache then:** `MISIV_SEGMENT_CACHE` (default `all`) is how many bytes of copied
+  segments keep their file here. The worker removes the files of the oldest ones until the rest
+  fits; `0` keeps only the active segments. Old mail is read seldom, so the newest stay.
+- **Reading:** a segment without its file here is read from object storage with range requests:
+  a small read fetches 256 KiB from where it starts, so the header of a record and a message of
+  up to about 256 KiB are one request; a larger message is read in parts as it is read. Neither the
+  header nor the footer of the segment is read for that.
+- **Removing:** a message that is removed only counts as dead in the database; the copy keeps its
+  bytes until the segment is compacted. A compaction reads the live records from wherever the
+  segment is, writes a new segment here, and in the transaction that removes the old one notes it
+  in `segment_removals`. Its copy goes 10 minutes later, so that a reader that looked up a place
+  just before can still read it.
+- **Checking:** a segment that is only in object storage is not read back every 30 days (that would
+  cost a download of everything); the check asks whether its copy is there. S3 and WarrenFS check
+  their own bytes.
+- **More servers:** a server reads a segment of another server from object storage, so every
+  server can read all mail, while each writes its own segments.
 
 ## Order of building
 
@@ -338,4 +359,5 @@ measurement on a real server.
 7. `account:backup`, `domain:backup`, `account:restore`, and `docs/backup-format.md`; also as
    maildir and mbox, with `import:mbox`.
 8. The queue log.
-9. Segments in object storage.
+9. Segments in object storage: S3 (SigV4, path style, no SDK) or WarrenFS, with a cache on the
+   local disk.

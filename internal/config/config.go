@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -39,6 +40,13 @@ type Config struct {
 	// WarrenFSURL, WarrenFSBucket and WarrenFSToken are a WarrenFS that keeps the messages instead
 	// of blobs/ in DataDir: its address, the app bucket and the token of that app.
 	WarrenFSURL, WarrenFSBucket, WarrenFSToken string
+	// S3Endpoint, S3Bucket, S3Region, S3AccessKey and S3SecretKey are an S3 store that keeps a
+	// copy of the sealed segments, with MailStore segments: its address, such as
+	// https://s3.eu-central-1.amazonaws.com, the bucket, the region and the key to it.
+	S3Endpoint, S3Bucket, S3Region, S3AccessKey, S3SecretKey string
+	// SegmentCache is how many bytes of segments that are in S3 or WarrenFS stay on the disk as
+	// well, the newest; -1 keeps all of them (MISIV_SEGMENT_CACHE, all or a size such as 50G).
+	SegmentCache int64
 	// MailStore is how DataDir keeps the messages: files (a file per message, in blobs/),
 	// segments (per account, in store/; docs/mailstore.md) or maildir (files, which the maildirs
 	// of Dovecot share).
@@ -122,6 +130,12 @@ const (
 	warrenFSURL            = "MISIV_WARRENFS_URL"
 	warrenFSBucket         = "MISIV_WARRENFS_BUCKET"
 	warrenFSToken          = "MISIV_WARRENFS_TOKEN"
+	s3Endpoint             = "MISIV_S3_ENDPOINT"
+	s3Bucket               = "MISIV_S3_BUCKET"
+	s3Region               = "MISIV_S3_REGION"
+	s3AccessKey            = "MISIV_S3_ACCESS_KEY"
+	s3SecretKey            = "MISIV_S3_SECRET_KEY"
+	segmentCache           = "MISIV_SEGMENT_CACHE"
 	mailStore              = "MISIV_MAIL_STORE"
 	maildirPath            = "MISIV_MAILDIR"
 	queueLog               = "MISIV_QUEUE_LOG"
@@ -184,6 +198,12 @@ var defaults = map[string]string{
 	warrenFSURL:            "",
 	warrenFSBucket:         "misiv",
 	warrenFSToken:          "",
+	s3Endpoint:             "",
+	s3Bucket:               "misiv",
+	s3Region:               "us-east-1",
+	s3AccessKey:            "",
+	s3SecretKey:            "",
+	segmentCache:           "all",
 	mailStore:              "files",
 	maildirPath:            "",
 	queueLog:               "on",
@@ -288,6 +308,11 @@ func parse(values map[string]string) (Config, error) {
 		WarrenFSURL:         values[warrenFSURL],
 		WarrenFSBucket:      values[warrenFSBucket],
 		WarrenFSToken:       values[warrenFSToken],
+		S3Endpoint:          values[s3Endpoint],
+		S3Bucket:            values[s3Bucket],
+		S3Region:            values[s3Region],
+		S3AccessKey:         values[s3AccessKey],
+		S3SecretKey:         values[s3SecretKey],
 		MailStore:           values[mailStore],
 		Maildir:             values[maildirPath],
 		QueueLog:            values[queueLog] == "on",
@@ -363,13 +388,23 @@ func parse(values map[string]string) (Config, error) {
 	if (c.WarrenFSURL == "") != (c.WarrenFSToken == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", warrenFSURL, warrenFSToken)
 	}
+	cache, cacheOK := parseSize(values[segmentCache])
+	c.SegmentCache = cache
 	switch {
 	case values[queueLog] != "on" && values[queueLog] != "off":
 		return c, fmt.Errorf("%s: %q is not on or off", queueLog, values[queueLog])
 	case c.MailStore != "files" && c.MailStore != "segments" && c.MailStore != "maildir":
 		return c, fmt.Errorf("%s: %q is not files, segments or maildir", mailStore, c.MailStore)
-	case c.MailStore == "segments" && c.WarrenFSURL != "":
-		return c, fmt.Errorf("%s=segments and %s: segments are on the disk, not in WarrenFS yet", mailStore, warrenFSURL)
+	case c.S3Endpoint != "" && (c.S3AccessKey == "" || c.S3SecretKey == ""):
+		return c, fmt.Errorf("%s needs %s and %s", s3Endpoint, s3AccessKey, s3SecretKey)
+	case c.S3Endpoint != "" && c.MailStore != "segments":
+		return c, fmt.Errorf("%s is for %s=segments: it keeps the sealed segments", s3Endpoint, mailStore)
+	case c.S3Endpoint != "" && c.WarrenFSURL != "":
+		return c, fmt.Errorf("%s and %s: the segments go to one of them", s3Endpoint, warrenFSURL)
+	case !cacheOK:
+		return c, fmt.Errorf("%s: %q is not all or a size such as 50G", segmentCache, values[segmentCache])
+	case c.SegmentCache >= 0 && (c.MailStore != "segments" || c.S3Endpoint == "" && c.WarrenFSURL == ""):
+		return c, fmt.Errorf("%s is for %s=segments with %s or %s", segmentCache, mailStore, s3Endpoint, warrenFSURL)
 	case c.MailStore == "maildir" && c.WarrenFSURL != "":
 		return c, fmt.Errorf("%s=maildir and %s: a maildir links the files of the messages, which are on the disk then", mailStore, warrenFSURL)
 	case c.MailStore == "maildir" && !filepath.IsAbs(c.Maildir):
@@ -434,4 +469,32 @@ func domains(s string) ([]string, error) {
 		list = append(list, domain)
 	}
 	return list, nil
+}
+
+// parseSize reads all (-1) or a number of bytes with K, M, G or T after it.
+func parseSize(value string) (int64, bool) {
+	if value == "all" {
+		return -1, true
+	}
+	shift := 0
+	if n := len(value); n > 0 {
+		switch value[n-1] {
+		case 'K', 'k':
+			shift = 10
+		case 'M', 'm':
+			shift = 20
+		case 'G', 'g':
+			shift = 30
+		case 'T', 't':
+			shift = 40
+		}
+		if shift > 0 {
+			value = value[:n-1]
+		}
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n < 0 || n > math.MaxInt64>>shift {
+		return 0, false
+	}
+	return n << shift, true
 }

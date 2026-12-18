@@ -18,8 +18,26 @@ import (
 // Segment is a segment open for reading. Many goroutines can read it at the same time, also while
 // a Writer adds records to it.
 type Segment struct {
-	f    *os.File
+	f    Source
 	info Info
+}
+
+// Source is where a segment is read from: its file, or a copy elsewhere.
+type Source interface {
+	io.ReaderAt
+	io.Closer
+	// Size is the length of the segment.
+	Size() (int64, error)
+}
+
+type fileSource struct{ *os.File }
+
+func (f fileSource) Size() (int64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
 }
 
 // Open opens a segment to read it.
@@ -28,18 +46,28 @@ func Open(path string) (*Segment, error) {
 	if err != nil {
 		return nil, err
 	}
+	return OpenSource(fileSource{f}, path)
+}
+
+// OpenSource opens a segment to read it from src, which name names in errors. Closing the segment
+// closes src.
+func OpenSource(src Source, name string) (*Segment, error) {
 	head := make([]byte, headerSize)
-	if _, err := f.ReadAt(head, 0); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("%s: %w", path, err)
+	if _, err := src.ReadAt(head, 0); err != nil {
+		src.Close()
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	info, err := parseFileHeader(head)
 	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("%s: %w", path, err)
+		src.Close()
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	return &Segment{f: f, info: info}, nil
+	return &Segment{f: src, info: info}, nil
 }
+
+// OpenKnown opens a segment whose header was checked before, such as one that is copied to object
+// storage, without reading it again: a record has checks of its own.
+func OpenKnown(src Source, info Info) *Segment { return &Segment{f: src, info: info} }
 
 // Info gives what the header of the segment says.
 func (s *Segment) Info() Info { return s.info }
@@ -170,11 +198,7 @@ func (s *Segment) end() (int64, error) {
 	if err == nil && list != nil {
 		return end, nil
 	}
-	stat, err := s.f.Stat()
-	if err != nil {
-		return 0, err
-	}
-	return stat.Size(), nil
+	return s.f.Size()
 }
 
 // List gives the list of records of a sealed segment, or nil for one that is not sealed.
@@ -184,15 +208,15 @@ func (s *Segment) List() ([]Entry, error) {
 }
 
 func (s *Segment) list() ([]Entry, int64, error) {
-	stat, err := s.f.Stat()
+	size, err := s.f.Size()
 	if err != nil {
 		return nil, 0, err
 	}
-	if stat.Size() < headerSize+trailerSize {
+	if size < headerSize+trailerSize {
 		return nil, 0, nil
 	}
 	trailer := make([]byte, trailerSize)
-	if _, err := s.f.ReadAt(trailer, stat.Size()-trailerSize); err != nil {
+	if _, err := s.f.ReadAt(trailer, size-trailerSize); err != nil {
 		return nil, 0, err
 	}
 	if string(trailer[:8]) != endMagic {
@@ -200,7 +224,7 @@ func (s *Segment) list() ([]Entry, int64, error) {
 	}
 	count := int64(binary.LittleEndian.Uint64(trailer[8:]))
 	start := int64(binary.LittleEndian.Uint64(trailer[16:]))
-	if start < headerSize || start+count*entrySize+trailerSize != stat.Size() {
+	if start < headerSize || start+count*entrySize+trailerSize != size {
 		// A record can end in these bytes as well.
 		return nil, 0, nil
 	}
@@ -221,7 +245,7 @@ func (s *Segment) list() ([]Entry, int64, error) {
 
 // frameReader reads a blob that is kept in frames, unpacking only the frames it needs.
 type frameReader struct {
-	f      *os.File
+	f      io.ReaderAt
 	starts []int64
 	sizes  []uint32
 	size   int64

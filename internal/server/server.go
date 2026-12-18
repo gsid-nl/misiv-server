@@ -40,6 +40,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/maildirsync"
 	"github.com/gsid-nl/misiv-server/internal/managesieve"
 	"github.com/gsid-nl/misiv-server/internal/mx"
+	"github.com/gsid-nl/misiv-server/internal/objstore"
 	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queue"
@@ -461,7 +462,7 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		err   error
 	)
 	switch {
-	case c.WarrenFSURL != "":
+	case c.WarrenFSURL != "" && c.MailStore != "segments":
 		blobs, err = blob.NewWarrenFS(c.WarrenFSURL, c.WarrenFSBucket, c.WarrenFSToken)
 	case c.MailStore == "files" || c.MailStore == "maildir":
 		blobs, err = blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
@@ -510,6 +511,22 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		if err != nil {
 			database.Close()
 			return nil, err
+		}
+		// The sealed segments in object storage as well.
+		var remote objstore.Store
+		switch {
+		case c.S3Endpoint != "":
+			remote, err = objstore.NewS3(c.S3Endpoint, c.S3Bucket, c.S3Region, c.S3AccessKey, c.S3SecretKey)
+		case c.WarrenFSURL != "":
+			remote, err = objstore.NewWarrenFS(c.WarrenFSURL, c.WarrenFSBucket, c.WarrenFSToken)
+		}
+		if err != nil {
+			segments.Close()
+			database.Close()
+			return nil, err
+		}
+		if remote != nil {
+			segments.SetRemote(remote, c.SegmentCache)
 		}
 		// The mail of before, as files: read from there until the worker moved it.
 		if info, err := os.Stat(filepath.Join(c.DataDir, "blobs")); err == nil && info.IsDir() {
