@@ -107,7 +107,8 @@ is enough for many records (group commit). A small message goes to the database 
 with files, and is moved in batches: one sync per account for the whole batch.
 
 A message from the queue folder is safe in its queue file already, so its record is written without
-a sync, and its place goes to the database before the message does. The role queue syncs all
+a sync, and its place goes to the database in the transaction that adds the message: one commit
+for both. The role queue syncs all
 segments that have such records once per batch, before it removes their queue files, as it does
 for the files it adopts. When the machine stops before that sync, the database can know a place
 whose bytes never reached the disk; the queue file is still there and is taken in again, and then

@@ -168,6 +168,14 @@ func (s *Store) placeQueued(ctx context.Context, m *incoming, adopted bool) erro
 	if !ok || m.content == nil {
 		return nil
 	}
+	if t, ok := d.(blob.TxDeferrer); ok {
+		record, err := t.PlaceDeferred(ctx, m.content)
+		if err != nil {
+			return fmt.Errorf("blob %s: %w", m.ref.ID, err)
+		}
+		m.placed, m.record = true, record
+		return nil
+	}
 	if err := d.PutDeferred(ctx, m.content); err != nil {
 		return fmt.Errorf("blob %s: %w", m.ref.ID, err)
 	}

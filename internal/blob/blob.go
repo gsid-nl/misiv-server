@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -105,6 +106,15 @@ type Deferrer interface {
 	PutDeferred(ctx context.Context, content *Spool) error
 	// SyncDeferred makes what PutDeferred wrote before safe.
 	SyncDeferred() error
+}
+
+// TxDeferrer is a Deferrer that keeps where its blobs are in the database of the messages: it
+// leaves that to the transaction that adds the message, one commit instead of two.
+type TxDeferrer interface {
+	Deferrer
+	// PlaceDeferred writes as PutDeferred does, and gives record, which puts the place of the blob
+	// in the database in tx; nil when the blob had a place already.
+	PlaceDeferred(ctx context.Context, content *Spool) (record func(ctx context.Context, tx *sql.Tx) error, err error)
 }
 
 // Batcher is a Store that looks up where blobs are: it does that for many at once, such as for all

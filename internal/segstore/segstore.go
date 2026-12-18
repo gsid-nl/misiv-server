@@ -365,18 +365,29 @@ func (s *Store) record(ctx context.Context, list []placed) error {
 		return err
 	}
 	defer tx.Rollback()
-	// The segments first, in order: the foreign keys of the places only share their locks then,
-	// and two of these never wait for each other.
+	if err := s.recordTx(ctx, tx, list); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// recordTx is record in a transaction of the caller.
+func (s *Store) recordTx(ctx context.Context, tx *sql.Tx, list []placed) error {
+	ends := map[uint64]int64{}
+	args := make([]any, 0, 5*len(list))
+	for _, p := range list {
+		args = append(args, p.id[:], p.segment, p.at.Offset, p.at.Length, p.size)
+		ends[p.segment] = max(ends[p.segment], p.at.End())
+	}
+	// The segments first, in order, as Delete does: a removal waits for this or this for it.
 	for _, id := range slices.Sorted(maps.Keys(ends)) {
 		if _, err := tx.ExecContext(ctx, "UPDATE segments SET size = GREATEST(size, ?) WHERE id = ?", ends[id], id); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO blob_locations (hash, segment_id, position, length, size) VALUES "+
-		strings.Repeat("(?, ?, ?, ?, ?), ", len(list)-1)+"(?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE hash = hash", args...); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := tx.ExecContext(ctx, "INSERT INTO blob_locations (hash, segment_id, position, length, size) VALUES "+
+		strings.Repeat("(?, ?, ?, ?, ?), ", len(list)-1)+"(?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE hash = hash", args...)
+	return err
 }
 
 // Put stores what is in the spool, in a segment of the account of blob.ForAccount.
@@ -401,17 +412,36 @@ func (s *Store) Put(ctx context.Context, content *blob.Spool) error {
 // SyncDeferred returns, see blob.Deferrer. A blob that has a place already is read to see that its
 // record is whole, and written again when it is not.
 func (s *Store) PutDeferred(ctx context.Context, content *blob.Spool) error {
-	ref, err := content.Ref()
+	record, err := s.PlaceDeferred(ctx, content)
+	if err != nil || record == nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	if err := record(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PlaceDeferred is PutDeferred, but leaves the place of a new record to the transaction of the
+// caller, see blob.TxDeferrer. A record that replaces one that was not whole gets its place at
+// once: that happens only after a crash.
+func (s *Store) PlaceDeferred(ctx context.Context, content *blob.Spool) (func(context.Context, *sql.Tx) error, error) {
+	ref, err := content.Ref()
+	if err != nil {
+		return nil, err
 	}
 	broken := false
 	switch whole, err := s.whole(ctx, ref.ID); {
 	case errors.Is(err, blob.ErrNotFound):
 	case err != nil:
-		return err
+		return nil, err
 	case whole:
-		return nil
+		return nil, nil
 	default:
 		broken = true
 	}
@@ -419,12 +449,12 @@ func (s *Store) PutDeferred(ctx context.Context, content *blob.Spool) error {
 		return ref.Size, content.Reader()
 	}, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if broken {
-		return s.replace(ctx, list[0])
+		return nil, s.replace(ctx, list[0])
 	}
-	return s.record(ctx, list)
+	return func(ctx context.Context, tx *sql.Tx) error { return s.recordTx(ctx, tx, list) }, nil
 }
 
 // whole tells whether the record of a blob is there with all of its bytes, or gives

@@ -203,8 +203,9 @@ type incoming struct {
 	early  bool
 	synced func() error
 	// placed: its bytes are a blob already, see placeQueued. Otherwise they go to the blob store in the
-	// transaction.
+	// transaction. record puts its place in the database, in the transaction; nil when there is none.
 	placed bool
+	record func(context.Context, *sql.Tx) error
 }
 
 func (s *Store) read(content *blob.Spool) (*incoming, error) {

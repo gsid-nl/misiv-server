@@ -116,6 +116,10 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 		return done, err
 	}
 	if m.placed {
+		if m.record != nil {
+			// With the message: one commit for both.
+			return done, m.record(ctx, tx)
+		}
 		return done, nil
 	}
 	data, small := m.content.Bytes()
