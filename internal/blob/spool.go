@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"hash"
 	"io"
 	"os"
 	"time"
@@ -95,14 +97,28 @@ func (s *Spool) Fill(size int64, fill func(io.Writer) error) error {
 	if size <= spoolMemory {
 		return fill(s)
 	}
-	h := sha256.New()
+	h := &countingHash{Hash: sha256.New()}
 	hashed := make(chan error, 1)
 	go func() { hashed <- group.Try(func() error { return fill(h) }) }()
 	if err := errors.Join(fill(s), <-hashed); err != nil {
 		return err
 	}
+	if h.n != s.size {
+		// Both read from one reader, each getting a part.
+		return fmt.Errorf("spool: fill wrote %d bytes and then %d: not the same bytes twice", s.size, h.n)
+	}
 	s.ref = &Ref{ID: ID(h.Sum(nil)), Size: s.size}
 	return nil
+}
+
+type countingHash struct {
+	hash.Hash
+	n int64
+}
+
+func (c *countingHash) Write(p []byte) (int, error) {
+	c.n += int64(len(p))
+	return c.Hash.Write(p)
 }
 
 // Write adds bytes, or returns ErrTooLarge and adds nothing.

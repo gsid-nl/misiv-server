@@ -97,16 +97,17 @@ func (d *deliverer) localReply(w *item, err error) smtpout.Reply {
 var ownFault = smtpout.Reply{Code: 451, Enhanced: "4.3.0", Text: "Temporary problem on this server"}
 
 func (d *deliverer) deliverTo(route store.Route, w *item, notify store.Notify) error {
-	content, err := d.open(w)
-	if err != nil {
-		return err
-	}
-	defer content.Close()
 	path := "Return-Path: <" + w.Sender + ">\r\n"
 	spool := d.Spooler.New(1 << 62)
 	defer spool.Close()
+	// Fill reads a large message twice at the same time: each time from its own start.
 	if err := spool.Fill(int64(len(path))+w.Size, func(to io.Writer) error {
-		_, err := io.Copy(to, io.MultiReader(strings.NewReader(path), content))
+		content, err := d.open(w)
+		if err != nil {
+			return err
+		}
+		defer content.Close()
+		_, err = io.Copy(to, io.MultiReader(strings.NewReader(path), content))
 		return err
 	}); err != nil {
 		return err

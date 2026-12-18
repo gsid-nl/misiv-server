@@ -352,7 +352,7 @@ func (f *fixture) send(to ...string) {
 }
 
 func (f *fixture) content(text string) *blob.Spool {
-	content := f.spooler.New(1 << 20)
+	content := f.spooler.New(1 << 30)
 	f.t.Cleanup(func() { content.Close() })
 	io.WriteString(content, text)
 	return content
@@ -523,6 +523,30 @@ func (f *fixture) hurry() {
 		f.queue.due[id] = time.Time{}
 	}
 	f.queue.signal()
+}
+
+// A message larger than a spool keeps in memory arrives whole: the copy for the account is read
+// twice at the same time, once for its hash.
+func TestDeliverLarge(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	var large strings.Builder
+	large.WriteString("Subject: large\r\n\r\n")
+	for i := 0; large.Len() < 3<<20; i++ {
+		fmt.Fprintf(&large, "line %d of a large message, with some text to fill it up\r\n", i)
+	}
+	o := store.NewOutgoing{Account: f.ada, Content: f.content(large.String()), Header: "DKIM-Signature: x\r\n", Sender: "ada@example.com",
+		Recipients: []store.NewRecipient{{Address: address.Address{Local: "grace", Domain: "example.com"}}}}
+	_, due, err := f.AddOutgoing(f.t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.queue.Add(f.t.Context(), due)
+	f.eventually("everything is done", f.finished)
+	want := "Return-Path: <ada@example.com>\r\nDKIM-Signature: x\r\n" + large.String()
+	if list := f.inbox("grace@example.com"); len(list) != 1 || list[0] != want {
+		t.Errorf("grace got %d messages, the first of %d bytes, not %d", len(list), len(list[0]), len(want))
+	}
 }
 
 func TestTryAgain(t *testing.T) {

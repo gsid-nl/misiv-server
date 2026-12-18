@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -147,6 +148,19 @@ func TestSpoolFill(t *testing.T) {
 		if err := failing.Fill(int64(size), func(io.Writer) error { return broken }); !errors.Is(err, broken) {
 			t.Errorf("%d bytes: %v", size, err)
 		}
+	}
+	// Not the same bytes twice, as when both read from one reader: Fill notices.
+	body := make([]byte, 3*spoolMemory)
+	rand.Read(body)
+	var calls atomic.Int32
+	spool := &Spool{dir: t.TempDir(), limit: 1 << 30}
+	defer spool.Close()
+	err := spool.Fill(int64(len(body)), func(w io.Writer) error {
+		_, err := w.Write(body[:len(body)-int(calls.Add(1))])
+		return err
+	})
+	if err == nil {
+		t.Error("filled from one reader")
 	}
 }
 

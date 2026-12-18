@@ -336,8 +336,9 @@ func (r *restorer) content(m *message) (*blob.Spool, error) {
 	}
 	defer f.Close()
 	spool := r.Spooler.New(m.Size)
+	// Fill reads a large message twice at the same time: each time from its own start.
 	if err := spool.Fill(m.Size, func(w io.Writer) error {
-		_, err := io.Copy(w, f)
+		_, err := io.Copy(w, io.NewSectionReader(f, 0, m.Size))
 		return err
 	}); err != nil {
 		spool.Close()

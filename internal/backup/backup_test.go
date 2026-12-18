@@ -55,7 +55,7 @@ func (s *server) options() Options {
 
 func (s *server) add(account, mailbox uint64, text string, flags store.Flags, keywords ...string) {
 	s.t.Helper()
-	spool := s.spooler.New(1 << 20)
+	spool := s.spooler.New(1 << 30)
 	if _, err := spool.Write([]byte(text)); err != nil {
 		s.t.Fatal(err)
 	}
@@ -141,6 +141,13 @@ func TestBackupAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	from.add(account, projects, "Subject: late\r\n\r\nlate\r\n", store.Answered)
+	// Larger than a spool keeps in memory: the restore reads it twice at the same time.
+	var large strings.Builder
+	large.WriteString("Subject: large\r\n\r\n")
+	for i := 0; large.Len() < 3<<20; i++ {
+		fmt.Fprintf(&large, "line %d of a large message, with some text to fill it up\r\n", i)
+	}
+	from.add(account, projects, large.String(), 0)
 	script, err := from.store.AddSieveScript(ctx, account, "main", []byte("require \"fileinto\";\nif header :contains \"subject\" \"plan\" { fileinto \"Projects\"; }\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -162,15 +169,15 @@ func TestBackupAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Messages != 8 || stats.Blobs != 7 || stats.Gone != 0 || len(stats.Broken) != 0 {
+	if stats.Messages != 9 || stats.Blobs != 8 || stats.Gone != 0 || len(stats.Broken) != 0 {
 		t.Errorf("first backup: %+v", stats)
 	}
 	// Again: nothing to add.
-	if stats, err = Write(ctx, from.options(), ada, dir); err != nil || stats.Messages != 8 || stats.Blobs != 0 {
+	if stats, err = Write(ctx, from.options(), ada, dir); err != nil || stats.Messages != 9 || stats.Blobs != 0 {
 		t.Errorf("second backup: %+v, %v", stats, err)
 	}
 	from.add(account, inbox, "Subject: new\r\n\r\nnew\r\n", 0)
-	if stats, err = Write(ctx, from.options(), ada, dir); err != nil || stats.Messages != 9 || stats.Blobs != 1 {
+	if stats, err = Write(ctx, from.options(), ada, dir); err != nil || stats.Messages != 10 || stats.Blobs != 1 {
 		t.Errorf("third backup: %+v, %v", stats, err)
 	}
 	packs, _ := filepath.Glob(filepath.Join(dir, "packs", "*"))
@@ -193,7 +200,7 @@ func TestBackupAndRestore(t *testing.T) {
 		t.Fatal(err, said.String())
 	}
 	restored := done.Account
-	if done.Address != ada || done.Messages != 9 || done.Mailboxes != 8 {
+	if done.Address != ada || done.Messages != 10 || done.Mailboxes != 8 {
 		t.Errorf("restored: %+v", done)
 	}
 	if said.Len() != 0 {
