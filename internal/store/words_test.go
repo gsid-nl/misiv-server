@@ -316,3 +316,17 @@ func TestQueryTexts(t *testing.T) {
 	must(0, x.Run(f.ctx))
 	check("all")
 }
+
+// TestEmptySegment: the messages of a segment can all go while it is made, and it is ready
+// without them.
+func TestEmptySegment(t *testing.T) {
+	f := newFixture(t)
+	m, end, err := f.begin(f.ctx, f.account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	if err := m.ready(f.ctx, 0, 0, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}

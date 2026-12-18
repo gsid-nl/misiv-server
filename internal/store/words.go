@@ -563,7 +563,8 @@ func (m *making) add(ctx context.Context, p words.Page) error {
 
 // ready puts the segment in the place of others, or after all of them.
 func (m *making) ready(ctx context.Context, after, last uint64, ids []uint64, others []segment) error {
-	var list []byte
+	// Not nil, which is NULL: a segment can be left without messages when they went meanwhile.
+	list := []byte{}
 	before := uint64(0)
 	for _, id := range ids {
 		list = binary.AppendUvarint(list, id-before)
