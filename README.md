@@ -142,13 +142,15 @@ minute of 14 (see [Statistics](docs/admin-api.md#statistics)).
 The server makes and upgrades its tables when it starts. Give `MISIV_DATA_DIR` a local disk:
 the server counts on a file being there after a power failure once it is synced.
 
-Every message that comes in over SMTP or is sent is first a file in `MISIV_DATA_DIR/queue`, with
-its envelope in an extended attribute (so the file system must have those: ext4, XFS and Btrfs do),
-and the server answers once that file is synced: one write to the disk. The role `queue` puts it
-in the mailboxes or the queue for delivery, and the file becomes the stored message as it is (with
-WarrenFS it sends the file there, and the database gets the message once WarrenFS has it). The
-file leaves the folder once the database has the commit on its disk: at once with
-`innodb_flush_log_at_trx_commit` at `1`, its default, and a few seconds later otherwise. When the
+Every message that comes in over SMTP or is sent is first written in `MISIV_DATA_DIR/queue`, and
+the server answers once it is synced: one write to the disk. Up to 4 MiB it is a record in the log
+of that folder, where one sync covers all messages that wait (see `MISIV_QUEUE_LOG`); a larger one
+is a file with its envelope in an extended attribute (so the file system must have those: ext4,
+XFS and Btrfs do). The role `queue` puts it in the mailboxes or the queue for delivery, and in the
+mail store: a file of the queue folder becomes the stored message as it is with `files`. It leaves
+the folder once the database has the commit on its disk: at once with
+`innodb_flush_log_at_trx_commit` at `1`, its default, and a few seconds later otherwise, so the
+database need not wait for its disk at every commit. When the
 server stops, what is in the folder is taken in when it starts again; a message that came in right
 before can then be there twice, as with other mail servers.
 
