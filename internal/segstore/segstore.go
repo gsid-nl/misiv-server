@@ -195,9 +195,8 @@ func (s *Store) open(ctx context.Context, a *active) error {
 		path := s.path(a.account, c.id)
 		w, err := segment.OpenWriter(path, c.size)
 		if err == nil {
-			a.id, a.path, a.created, a.w = c.id, path, c.created, w
-			a.written.Store(w.Size())
-			a.synced = w.Size()
+			a.id, a.path, a.created = c.id, path, c.created
+			a.start(w)
 			return nil
 		}
 		if errors.Is(err, segment.ErrLocked) || s.now().Sub(c.created) < time.Minute {
@@ -226,10 +225,18 @@ func (s *Store) open(ctx context.Context, a *active) error {
 		s.db.ExecContext(ctx, "UPDATE segments SET sealed = 1 WHERE id = ?", a.id)
 		return err
 	}
+	a.start(w)
+	return nil
+}
+
+// start makes w the writer of the segment. SyncDeferred may sync it at the same time, as it finds
+// the active segment before it is open.
+func (a *active) start(w *segment.Writer) {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
 	a.w = w
 	a.written.Store(w.Size())
 	a.synced = w.Size()
-	return nil
 }
 
 // scanRows calls scan for every row, and closes them.
@@ -262,7 +269,8 @@ func (s *Store) seal(ctx context.Context, a *active) error {
 func (a *active) syncTo(end int64) error {
 	a.syncMu.Lock()
 	defer a.syncMu.Unlock()
-	if a.synced >= end {
+	if a.w == nil || a.synced >= end {
+		// Not open yet, or safe.
 		return nil
 	}
 	target := a.written.Load()

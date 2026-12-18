@@ -288,6 +288,51 @@ func TestAtTheSameTime(t *testing.T) {
 	}
 }
 
+// SyncDeferred finds segments that are being opened right then, for accounts that write their
+// first record. With -race this found that open wrote what syncTo read.
+func TestSyncWhileOpening(t *testing.T) {
+	f := newFixture(t)
+	done := make(chan struct{})
+	synced := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-done:
+				synced <- nil
+				return
+			default:
+			}
+			if err := f.SyncDeferred(); err != nil {
+				synced <- err
+				return
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 5 {
+				data := message(500+i, uint64(g*100+i))
+				spool := f.spooler.New(int64(len(data)))
+				spool.Write(data)
+				spool.Flush()
+				if err := f.PutDeferred(blob.ForAccount(f.ctx, uint64(100+g*5+i)), spool); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(done)
+	if err := <-synced; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDeferred(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // PutDeferred writes without a sync, and SyncDeferred syncs. After the machine stopped before the
 // sync, a blob that the database knows without its bytes is written again when it comes again
 // from the queue folder.
