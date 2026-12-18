@@ -23,7 +23,7 @@ import (
 func lines(name string, each func(line string) error) error {
 	f, err := os.Open(name)
 	if err != nil {
-		return err
+		return readable(err)
 	}
 	defer f.Close()
 	scanner := bufio.NewScanner(f)

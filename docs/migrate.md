@@ -15,6 +15,9 @@ Install Misiv server on the new machine as in [Installing Misiv server](install.
 step 5, but leave the MX records and port 25 with the old server for now. Do not add domains or
 accounts yet: the import makes them.
 
+The import commands run as root, which they leave for the user `misiv-server` before they read
+anything: put what they read where that user can, such as in `/srv/old-mail` below, owned by it.
+
 ## 2. The accounts
 
 `misiv-server import:accounts FILE` reads a passwd-file as Dovecot has it:
