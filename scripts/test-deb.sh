@@ -9,7 +9,8 @@ DEB=$(realpath "$1")
 export DEBIAN_FRONTEND=noninteractive
 cd "$(mktemp -d)"
 step() { echo "== $*"; }
-trap '[ $? = 0 ] || { journalctl --no-pager -u misiv-server -u misiv-queue -u lessormq -n 50 -o cat; echo FAILED; }' EXIT
+# On a failure it also shows what listens, for a port that is already taken.
+trap '[ $? = 0 ] || { journalctl --no-pager -u misiv-server -u misiv-queue -u lessormq -n 50 -o cat; ss -ltnp; echo FAILED; }' EXIT
 
 step "the package"
 # The machines of GitHub have MySQL, and MariaDB cannot be next to it.
