@@ -282,6 +282,9 @@ func submissionSet(ctx context.Context, c *call) (any, error) {
 	if err := c.decode(&args); err != nil {
 		return nil, err
 	}
+	if len(args.Create) > 0 && !c.user.MaySend() {
+		return nil, &methodError{"forbidden", "This account cannot send mail now."}
+	}
 	ctx, result, err := c.begin(ctx, len(args.Create)+len(args.Update)+len(args.Destroy), args.IfInState)
 	if err != nil {
 		return nil, err

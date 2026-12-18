@@ -45,6 +45,9 @@ type Account struct {
 	PasswordHash *string       `json:"passwordHash"`
 	QuotaBytes   *int64        `json:"quotaBytes"`
 	Suspended    bool          `json:"suspended,omitempty"`
+	NoReceiving  bool          `json:"noReceiving,omitempty"`
+	NoSending    bool          `json:"noSending,omitempty"`
+	NoReading    bool          `json:"noReading,omitempty"`
 	Mailboxes    []Mailbox     `json:"mailboxes"`
 	SieveScripts []SieveScript `json:"sieveScripts,omitempty"`
 	Identities   []Identity    `json:"identities,omitempty"`

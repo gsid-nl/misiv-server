@@ -93,10 +93,11 @@ func importAccounts(ctx context.Context, s *store.Store, file string, out io.Wri
 			return fmt.Errorf("%s is an alias of %s", a, found.Address)
 		}
 		var u store.AccountUpdate
-		_, current, err := s.Login(ctx, a.Local, a.Domain)
+		c, err := s.Login(ctx, a.Local, a.Domain)
 		if err != nil {
 			return err
 		}
+		current := c.PasswordHash
 		switch {
 		case current == hash:
 		case current != "" && !password.Outdated(current):

@@ -17,19 +17,24 @@ import (
 
 type account struct {
 	// ID is the number that the log of the server has for it.
-	ID          uint64    `json:"id"`
-	Address     string    `json:"address"`
-	Aliases     []string  `json:"aliases"`
-	Name        string    `json:"name"`
-	UsedBytes   int64     `json:"usedBytes"`
-	QuotaBytes  *int64    `json:"quotaBytes"`
-	HasPassword bool      `json:"hasPassword"`
-	Suspended   bool      `json:"suspended"`
-	CreatedAt   time.Time `json:"createdAt"`
+	ID          uint64   `json:"id"`
+	Address     string   `json:"address"`
+	Aliases     []string `json:"aliases"`
+	Name        string   `json:"name"`
+	UsedBytes   int64    `json:"usedBytes"`
+	QuotaBytes  *int64   `json:"quotaBytes"`
+	HasPassword bool     `json:"hasPassword"`
+	Suspended   bool     `json:"suspended"`
+	// Receiving, Sending and Reading are what it can do now.
+	Receiving bool      `json:"receiving"`
+	Sending   bool      `json:"sending"`
+	Reading   bool      `json:"reading"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 func accountFrom(a store.Account) account {
-	out := account{a.ID, a.Address.String(), texts(a.Aliases), a.Name, a.Used, nil, a.HasPassword, a.Suspended, a.CreatedAt}
+	out := account{a.ID, a.Address.String(), texts(a.Aliases), a.Name, a.Used, nil, a.HasPassword, a.Suspended,
+		!a.NoReceiving, !a.NoSending, !a.NoReading, a.CreatedAt}
 	if a.Quota != 0 {
 		out.QuotaBytes = &a.Quota
 	}
@@ -122,6 +127,15 @@ func (h *handler) addAccount(r *http.Request) (answer, error) {
 	return h.account(r.Context(), a.Address, http.StatusCreated)
 }
 
+// not turns a switch around, and leaves it nil when it is.
+func not(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	n := !*b
+	return &n
+}
+
 func checkName(name string) error {
 	if utf8.RuneCountInString(name) > 255 {
 		return invalid("the name has more than 255 characters")
@@ -187,11 +201,14 @@ func (h *handler) changeAccount(r *http.Request) (answer, error) {
 		PasswordHash *string
 		QuotaBytes   maybe[int64]
 		Suspended    *bool
+		Receiving    *bool
+		Sending      *bool
+		Reading      *bool
 	}
 	if err := read(r, &in); err != nil {
 		return answer{}, err
 	}
-	u := store.AccountUpdate{Name: in.Name, Suspended: in.Suspended}
+	u := store.AccountUpdate{Name: in.Name, Suspended: in.Suspended, NoReceiving: not(in.Receiving), NoSending: not(in.Sending), NoReading: not(in.Reading)}
 	if in.Name != nil {
 		if err := checkName(*in.Name); err != nil {
 			return answer{}, err

@@ -170,6 +170,9 @@ func (c *conn) logIn(ctx context.Context, username, password string) (string, er
 	default:
 		return "", fmt.Errorf("checking a password: %w", err)
 	}
+	if !user.MayRead() {
+		return "", no("CONTACTADMIN", "This account cannot read its mail now")
+	}
 	c.user, c.checked = user, time.Now()
 	c.unwatch = c.Hub.Watch(user.Account, c.wake)
 	stats.Count(stats.Logins+".imap", user.Address.Domain)

@@ -327,7 +327,10 @@ func TestAccounts(t *testing.T) {
 	)
 	login("correct horse", false)
 	f.steps(
-		step{"PATCH /v1/accounts/ada@example.com", `{"suspended": false}`, `200 {"suspended": false, "quotaBytes": 5}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"suspended": false}`, `200 {"suspended": false, "quotaBytes": 5, "receiving": true, "sending": true, "reading": true}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"receiving": false, "reading": false}`, `200 {"receiving": false, "sending": true, "reading": false}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"sending": false, "reading": true}`, `200 {"receiving": false, "sending": false, "reading": true}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"receiving": true, "sending": true}`, `200 {"receiving": true, "sending": true, "reading": true}`},
 		step{"PATCH /v1/accounts/ada@example.com", `{"password": "short"}`, `400`},
 	)
 	login("correct horse", true)

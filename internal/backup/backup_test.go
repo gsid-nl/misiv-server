@@ -216,8 +216,8 @@ func TestBackupAndRestore(t *testing.T) {
 	if f, err := to.store.Forwarding(ctx, info); err != nil || len(f.To) != 1 || !f.Keep {
 		t.Errorf("forwards: %+v, %v", f, err)
 	}
-	if _, hash, err := to.store.Login(ctx, "ada", "example.com"); err != nil || hash != "$6$salt$hash" {
-		t.Errorf("password: %q, %v", hash, err)
+	if c, err := to.store.Login(ctx, "ada", "example.com"); err != nil || c.PasswordHash != "$6$salt$hash" {
+		t.Errorf("password: %q, %v", c.PasswordHash, err)
 	}
 
 	// Not twice; under another address, without the alias that is taken.

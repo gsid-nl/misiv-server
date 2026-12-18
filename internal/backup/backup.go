@@ -177,7 +177,7 @@ func Write(ctx context.Context, o Options, a address.Address, dir string) (Stats
 // describe gives what account.json says of an account.
 func describe(ctx context.Context, o Options, account store.Account) (Account, error) {
 	about := Account{Format: Format, Version: Version, WrittenBy: o.WrittenBy, Name: account.Name, Suspended: account.Suspended,
-		Mailboxes: []Mailbox{}}
+		NoReceiving: account.NoReceiving, NoSending: account.NoSending, NoReading: account.NoReading, Mailboxes: []Mailbox{}}
 	addresses := append([]address.Address{account.Address}, account.Aliases...)
 	for i, a := range addresses {
 		about.Addresses = append(about.Addresses, Address{Address: a.String(), Primary: i == 0})

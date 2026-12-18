@@ -210,11 +210,22 @@ func (s *Store) ChangedSince(ctx context.Context, account uint64, since State) (
 	return now, kinds, err
 }
 
-// Login gives the account of an address and the hash of its password, which is empty when it
-// has none, or when the account is suspended.
-func (s *Store) Login(ctx context.Context, local, domain string) (account uint64, passwordHash string, err error) {
+// Credentials are what it takes to log in to an account.
+type Credentials struct {
+	Account uint64
+	// PasswordHash is empty when it has none, or when the account is suspended.
+	PasswordHash string
+	// NoSending and NoReading are as in Account.
+	NoSending, NoReading bool
+}
+
+// Login gives what it takes to log in to the account of an address.
+func (s *Store) Login(ctx context.Context, local, domain string) (Credentials, error) {
+	var c Credentials
 	var hash sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT c.id, IF(c.is_suspended, NULL, c.password_hash) FROM domains d JOIN addresses a ON a.domain_id = d.id JOIN accounts c ON c.id = a.account_id
-		WHERE d.name = ? AND a.local_part = ?`, domain, local).Scan(&account, &hash)
-	return account, hash.String, notFound(err)
+	err := s.db.QueryRowContext(ctx, `SELECT c.id, IF(c.is_suspended, NULL, c.password_hash), c.no_sending, c.no_reading
+		FROM domains d JOIN addresses a ON a.domain_id = d.id JOIN accounts c ON c.id = a.account_id
+		WHERE d.name = ? AND a.local_part = ?`, domain, local).Scan(&c.Account, &hash, &c.NoSending, &c.NoReading)
+	c.PasswordHash = hash.String
+	return c, notFound(err)
 }

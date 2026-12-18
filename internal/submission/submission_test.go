@@ -479,3 +479,15 @@ func TestSuspendWhileConnected(t *testing.T) {
 		t.Errorf("the connection goes on: %s", line)
 	}
 }
+
+// An account that cannot send now cannot log in here.
+func TestNoSending(t *testing.T) {
+	f := newFixture(t, nil)
+	yes := true
+	if err := f.store.UpdateAccount(t.Context(), f.ada, store.AccountUpdate{NoSending: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	c := f.connect()
+	c.do("AUTH PLAIN "+plain("", "ada@example.com", "secret ada"), "550 5.7.1 This account cannot send mail now")
+	c.do("MAIL FROM:<ada@example.com>", "530")
+}

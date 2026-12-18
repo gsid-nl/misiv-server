@@ -34,6 +34,7 @@ var (
 	errNoRelay    = smtpserver.Reply(550, 5, 7, 1, "This server does not receive mail for that domain")
 	errNoUser     = smtpserver.Reply(550, 5, 1, 1, "This address does not exist")
 	errFull       = smtpserver.Reply(452, 4, 2, 2, "The mailbox is full")
+	errClosed     = smtpserver.Reply(550, 5, 2, 1, "This mailbox does not take mail now")
 	errTooMany    = smtpserver.Reply(421, 4, 7, 0, "Too many unknown recipients, closing the connection")
 	errLoop       = smtpserver.Reply(554, 5, 4, 6, "The message goes round in a loop: it passed too many servers")
 	errBeenHere   = smtpserver.Reply(554, 5, 4, 6, "The message goes round in a loop: this address forwarded it before")
@@ -107,7 +108,7 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	// packaging/crowdsec reads this line.
 	log.Info("recipient refused", "reason", err.Error())
 	// Those are no guesses at addresses.
-	if !errors.Is(err, errFull) && !errors.Is(err, errBlockedSender) {
+	if !errors.Is(err, errFull) && !errors.Is(err, errClosed) && !errors.Is(err, errBlockedSender) {
 		s.refused++
 	}
 	if s.refused >= maxRefused {
@@ -125,6 +126,8 @@ func recipientReason(err error) string {
 		return "relay"
 	case errFull:
 		return "full"
+	case errClosed:
+		return "closed"
 	case errToItself:
 		return "loop"
 	case errBlockedSender:
@@ -162,6 +165,8 @@ func (s *session) find(ctx context.Context, to string) (store.Route, error) {
 		return route, errNoUser
 	case errors.Is(err, store.ErrOverQuota):
 		return route, errFull
+	case errors.Is(err, store.ErrNotReceiving):
+		return route, errClosed
 	case errors.Is(err, store.ErrLoop):
 		return route, errToItself
 	}

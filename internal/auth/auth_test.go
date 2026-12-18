@@ -121,14 +121,15 @@ func TestUpgrade(t *testing.T) {
 	if _, err := a.Login(ctx, from, "ada@example.com", "Hello world"); !errors.Is(err, ErrWrong) {
 		t.Errorf("a wrong password: %v", err)
 	}
-	if _, hash, _ := s.Login(ctx, "ada", "example.com"); hash != old {
-		t.Errorf("a wrong password changed the hash to %q", hash)
+	if c, _ := s.Login(ctx, "ada", "example.com"); c.PasswordHash != old {
+		t.Errorf("a wrong password changed the hash to %q", c.PasswordHash)
 	}
 	user, err := a.Login(ctx, from, "ada@example.com", "Hello world!")
 	if err != nil || user.Account != ada {
 		t.Fatalf("%+v, %v", user, err)
 	}
-	_, hash, err := s.Login(ctx, "ada", "example.com")
+	c, err := s.Login(ctx, "ada", "example.com")
+	hash := c.PasswordHash
 	if err != nil || password.Outdated(hash) || user.PasswordHash() != hash {
 		t.Errorf("the hash is %q, the login has %q: %v", hash, user.PasswordHash(), err)
 	}
@@ -150,4 +151,35 @@ func counted() map[string]int64 {
 		m[k] = st.Count
 	}
 	return m
+}
+
+// Who switched off sending or reading has to log in again, and then knows what it may do.
+func TestSwitches(t *testing.T) {
+	database := testdb.New(t)
+	s := store.New(database, testblobs.New(t, database, t.TempDir()), changes.NewHub())
+	ctx := context.Background()
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	account, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "ada", Domain: "example.com"}, PasswordHash: password.Hash("battery staple")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(s, slog.New(slog.DiscardHandler))
+	from := netip.MustParseAddr("192.0.2.1")
+	user, err := a.Login(ctx, from, "ada@example.com", "battery staple")
+	if err != nil || !user.MaySend() || !user.MayRead() {
+		t.Fatal(user, err)
+	}
+	yes := true
+	if err := s.UpdateAccount(ctx, account, store.AccountUpdate{NoSending: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if still, err := a.Still(ctx, user); still || err != nil {
+		t.Errorf("still logged in: %v", err)
+	}
+	a.now = func() time.Time { return time.Now().Add(time.Minute) }
+	if user, err = a.Login(ctx, from, "ada@example.com", "battery staple"); err != nil || user.MaySend() || !user.MayRead() {
+		t.Errorf("may send %v, read %v: %v", user.MaySend(), user.MayRead(), err)
+	}
 }

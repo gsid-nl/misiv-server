@@ -118,11 +118,13 @@ A new account needs only an address:
 {"address": "ada@example.com", "name": "Ada Lovelace", "password": "correct horse", "quotaBytes": 10737418240, "aliases": ["info@example.com"]}
 ```
 
-This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `quotaBytes` and `suspended`:
+This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `quotaBytes`, `suspended`,
+`receiving`, `sending` and `reading`:
 
 ```json
 {"id": 7, "address": "ada@example.com", "aliases": ["info@example.com"], "name": "Ada Lovelace", "usedBytes": 52428800,
- "quotaBytes": 10737418240, "hasPassword": true, "suspended": false, "createdAt": "2026-12-16T12:00:00Z"}
+ "quotaBytes": 10737418240, "hasPassword": true, "suspended": false, "receiving": true, "sending": true, "reading": true,
+ "createdAt": "2026-12-16T12:00:00Z"}
 ```
 
 - `password` has at least 8 characters. The server keeps only a hash of it (Argon2id). With `null`
@@ -135,6 +137,12 @@ This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `
 - `quotaBytes` is `null` for no limit. A full account gets no new mail. `usedBytes` is how much it
   has. When it is 80% full, and again at 95%, the server puts a message in its Inbox that says so;
   once it is emptier, it can be told again.
+- `receiving`, `sending` and `reading` switch off one thing an account does, for now, while the rest
+  goes on; they are true until a `PATCH` makes them false. Without `receiving`, mail for it is
+  refused (`550 5.2.1`, in the statistics `in.recipient_refused.closed`), but what it forwards still
+  goes on. Without `sending`, it cannot send from a mail program or by JMAP; answers when it is away,
+  and what Sieve redirects, still go out. Without `reading`, nobody gets at its mail by IMAP, JMAP or
+  ManageSieve. Who is connected is out within a few minutes.
 - `suspended` keeps people out without losing their password: nobody can log in or send, and mail
   still comes in. What is in [the queue](#the-queue) still goes out. Who is connected is out within a few minutes. The same goes for a new password.
 - `id` is the number the log has for the account.
@@ -312,7 +320,7 @@ domain of the sender, or of the address that forwards it.
 | `in.refused`, `in.refused.REASON` | messages that were refused: `dmarc`, `spam`, `loop`, `malformed`, `size`, `full` or `other` |
 | `in.deferred`, `in.deferred.REASON` | messages that the sender has to try again later: `dmarc`, `spam`, `error` or `other` |
 | `in.broke_off` | messages of which the connection broke off before the end |
-| `in.recipient_refused`, `in.recipient_refused.REASON` | recipients that were refused: `unknown`, `relay` (not a domain here), `full`, `loop`, `blocklist`, `blocked` (by [a spam policy](#spam-policies)), `temporary` or `other` |
+| `in.recipient_refused`, `in.recipient_refused.REASON` | recipients that were refused: `unknown`, `relay` (not a domain here), `full`, `closed` (not `receiving`), `loop`, `blocklist`, `blocked` (by [a spam policy](#spam-policies)), `temporary` or `other` |
 | `in.spam`, `in.spam.REASON` | messages that went to Junk for everybody, and why: `dmarc`, `blocklist` or `filter` |
 | `in.ham` | messages that did not |
 | `in.own_spam` | recipients whose own filter put a message in Junk |

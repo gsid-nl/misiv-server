@@ -289,3 +289,31 @@ func TestSpamPolicy(t *testing.T) {
 	c.do("RSET", "250")
 	expectCounted(t, map[string]int64{"in.recipient_refused.blocked/example.com": 2})
 }
+
+// An account that does not receive now is refused; what it forwards still goes on.
+func TestNotReceiving(t *testing.T) {
+	f, q := forwarding(t)
+	a, err := address.Parse("ada@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.KeepForwarded(t.Context(), a, true); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	for _, account := range []uint64{f.ada, f.grace} {
+		if err := f.store.UpdateAccount(t.Context(), account, store.AccountUpdate{NoReceiving: &yes}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := f.connect()
+	c.do("MAIL FROM:<ada@example.org>", "250")
+	c.do("RCPT TO:<grace@example.com>", "550 5.2.1 This mailbox does not take mail now")
+	c.do("RCPT TO:<ada@example.com>", "250")
+	c.do("RSET", "250")
+	c.send(hello, "250", "ada@example.com")
+	if len(f.messages(f.ada, store.RoleInbox)) != 0 || len(q) != 1 {
+		t.Errorf("ada has %d, %d forwarded", len(f.messages(f.ada, store.RoleInbox)), len(q))
+	}
+	expectCounted(t, map[string]int64{"in.recipient_refused.closed/example.com": 1})
+}

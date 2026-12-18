@@ -42,6 +42,7 @@ var (
 	errWrong     = smtpserver.Reply(535, 5, 7, 8, "Wrong address or password")
 	errBlocked   = smtpserver.Reply(454, 4, 7, 0, "Too many failed logins from your network, try again later")
 	errUnchecked = smtpserver.Reply(454, 4, 7, 0, "Temporary problem on this server, try again later")
+	errNoSending = smtpserver.Reply(550, 5, 7, 1, "This account cannot send mail now")
 	errSender    = smtpserver.Reply(550, 5, 7, 1, "The sender is not an address of your account")
 	errFrom      = smtpserver.Reply(550, 5, 7, 1, "The address in From is not an address of your account")
 	errTooMany   = smtpserver.Reply(450, 4, 7, 1, "You sent to too many recipients in the last hour, try again later")
@@ -103,6 +104,8 @@ func (s *session) Login(username, password string) error {
 	defer cancel()
 	user, err := s.Options.Auth.Login(ctx, s.conn.IP(), username, password)
 	switch {
+	case err == nil && !user.MaySend():
+		return errNoSending
 	case err == nil:
 		s.user, s.checked = user, time.Now()
 		stats.Count(stats.Logins+".submission", user.Address.Domain)

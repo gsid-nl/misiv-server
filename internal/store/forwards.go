@@ -186,7 +186,7 @@ func (s *Store) RemovedAccounts(ctx context.Context, accounts []uint64) ([]uint6
 //
 // It returns ErrNoDomain for a domain that is not ours, ErrNotFound for an address that does
 // not exist in one that is, ErrOverQuota when the account is full or has no room for the
-// message, and ErrLoop. When only a part of the destinations has such a problem, the others
+// message, ErrNotReceiving when the account does not take mail now, and ErrLoop. When only a part of the destinations has such a problem, the others
 // get the message.
 func (s *Store) Route(ctx context.Context, a address.Address, size int64, bounce bool) (Route, error) {
 	r := router{store: s, size: size, seen: map[address.Address]bool{}}
@@ -231,7 +231,9 @@ func (r *router) add(ctx context.Context, a address.Address) error {
 	a = found.address
 	var account uint64
 	if found.account != 0 && (found.keep || len(found.forwards) == 0) {
-		if found.full(r.size) {
+		if found.closed {
+			r.route.Skipped = append(r.route.Skipped, fmt.Errorf("%s: %w", a, ErrNotReceiving))
+		} else if found.full(r.size) {
 			r.route.Skipped = append(r.route.Skipped, fmt.Errorf("%s: %w", a, ErrOverQuota))
 		} else if account = found.account; !slices.Contains(r.route.Accounts, account) {
 			r.route.Accounts = append(r.route.Accounts, account)
@@ -297,8 +299,10 @@ type found struct {
 	// sieve: it has an active Sieve script.
 	sieve bool
 	// domain is the one of the address, and policy tells that it or the account has a spam policy.
-	domain   uint64
-	policy   bool
+	domain uint64
+	policy bool
+	// closed: the account does not receive mail now.
+	closed   bool
 	forwards []destination
 }
 
@@ -320,13 +324,13 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 	var forwards bool
 	var f found
 	var catchAll sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0),
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0), COALESCE(c.no_receiving, 0),
 		EXISTS (SELECT 1 FROM spam_policies p WHERE p.domain_id = d.id OR p.account_id = c.id)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
 		LEFT JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).
-		Scan(&domain, &catchAll, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away, &f.sieve, &f.policy)
+		Scan(&domain, &catchAll, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away, &f.sieve, &f.closed, &f.policy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return found{}, ErrNoDomain
 	}
@@ -372,9 +376,9 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 // away, which would tell who sends spam that somebody reads it.
 func (s *Store) caught(ctx context.Context, a address.Address, domain uint64, account int64) (found, error) {
 	f := found{address: a, keep: true, domain: domain}
-	err := s.db.QueryRowContext(ctx, `SELECT id, used_bytes, quota_bytes, filters_spam, has_sieve,
+	err := s.db.QueryRowContext(ctx, `SELECT id, used_bytes, quota_bytes, filters_spam, has_sieve, no_receiving,
 		EXISTS (SELECT 1 FROM spam_policies p WHERE p.domain_id = ? OR p.account_id = accounts.id)
-		FROM accounts WHERE id = ?`, domain, account).Scan(&f.account, &f.used, &f.quota, &f.filters, &f.sieve, &f.policy)
+		FROM accounts WHERE id = ?`, domain, account).Scan(&f.account, &f.used, &f.quota, &f.filters, &f.sieve, &f.closed, &f.policy)
 	return f, notFound(err)
 }
 

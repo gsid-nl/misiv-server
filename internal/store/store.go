@@ -29,6 +29,8 @@ var (
 	ErrNoDomain = errors.New("not a domain of this server")
 	// ErrOverQuota: the message does not fit in the account.
 	ErrOverQuota = errors.New("account is over quota")
+	// ErrNotReceiving: the account does not get mail now.
+	ErrNotReceiving = errors.New("account does not receive mail")
 	// ErrInvalid: a value that is not allowed.
 	ErrInvalid = errors.New("not valid")
 	// ErrTooLate: a message was sent already, or will be in a moment.

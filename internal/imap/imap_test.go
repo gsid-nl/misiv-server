@@ -990,3 +990,14 @@ func TestLimits(t *testing.T) {
 	c = f.logIn()
 	c.expect("CREATE {70000+}\r\n"+strings.Repeat("x", 70000), "NO [TOOBIG]")
 }
+
+// An account that cannot get at its mail now is not let in.
+func TestNoReading(t *testing.T) {
+	f := newFixture(t, nil)
+	yes := true
+	if err := f.store.UpdateAccount(f.ctx, f.ada, store.AccountUpdate{NoReading: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	c := f.dial()
+	c.expect("LOGIN ada@example.com secret", "NO [CONTACTADMIN] This account cannot read its mail now")
+}

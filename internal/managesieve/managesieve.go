@@ -620,6 +620,9 @@ func (c *conn) authenticate(ctx context.Context, args []word) error {
 	default:
 		return fmt.Errorf("checking a password: %w", err)
 	}
+	if !user.MayRead() {
+		return no("", "This account cannot get at its mail now")
+	}
 	c.user = user
 	stats.Count(stats.Logins+".managesieve", user.Address.Domain)
 	return &reply{kind: "OK", text: "Welcome"}

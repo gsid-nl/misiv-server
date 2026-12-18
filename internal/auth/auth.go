@@ -51,10 +51,18 @@ type User struct {
 	Address address.Address
 	// hash is of the password it was compared with.
 	hash string
+	// noSending and noReading are what the account cannot do now.
+	noSending, noReading bool
 }
 
 // PasswordHash gives the hash of the password that somebody logged in with.
 func (u User) PasswordHash() string { return u.hash }
+
+// MaySend tells whether the account can send mail now. Who cannot, can still log in to read it.
+func (u User) MaySend() bool { return !u.noSending }
+
+// MayRead tells whether the account can get at its mail now. Who cannot, can still log in to send.
+func (u User) MayRead() bool { return !u.noReading }
 
 // key stands for an address, a password and the hash it was compared with. So a new
 // password makes the old answers useless at once.
@@ -114,7 +122,9 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 	if err == nil {
 		user.Address, username = addr, addr.String()
 		// So a removed account or a new password counts within seconds.
-		user.Account, hash, err = a.store.Login(ctx, addr.Local, addr.Domain)
+		var c store.Credentials
+		c, err = a.store.Login(ctx, addr.Local, addr.Domain)
+		user.Account, hash, user.noSending, user.noReading = c.Account, c.PasswordHash, c.NoSending, c.NoReading
 		user.hash = hash
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return User{}, err
@@ -215,11 +225,11 @@ func (a *Authenticator) upgrade(ctx context.Context, account uint64, username, h
 // Still tells whether somebody who logged in before still can: a connection can be open for
 // weeks, and by then the account is gone or has another password.
 func (a *Authenticator) Still(ctx context.Context, user User) (bool, error) {
-	account, hash, err := a.store.Login(ctx, user.Address.Local, user.Address.Domain)
+	c, err := a.store.Login(ctx, user.Address.Local, user.Address.Domain)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}
-	return account == user.Account && hash == user.hash, err
+	return c.Account == user.Account && c.PasswordHash == user.hash && c.NoSending == user.noSending && c.NoReading == user.noReading, err
 }
 
 func (a *Authenticator) justNow(k key) (User, bool) {

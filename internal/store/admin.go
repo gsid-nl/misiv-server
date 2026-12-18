@@ -130,7 +130,11 @@ type Account struct {
 	HasPassword bool
 	// Suspended: nobody can log in for now, while mail still comes in.
 	Suspended bool
-	CreatedAt time.Time
+	// NoReceiving: mail for the account is refused. NoSending: it cannot send mail, also not by
+	// JMAP. NoReading: nobody can get at its mail, by IMAP, JMAP or ManageSieve. Each is for now,
+	// while the account can do the rest.
+	NoReceiving, NoSending, NoReading bool
+	CreatedAt                         time.Time
 }
 
 // Accounts gives at most limit accounts with an ID above after, in that order: those that have
@@ -159,7 +163,8 @@ func (s *Store) Account(ctx context.Context, a address.Address) (Account, error)
 }
 
 func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT c.id, a.local_part, d.name, c.name, c.used_bytes, COALESCE(c.quota_bytes, 0), c.password_hash IS NOT NULL, c.is_suspended, c.created_at
+	rows, err := s.db.QueryContext(ctx, `SELECT c.id, a.local_part, d.name, c.name, c.used_bytes, COALESCE(c.quota_bytes, 0), c.password_hash IS NOT NULL, c.is_suspended,
+			c.no_receiving, c.no_sending, c.no_reading, c.created_at
 		FROM accounts c JOIN addresses a ON a.account_id = c.id AND a.is_primary = 1 JOIN domains d ON d.id = a.domain_id WHERE `+where, args...)
 	if err != nil {
 		return nil, err
@@ -169,7 +174,7 @@ func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Acco
 	var ids []uint64
 	if err := scanAll(rows, func() error {
 		var a Account
-		err := rows.Scan(&a.ID, &a.Address.Local, &a.Address.Domain, &a.Name, &a.Used, &a.Quota, &a.HasPassword, &a.Suspended, &a.CreatedAt)
+		err := rows.Scan(&a.ID, &a.Address.Local, &a.Address.Domain, &a.Name, &a.Used, &a.Quota, &a.HasPassword, &a.Suspended, &a.NoReceiving, &a.NoSending, &a.NoReading, &a.CreatedAt)
 		index[a.ID] = len(list)
 		list, ids = append(list, a), append(ids, a.ID)
 		return err
@@ -202,8 +207,9 @@ type AccountUpdate struct {
 	// PasswordHash comes from password.Hash; empty is an account without a password.
 	PasswordHash *string
 	// Quota is in bytes; 0 is no limit.
-	Quota     *int64
-	Suspended *bool
+	Quota                             *int64
+	Suspended                         *bool
+	NoReceiving, NoSending, NoReading *bool
 }
 
 // UpdateAccount changes an account. Who is logged in with the old password, or to an account
@@ -226,6 +232,11 @@ func (s *Store) UpdateAccount(ctx context.Context, account uint64, u AccountUpda
 	if u.Suspended != nil {
 		add("is_suspended", *u.Suspended)
 	}
+	for column, value := range map[string]*bool{"no_receiving": u.NoReceiving, "no_sending": u.NoSending, "no_reading": u.NoReading} {
+		if value != nil {
+			add(column, *value)
+		}
+	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		if err := lockAccount(ctx, tx, account); err != nil || len(set) == 0 {
 			return err
@@ -234,7 +245,7 @@ func (s *Store) UpdateAccount(ctx context.Context, account uint64, u AccountUpda
 			return err
 		}
 		// The devices that hear about changes do so with the login that ends here.
-		if u.PasswordHash == nil && (u.Suspended == nil || !*u.Suspended) {
+		if u.PasswordHash == nil && (u.Suspended == nil || !*u.Suspended) && (u.NoReading == nil || !*u.NoReading) {
 			return nil
 		}
 		_, err := tx.ExecContext(ctx, "DELETE FROM push_subscriptions WHERE account_id = ?", account)

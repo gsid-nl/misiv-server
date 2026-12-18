@@ -524,10 +524,10 @@ func TestOpenBlob(t *testing.T) {
 
 func TestLogin(t *testing.T) {
 	f := newFixture(t)
-	if account, _, err := f.Login(f.ctx, "ada", "example.com"); err != nil || account != f.account {
-		t.Errorf("account %d, %v", account, err)
+	if c, err := f.Login(f.ctx, "ada", "example.com"); err != nil || c.Account != f.account {
+		t.Errorf("account %d, %v", c.Account, err)
 	}
-	if _, _, err := f.Login(f.ctx, "nobody", "example.com"); !errors.Is(err, ErrNotFound) {
+	if _, err := f.Login(f.ctx, "nobody", "example.com"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("an unknown address: %v", err)
 	}
 }

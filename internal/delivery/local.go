@@ -84,6 +84,8 @@ func (d *deliverer) localReply(w *item, err error) smtpout.Reply {
 		return smtpout.Reply{Code: 550, Enhanced: "5.1.1", Text: "This address does not exist"}
 	case errors.Is(err, store.ErrOverQuota):
 		return smtpout.Reply{Code: 452, Enhanced: "4.2.2", Text: "The mailbox is full"}
+	case errors.Is(err, store.ErrNotReceiving):
+		return smtpout.Reply{Code: 550, Enhanced: "5.2.1", Text: "This mailbox does not take mail now"}
 	case errors.Is(err, store.ErrLoop):
 		return smtpout.Reply{Code: 554, Enhanced: "5.4.6", Text: "This address forwards its mail to itself"}
 	}

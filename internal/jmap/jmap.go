@@ -150,6 +150,8 @@ func (h *Handler) user(next func(http.ResponseWriter, *http.Request, auth.User))
 			h.problem(w, http.StatusTooManyRequests, problem{Type: "about:blank", Detail: "Too many failed logins, try again later."})
 		case err != nil:
 			h.fail(w, r, err)
+		case !user.MayRead():
+			h.problem(w, http.StatusForbidden, problem{Type: "about:blank", Detail: "This account cannot get at its mail now."})
 		default:
 			next(w, r, user)
 		}

@@ -47,6 +47,9 @@ its primary address (`ada@example.com/`), with a backup of that account.
   "passwordHash": "$argon2id$v=19$m=65536,t=3,p=4$...",
   "quotaBytes": 10737418240,
   "suspended": false,
+  "noReceiving": false,
+  "noSending": false,
+  "noReading": false,
   "mailboxes": [
     {"id": 1, "name": "INBOX", "role": "inbox", "uidValidity": 1734500000, "uidNext": 1520, "subscribed": true},
     {"id": 2, "name": "Projects", "uidValidity": 1734500001, "uidNext": 12, "subscribed": true},
@@ -72,6 +75,8 @@ its primary address (`ada@example.com/`), with a backup of that account.
 - `passwordHash` is in PHC format (`$argon2id$...`, `$6$...` for SHA-512 crypt, and the other
   schemes that `import:accounts` takes), or null for an account without a password.
 - `quotaBytes` is null for no limit.
+- `noReceiving`, `noSending` and `noReading` are what the account cannot do now, as `receiving`,
+  `sending` and `reading` of [the administration API](admin-api.md#accounts) say the other way round.
 - `mailboxes` have an `id` that is only used in this backup, a `parent` (the `id` of the mailbox
   they are in, or left out at the top), a `name` (one level, in UTF-8), a `role` (`inbox`,
   `drafts`, `sent`, `junk`, `trash`, `archive` or left out), and the `uidValidity` and `uidNext`

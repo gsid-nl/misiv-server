@@ -258,3 +258,28 @@ func TestWaitingSubmission(t *testing.T) {
 		{"id": "s42", "identityId": "i1", "emailId": "m1", "threadId": "t2", "undoStatus": "pending", "deliveryStatus": null,
 		"envelope": {"mailFrom": {"email": "ada@example.com", "parameters": null}}}]}`)
 }
+
+// An account that cannot send now can still read its mail.
+func TestNoSending(t *testing.T) {
+	f := newSender(t)
+	yes := true
+	if err := f.store.UpdateAccount(f.ctx, 1, store.AccountUpdate{NoSending: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	f.one("Mailbox/get", `{"accountId": "a1", "ids": ["$inbox"], "properties": ["name"]}`, `Mailbox/get {"list": [{"name": "Inbox"}]}`)
+	id := f.draft("From: ada@example.com\nTo: bob@example.org\nSubject: Hi\n\nHello\n")
+	f.one("EmailSubmission/set", `{"accountId": "a1", "create": {"sent": {"identityId": "i1", "emailId": "`+id+`"}}}`,
+		`error {"type": "forbidden"}`)
+}
+
+// An account that cannot get at its mail now is not let in.
+func TestNoReading(t *testing.T) {
+	f := newFixture(t)
+	yes := true
+	if err := f.store.UpdateAccount(f.ctx, 1, store.AccountUpdate{NoReading: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if res, body := f.request("GET", "/.well-known/jmap", ""); res.StatusCode != 403 || !strings.Contains(body, "cannot get at its mail") {
+		t.Errorf("%s: %s", res.Status, body)
+	}
+}

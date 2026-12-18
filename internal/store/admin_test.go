@@ -148,8 +148,8 @@ func TestUpdateAccount(t *testing.T) {
 		if err != nil || a.Name != test.name || a.Quota != test.quota || test.change.Suspended != nil && a.Suspended != *test.change.Suspended {
 			t.Errorf("after %+v: %+v, %v", test.change, a, err)
 		}
-		if _, hash, err := f.Login(f.ctx, "ada", "example.com"); err != nil || hash != test.hash {
-			t.Errorf("after %+v: the hash %q, %v", test.change, hash, err)
+		if c, err := f.Login(f.ctx, "ada", "example.com"); err != nil || c.PasswordHash != test.hash {
+			t.Errorf("after %+v: the hash %q, %v", test.change, c.PasswordHash, err)
 		}
 	}
 	if err := f.UpdateAccount(f.ctx, f.account+1, AccountUpdate{Name: new("x")}); !errors.Is(err, ErrNotFound) {
