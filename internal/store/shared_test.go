@@ -130,7 +130,7 @@ func TestSharedFilterIsStrict(t *testing.T) {
 			}
 		}
 		for account, limit := range map[uint64]float64{f.account: bayes.Sure, taught: bayes.Spam} {
-			is, score, err := f.score(f.ctx, account, true, words)
+			is, score, err := f.score(f.ctx, account, true, words, nil)
 			if err != nil || is != (score >= limit) {
 				t.Errorf("%d of 200 spam: account %d has %f: %v, %v", spam, account, score, is, err)
 			}

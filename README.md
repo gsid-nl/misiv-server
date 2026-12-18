@@ -257,6 +257,10 @@ Spam is recognised while the sender is still on the line:
   fits: give it the address of its controller, which also learns from what people move. When it does
   not answer, mail comes in without it.
 
+A domain or an account can have [a policy](docs/admin-api.md#spam-policies): refuse spam in place
+of putting it in Junk, have the filter be more or less sure, and senders that always come in or are
+always refused.
+
 Spam is not forwarded to other servers, because they would blame this one for it. Who keeps a copy
 finds it in Junk, and for an address that only forwards it is refused.
 

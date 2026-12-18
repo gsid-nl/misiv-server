@@ -242,3 +242,50 @@ func TestNameOf(t *testing.T) {
 		}
 	}
 }
+
+func TestSpamPolicy(t *testing.T) {
+	f := newFixture(t, listed(blocklist.Listing{List: "junk.example"}))
+	f.dns["example.org"] = []string{"v=spf1 ip4:127.0.0.1 -all"}
+	set := func(account uint64, p store.SpamPolicy) {
+		t.Helper()
+		if err := f.store.SetAccountSpamPolicy(t.Context(), account, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(what string, account uint64, inbox, junk int) {
+		t.Helper()
+		if i, j := len(f.messages(account, store.RoleInbox)), len(f.messages(account, store.RoleJunk)); i != inbox || j != junk {
+			t.Errorf("%s: %d in the inbox and %d in junk, want %d and %d", what, i, j, inbox, junk)
+		}
+	}
+	c := f.connect()
+	// Grace takes everything from example.org, also what a blocklist names.
+	set(f.grace, store.SpamPolicy{Allow: []string{"example.org"}})
+	c.send(hello, "250", "ada@example.com", "grace@example.com")
+	count("ada", f.ada, 0, 1)
+	count("grace", f.grace, 1, 0)
+	// Ada refuses spam, which she cannot when Grace takes it.
+	set(f.ada, store.SpamPolicy{Action: store.SpamRefuse})
+	c.send(hello, "550 5.7.1 The message is refused as spam", "ada@example.com")
+	c.send(hello, "250", "ada@example.com", "grace@example.com")
+	count("ada", f.ada, 0, 2)
+	count("grace", f.grace, 2, 0)
+	// Only when it is sure that the author wrote it.
+	f.dns["example.org"] = []string{"v=spf1 ?all"}
+	c.send(hello, "250", "grace@example.com")
+	count("grace", f.grace, 2, 1)
+
+	// The envelope sender is blocked when the recipient is named, an address before a domain.
+	set(f.grace, store.SpamPolicy{Allow: []string{"example.org"}, Block: []string{"ada@example.org"}})
+	c.do("MAIL FROM:<ada@example.org>", "250")
+	c.do("RCPT TO:<grace@example.com>", "550 5.7.1 The recipient does not take mail from this sender")
+	c.do("RCPT TO:<ada@example.com>", "250")
+	c.do("RSET", "250")
+	if err := f.store.SetDomainSpamPolicy(t.Context(), "example.com", store.SpamPolicy{Block: []string{"spam.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	c.do("MAIL FROM:<win@mail.spam.example>", "250")
+	c.do("RCPT TO:<ada@example.com>", "550 5.7.1 The recipient does not take mail from this sender")
+	c.do("RSET", "250")
+	expectCounted(t, map[string]int64{"in.recipient_refused.blocked/example.com": 2})
+}

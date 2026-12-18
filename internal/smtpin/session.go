@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -71,11 +72,13 @@ type session struct {
 	junkHere []string
 	// spam: the message is refused as spam, for the statistics.
 	spam bool
+	// allowed: a recipient takes everything from the author, so it is not refused as spam.
+	allowed bool
 }
 
 func (s *session) Reset() {
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
-	s.junk, s.verdict, s.junkHere, s.spam = nil, "", nil, false
+	s.junk, s.verdict, s.junkHere, s.spam, s.allowed = nil, "", nil, false, false
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -103,7 +106,8 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	stats.Because(stats.InRecipientRefused, recipientReason(err), stats.DomainOf(to))
 	// packaging/crowdsec reads this line.
 	log.Info("recipient refused", "reason", err.Error())
-	if !errors.Is(err, errFull) {
+	// Those are no guesses at addresses.
+	if !errors.Is(err, errFull) && !errors.Is(err, errBlockedSender) {
 		s.refused++
 	}
 	if s.refused >= maxRefused {
@@ -123,6 +127,8 @@ func recipientReason(err error) string {
 		return "full"
 	case errToItself:
 		return "loop"
+	case errBlockedSender:
+		return "blocked"
 	}
 	if answer := (*smtpserver.Answer)(nil); errors.As(err, &answer) && strings.Contains(answer.Text, "blocklist") {
 		return "blocklist"
@@ -137,6 +143,11 @@ func (s *session) find(ctx context.Context, to string) (store.Route, error) {
 		return store.Route{}, errNoUser
 	}
 	route, err := s.Store.Route(ctx, a, s.size, s.from == "")
+	if err == nil && s.from != "" {
+		if sender, err := address.ParseRemote(s.from); err == nil && route.Block(sender) {
+			return store.Route{}, errBlockedSender
+		}
+	}
 	switch {
 	case err == nil && len(route.Forwards) > 0 && s.Outbox == nil:
 		err = errors.New("the address forwards its mail, and this server cannot send: MISIV_LESSORMQ_URL is not set")
@@ -340,21 +351,24 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	case mailauth.Defer:
 		return &result, size, errDMARCLater
 	}
+	if result.FromAuthor() {
+		// One that cannot be read is nobody that somebody wrote to.
+		route.Author, _ = address.ParseRemote(author)
+	}
+	// Who takes everything from the author never gets it in Junk.
+	allowed := route.Allowed()
+	s.allowed = len(allowed) > 0
 	if err := s.judge(ctx, id, incoming, result); err != nil {
 		return &result, size, err
 	}
-	if err := s.keepSpam(&route); err != nil {
+	if err := s.keepSpam(&route, allowed); err != nil {
 		return &result, size, err
 	}
 	if forgedSender(result) {
 		route.Away = nil
 	}
-	if result.FromAuthor() {
-		// One that cannot be read is nobody that somebody wrote to.
-		route.Author, _ = address.ParseRemote(author)
-	}
 	role := store.RoleInbox
-	if len(s.junk) > 0 {
+	if len(s.junk) > 0 && !s.allowed {
 		role = store.RoleJunk
 	}
 
@@ -373,15 +387,35 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if err != nil {
 		return &result, size, err
 	}
-	redirects, err := s.sieve(ctx, &route, role, incoming, stored, header, bodyStart, result, received, judged)
+	s.junkHere = s.junkFor(judged)
+	junk := judged
+	if len(s.junk) > 0 && role == store.RoleInbox {
+		// Spam for everybody, but for those who take everything from the author.
+		junk = maps.Clone(judged)
+		if junk == nil {
+			junk = map[uint64]float64{}
+		}
+		for _, account := range route.Accounts {
+			if !slices.Contains(allowed, account) {
+				junk[account] = 1
+			}
+		}
+	}
+	if route.RefusesSpam(func(account uint64) bool {
+		_, is := junk[account]
+		return is || role == store.RoleJunk
+	}) {
+		s.spam = true
+		return &result, size, errSpam
+	}
+	redirects, err := s.sieve(ctx, &route, role, incoming, stored, header, bodyStart, result, received, junk)
 	if err != nil {
 		return &result, size, err
 	}
 	forwards = append(forwards, redirects...)
-	if _, err := s.Folder.Put(queuedir.Envelope{Kind: queuedir.In, Route: &route, Role: role, Received: received, Forwards: forwards, Junk: judged}, stored); err != nil {
+	if _, err := s.Folder.Put(queuedir.Envelope{Kind: queuedir.In, Route: &route, Role: role, Received: received, Forwards: forwards, Junk: junk}, stored); err != nil {
 		return &result, size, err
 	}
-	s.junkHere = s.junkFor(judged)
 	for _, f := range route.Forwards {
 		if _, junk := judged[f.Account]; junk {
 			continue

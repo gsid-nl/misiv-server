@@ -68,6 +68,9 @@ func New(o Options) http.Handler {
 		"POST /v1/domains/{domain}/dkim":              h.addKey,
 		"PATCH /v1/domains/{domain}/dkim/{selector}":  h.changeKey,
 		"DELETE /v1/domains/{domain}/dkim/{selector}": h.removeKey,
+		"GET /v1/domains/{domain}/spam":               h.showDomainSpam,
+		"PUT /v1/domains/{domain}/spam":               h.setDomainSpam,
+		"DELETE /v1/domains/{domain}/spam":            h.removeDomainSpam,
 
 		"GET /v1/accounts":                              h.listAccounts,
 		"POST /v1/accounts":                             h.addAccount,
@@ -76,6 +79,9 @@ func New(o Options) http.Handler {
 		"DELETE /v1/accounts/{address}":                 h.removeAccount,
 		"POST /v1/accounts/{address}/aliases":           h.addAlias,
 		"DELETE /v1/accounts/{address}/aliases/{alias}": h.removeAlias,
+		"GET /v1/accounts/{address}/spam":               h.showAccountSpam,
+		"PUT /v1/accounts/{address}/spam":               h.setAccountSpam,
+		"DELETE /v1/accounts/{address}/spam":            h.removeAccountSpam,
 
 		"GET /v1/forwards":              h.listForwards,
 		"GET /v1/forwards/{address}":    h.showForwards,

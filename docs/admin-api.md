@@ -160,6 +160,40 @@ that only forwards.
 
 `keep` is for an address of an account: whether that gets the mail too. Without it, it does.
 
+## Spam policies
+
+A domain, and an account, can have a policy for spam: what happens to it, how sure the filter has to
+be, and senders that always come in or never do.
+
+| | |
+|---|---|
+| `GET /v1/domains/example.com/spam` | the policy of a domain, for all its accounts |
+| `PUT /v1/domains/example.com/spam` | give it one, in the place of the one it had |
+| `DELETE /v1/domains/example.com/spam` | take it away |
+| `GET /v1/accounts/ada@example.com/spam` | the policy of an account, by any of its addresses |
+| `PUT /v1/accounts/ada@example.com/spam` | give it one |
+| `DELETE /v1/accounts/ada@example.com/spam` | take it away |
+
+```json
+{"action": "junk", "level": "normal", "allow": ["grace@example.org", "example.net"], "block": ["spam.example"]}
+```
+
+- `action` is `junk` (the default): spam goes to Junk; or `refuse`: the sender hears that it is
+  refused. A message is refused for all its recipients or for none, so it is only when every account
+  that gets it wants that, and it goes on to no other server.
+- `level` is how sure the filter of the account has to be: `lenient` (99%), `normal` (the default:
+  95% for a filter that the account taught, 99% for the one of everybody) or `strict` (90% and 95%).
+- `allow` are senders whose mail never goes to Junk, also not when a blocklist or another filter
+  names it. That counts only when SPF or DKIM shows that the address in From sent it, as anybody can
+  write any address there. Mail that has to be refused, for DMARC or by a blocklist of servers, still
+  is.
+- `block` are senders whose mail is refused, by the address of the envelope, as soon as the account
+  is named as a recipient. In the statistics that is `in.recipient_refused.blocked`.
+
+A sender is an address, or a domain with the domains under it. Each list has at most 10,000. The
+policy of an account goes first; the senders of its domain count too, after its own, and an address
+goes before a domain: an account can allow what its domain blocks.
+
 ## The queue
 
 A message that goes out stays in the queue until everybody has it or it is sure that they do not get
@@ -276,7 +310,7 @@ domain of the sender, or of the address that forwards it.
 | `in.refused`, `in.refused.REASON` | messages that were refused: `dmarc`, `spam`, `loop`, `malformed`, `size`, `full` or `other` |
 | `in.deferred`, `in.deferred.REASON` | messages that the sender has to try again later: `dmarc`, `spam`, `error` or `other` |
 | `in.broke_off` | messages of which the connection broke off before the end |
-| `in.recipient_refused`, `in.recipient_refused.REASON` | recipients that were refused: `unknown`, `relay` (not a domain here), `full`, `loop`, `blocklist`, `temporary` or `other` |
+| `in.recipient_refused`, `in.recipient_refused.REASON` | recipients that were refused: `unknown`, `relay` (not a domain here), `full`, `loop`, `blocklist`, `blocked` (by [a spam policy](#spam-policies)), `temporary` or `other` |
 | `in.spam`, `in.spam.REASON` | messages that went to Junk for everybody, and why: `dmarc`, `blocklist` or `filter` |
 | `in.ham` | messages that did not |
 | `in.own_spam` | recipients whose own filter put a message in Junk |

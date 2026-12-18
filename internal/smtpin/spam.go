@@ -29,6 +29,8 @@ var (
 	errSpam        = smtpserver.Reply(550, 5, 7, 1, "The message is refused as spam")
 	errSpamLater   = smtpserver.Reply(451, 4, 7, 1, "The message is not accepted now, try again later")
 	errSpamForward = smtpserver.Reply(550, 5, 7, 1, "The message looks like spam, and this address sends its mail on to another server")
+	// errBlockedSender is for a recipient that does not want mail from the sender.
+	errBlockedSender = smtpserver.Reply(550, 5, 7, 1, "The recipient does not take mail from this sender")
 )
 
 // sender is what is found out about the server that connects, while it still says hello.
@@ -128,14 +130,17 @@ func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, re
 		said.Text = verdict.Answer
 		return &said
 	}
-	switch verdict.Action {
-	case filter.Reject:
+	switch {
+	case s.allowed && verdict.Action != filter.Accept:
+		// A recipient takes everything from the author: the others get it in Junk.
+		s.junk = append(s.junk, "filter")
+	case verdict.Action == filter.Reject:
 		s.spam = true
 		return say(errSpam)
-	case filter.Defer:
+	case verdict.Action == filter.Defer:
 		s.spam = true
 		return say(errSpamLater)
-	case filter.Junk:
+	case verdict.Action == filter.Junk:
 		s.junk = append(s.junk, "filter")
 	}
 	return nil
@@ -173,14 +178,17 @@ func (s *session) judgeDomains(ctx context.Context, incoming *blob.Spool) error 
 // keepSpam takes the forwards out of the route of a message that is spam: the other server
 // would blame this one for it. Whoever has a copy here finds it in Junk. For an address that
 // only forwards it is refused, so the sender knows.
-func (s *session) keepSpam(route *store.Route) error {
+func (s *session) keepSpam(route *store.Route, allowed []uint64) error {
 	if len(s.junk) == 0 || len(route.Forwards) == 0 {
 		return nil
 	}
+	// An account that takes everything from the author forwards it too.
+	route.Forwards = slices.DeleteFunc(route.Forwards, func(f store.Forward) bool {
+		return f.Account != 0 && !slices.Contains(allowed, f.Account)
+	})
 	if slices.ContainsFunc(route.Forwards, func(f store.Forward) bool { return f.Account == 0 }) {
 		return errSpamForward
 	}
-	route.Forwards = nil
 	return nil
 }
 

@@ -393,6 +393,27 @@ func TestForwards(t *testing.T) {
 	)
 }
 
+func TestSpamPolicies(t *testing.T) {
+	f := newFixture(t)
+	f.steps(
+		step{"POST /v1/domains", `{"name": "example.com"}`, `201`},
+		step{"POST /v1/accounts", `{"address": "ada@example.com", "aliases": ["sales@example.com"]}`, `201`},
+		step{"GET /v1/domains/example.com/spam", ``, `404 {"error": "not_found"}`},
+		step{"PUT /v1/domains/example.com/spam", `{"block": ["Spam.example"]}`, `200 {"action": "junk", "level": "normal", "allow": [], "block": ["spam.example"]}`},
+		step{"PUT /v1/domains/example.com/spam", `{"action": "drop"}`, `400 {"error": "invalid"}`},
+		step{"PUT /v1/domains/example.com/spam", `{"actions": "junk"}`, `400 {"error": "invalid"}`},
+		step{"PUT /v1/domains/example.net/spam", `{}`, `404`},
+		step{"GET /v1/accounts/ada@example.com/spam", ``, `404 {"error": "not_found"}`},
+		step{"PUT /v1/accounts/sales@example.com/spam", `{"action": "refuse", "level": "strict", "allow": ["grace@example.org"]}`, `200 {"action": "refuse", "level": "strict", "allow": ["grace@example.org"], "block": []}`},
+		step{"GET /v1/accounts/ada@example.com/spam", ``, `200 {"action": "refuse"}`},
+		step{"PUT /v1/accounts/eve@example.com/spam", `{}`, `404`},
+		step{"DELETE /v1/accounts/ada@example.com/spam", ``, `204`},
+		step{"DELETE /v1/accounts/ada@example.com/spam", ``, `404`},
+		step{"DELETE /v1/domains/example.com/spam", ``, `204`},
+		step{"GET /v1/domains/example.com/spam", ``, `404`},
+	)
+}
+
 func TestOpenPGP(t *testing.T) {
 	f := newFixture(t)
 	content, err := os.ReadFile("../openpgp/testdata/ada.asc")
