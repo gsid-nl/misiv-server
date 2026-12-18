@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -114,6 +115,36 @@ func (s *Store) Adopt(path string, id blob.ID) error {
 		return ErrNoAdopt
 	}
 	return a.Adopt(path, id)
+}
+
+// fileAdopter is a blob store that can also take the files of a maildir as they are.
+type fileAdopter interface {
+	Adopter
+	AdoptLF(path string, id blob.ID) error
+}
+
+// adoptFile makes a file of a maildir the blob of a message that was read from it: as it is when
+// its lines end in CRLF already, and otherwise as a file whose lines end in LF.
+func (s *Store) adoptFile(name string, m *incoming) error {
+	a, ok := s.blobs.(fileAdopter)
+	if !ok {
+		return fmt.Errorf("%w: only files can be shared with a maildir", ErrNoAdopt)
+	}
+	info, err := os.Stat(name)
+	if err != nil {
+		return err
+	}
+	// A CR before every LF that has none is all that the copy changed.
+	if info.Size() == m.ref.Size {
+		err = a.Adopt(name, m.ref.ID)
+	} else {
+		err = a.AdoptLF(name, m.ref.ID)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	m.placed = true
+	return nil
 }
 
 // SyncAdopted makes what Adopt did safe, see blob.Disk.SyncAdopted.

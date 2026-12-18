@@ -9,6 +9,9 @@ What does not come along: POP3 (Misiv has none), what the spam filter of the old
 (the filter of Misiv learns again, also from the Junk folders), and the search indexes (Misiv
 makes its own).
 
+On the same machine, Misiv server can also leave the mail where Dovecot has it, and keep the
+maildirs up to date from then on: see [The mail stays where it is](#the-mail-stays-where-it-is).
+
 ## 1. Misiv server next to the old one
 
 Install Misiv server on the new machine as in [Installing Misiv server](install.md), up to and with
@@ -104,3 +107,44 @@ the folders are no longer those of Dovecot.
 4. Point the MX records, and the names that mail programs use, to the new machine.
 
 Mail that other servers send in the meantime waits at those servers and comes in later.
+
+## The mail stays where it is
+
+With `MISIV_MAIL_STORE=maildir`, Misiv server replaces Postfix and Dovecot on the same machine
+and the maildirs stay: every file in them is also the file of a message of Misiv server (a hard
+link, so nothing is on the disk twice), and the server keeps them as Dovecot does, a second or so
+behind. Dovecot can take over again later, and backups of the maildirs keep working. Moving the
+mail to segments can come later (see [docs/mailstore.md](mailstore.md)).
+
+What it needs:
+
+- `MISIV_DATA_DIR` on the file system of the maildirs, such as `/var/vmail/misiv` next to
+  `/var/vmail/example.com`: a hard link cannot go to another file system.
+- The maildirs owned by the user `misiv-server`, as Linux only lets a user link files of its own:
+  `chown -R misiv-server: /var/vmail`.
+- `MISIV_MAILDIR` as the `mail_location` of Dovecot has it, such as `/var/vmail/%d/%n` (`%d` the
+  domain, `%n` the part before the @, `%u` the whole address). It is for new accounts;
+  `import:maildir --in-place` gives an account the maildir it imports.
+
+The move:
+
+1. Install Misiv server as in [Installing Misiv server](install.md), with the settings above, but
+   do not start it yet: Postfix and Dovecot still have the ports.
+2. Let Dovecot give every new message its UID: `doveadm mailbox status -A messages '*'`.
+3. Stop Postfix and Dovecot, and `chown -R misiv-server: /var/vmail`.
+4. Steps 2 and 3 above for the accounts and aliases.
+5. For each account `misiv-server import:maildir --in-place ADDRESS DIR`, as in step 4 above but
+   with the maildirs where they are. A message that Dovecot did not give a UID gets one now.
+6. Start Misiv server. It goes through every maildir once, and keeps them up to date from then
+   on.
+
+What the maildir has: the folders as `.Folder.Child` (a dot in a name becomes `_`), flags and up to
+26 keywords in the names of the files (more keywords are only in the database), `dovecot-uidlist`
+with the UIDs of the server, `dovecot-keywords` and `subscriptions`. A message that is new on the
+server is linked into `cur/`. A file that another program puts in a maildir is left alone; a new
+round of `import:maildir --in-place` takes it in. A message of Dovecot whose lines end in LF stays
+so on the disk, and the server gives it with CRLF, as Dovecot does. A removed account keeps its
+maildir: remove it by hand.
+
+Back to Dovecot: stop Misiv server, give the maildirs back to the user of Dovecot (or let Dovecot
+run as `misiv-server`), and let it read them again with `doveadm force-resync -A '*'`.

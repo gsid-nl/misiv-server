@@ -29,7 +29,7 @@
 //	misiv-server [--config FILE] stats [DOMAIN]             show what the server did
 //	misiv-server [--config FILE] import:accounts FILE       make the accounts of a passwd-file of Dovecot
 //	misiv-server [--config FILE] import:aliases FILE        make the aliases and forwards of a table of Postfix
-//	misiv-server [--config FILE] import:maildir ADDRESS DIR copy the mail of a maildir into an account
+//	misiv-server [--config FILE] import:maildir [--in-place] ADDRESS DIR copy the mail of a maildir into an account
 //	misiv-server [--config FILE] import:sieve ADDRESS DIR   copy the Sieve scripts of Dovecot into an account
 //	misiv-server version
 //
@@ -103,7 +103,9 @@ const usage = `misiv-server [--config FILE] COMMAND
   import:aliases FILE         make the aliases and forwards in FILE, a table of Postfix (ADDRESS TARGET, TARGET...)
   import:maildir ADDRESS DIR  copy the mail in the maildir DIR of another mail server (Dovecot, Courier) into the
                               account of ADDRESS, with its folders, flags and UIDs. Again: what is new, changed or
-                              gone there since. Not any more once the account gets mail here
+                              gone there since. Not any more once the account gets mail here.
+                              --in-place (before ADDRESS, with MISIV_MAIL_STORE=maildir): leave the mail where it is,
+                              and keep DIR up to date as the maildir of the account from now on
   import:sieve ADDRESS DIR    copy the Sieve scripts in DIR (NAME.sieve) into the account of ADDRESS, and make the one
                               active that .dovecot.sieve in DIR or the folder above it points to
   version
@@ -145,7 +147,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 2}, "import:sieve": {2, 2},
+		"stats": {0, 1}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -260,11 +262,21 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		return showStats(ctx, s.Store, domain, out)
 	case "import:maildir":
+		inPlace := args[0] == "--in-place"
+		if inPlace {
+			args = args[1:]
+		}
+		if len(args) != 2 {
+			return fmt.Errorf("import:maildir [--in-place] ADDRESS DIR\n\n%s", usage)
+		}
+		if inPlace && c.MailStore != "maildir" {
+			return errors.New("import:maildir --in-place is for MISIV_MAIL_STORE=maildir, where the server keeps the maildirs up to date")
+		}
 		spooler, err := blob.NewSpooler(filepath.Join(c.DataDir, "spool"))
 		if err != nil {
 			return err
 		}
-		return importMaildir(ctx, s.Store, spooler, args[0], args[1], out)
+		return importMaildir(ctx, s.Store, spooler, args[0], args[1], inPlace, out)
 	case "import:accounts":
 		return importAccounts(ctx, s.Store, args[0], out)
 	case "import:aliases":

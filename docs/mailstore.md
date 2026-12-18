@@ -225,9 +225,17 @@ segments can come later, when it suits.
   folders, removes expunged ones, and writes `dovecot-uidlist` for the folders it changed. Clients
   of Misiv server do not wait for it; the maildir is behind by a second or so. Keywords past the 26
   that fit in the names of files are only in the database.
+- **Lines:** Dovecot keeps messages with LF at the ends of their lines, IMAP gives them with
+  CRLF. Such a file stays as it is: it is the blob `<hash>.lf`, where the hash is that of the bytes
+  with CRLF, and reading it puts in the CRs, with a mark every 64 KiB for reading a part. A new
+  message is written with CRLF, which Dovecot reads as well.
+- **Removing:** a file goes only when the database says that its UID left the mailbox
+  (`expunged_uids`), also after a restart, when the server looks at every message once: a file of
+  another program is never taken for one that was expunged.
 - **Changes by others:** another program that writes in the maildir while Misiv server runs is not
   seen at once. Running `import:maildir --in-place` again finds what changed, as a second run of
-  `import:maildir` does now.
+  `import:maildir` does now. In place it only removes what `dovecot-uidlist` has and the folder
+  not, as the server can be about to link a new message in.
 - **Later to segments:** a task in the background moves the messages of an account from its
   maildir to segments (step 6), after which the maildir can go.
 

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
@@ -64,13 +65,23 @@ type importer struct {
 	spooler *blob.Spooler
 	account uint64
 	out     io.Writer
+	// inPlace: the files stay where they are, and the blobs are links to them.
+	inPlace bool
 }
 
 // importMaildir copies the folders and messages of a maildir into an account. Run again, it adds
 // what is new there, changes the flags that changed and removes what is gone, until the account
-// is used here: see the usage of import:maildir.
-func importMaildir(ctx context.Context, s *store.Store, spooler *blob.Spooler, addr, dir string, out io.Writer) error {
-	return readable(importMaildirAs(ctx, s, spooler, addr, dir, out))
+// is used here: see the usage of import:maildir. In place, the maildir stays the one of the
+// account, and its files are the blobs.
+func importMaildir(ctx context.Context, s *store.Store, spooler *blob.Spooler, addr, dir string, inPlace bool, out io.Writer) error {
+	err := importMaildirAs(ctx, s, spooler, addr, dir, inPlace, out)
+	if inPlace && errors.Is(err, fs.ErrPermission) {
+		return fmt.Errorf("%w: in place, the files must belong to the user of the server, as Linux only lets a user link files of its own", err)
+	}
+	if inPlace && errors.Is(err, syscall.EXDEV) {
+		return fmt.Errorf("%w: in place, the maildir must be on the file system of MISIV_DATA_DIR", err)
+	}
+	return readable(err)
 }
 
 // readable says what to do about a file that this process may not read: as root it is the user
@@ -86,7 +97,7 @@ func readable(err error) error {
 	return err
 }
 
-func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler, addr, dir string, out io.Writer) error {
+func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler, addr, dir string, inPlace bool, out io.Writer) error {
 	a, err := address.Parse(addr)
 	if err != nil {
 		return err
@@ -95,11 +106,21 @@ func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler,
 	if err != nil {
 		return fmt.Errorf("account %s: %w", a, err)
 	}
+	if inPlace {
+		if dir, err = filepath.Abs(dir); err != nil {
+			return err
+		}
+	}
 	folders, err := maildir.Folders(dir)
 	if err != nil {
 		return err
 	}
-	im := importer{store: s, spooler: spooler, account: account, out: out}
+	if inPlace {
+		if err := s.SetMaildir(ctx, account, dir); err != nil {
+			return err
+		}
+	}
+	im := importer{store: s, spooler: spooler, account: account, out: out, inPlace: inPlace}
 	given := roles(folders)
 	mailboxes := map[string]uint64{}
 	var failed []string
@@ -136,7 +157,7 @@ func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler,
 			return fmt.Errorf("%s: %w", f.Name(), err)
 		}
 		mailboxes[strings.Join(f.Path, "/")] = mailbox
-		if err := im.folder(ctx, f, mailbox, uidnext); err != nil {
+		if err := im.folder(ctx, f, mailbox, uidvalidity, uidnext); err != nil {
 			return fmt.Errorf("%s: %w", f.Name(), err)
 		}
 	}
@@ -214,7 +235,7 @@ func (s state) words() []string {
 }
 
 // folder copies the messages of a folder.
-func (im *importer) folder(ctx context.Context, f maildir.Folder, mailbox uint64, uidnext uint32) error {
+func (im *importer) folder(ctx context.Context, f maildir.Folder, mailbox uint64, uidvalidity, uidnext uint32) error {
 	messages, err := f.Messages()
 	if err != nil {
 		return err
@@ -228,10 +249,12 @@ func (im *importer) folder(ctx context.Context, f maildir.Folder, mailbox uint64
 		changes        = map[state]uidset.Set{}
 		there          uidset.Set
 		waiting, added int
+		given          []maildir.UIDEntry
 	)
 	for _, m := range messages {
 		switch {
-		case m.UID == 0 && f.UIDValidity != 0:
+		case m.UID == 0 && f.UIDValidity != 0 && !im.inPlace:
+			// In place this server gives out the UIDs of the folder from now on.
 			waiting++
 		case m.UID == 0 || m.UID >= uidnext:
 			adding = append(adding, m)
@@ -247,12 +270,30 @@ func (im *importer) folder(ctx context.Context, f maildir.Folder, mailbox uint64
 		}
 	}
 	for len(adding) > 0 {
-		took, n, err := im.add(ctx, mailbox, adding[:min(len(adding), importBatch)])
+		took, n, uids, err := im.add(ctx, mailbox, adding[:min(len(adding), importBatch)])
 		if err != nil {
 			return err
 		}
 		added += n
 		adding = adding[took:]
+		given = append(given, uids...)
+	}
+	if len(given) > 0 {
+		// The maildir has the UIDs this server gave, so that it knows the files.
+		list, err := maildir.ReadUIDList(f.Dir)
+		if err != nil {
+			return err
+		}
+		if list.UIDValidity != uidvalidity {
+			list = maildir.UIDList{UIDValidity: uidvalidity, GUID: maildir.NewGUID()}
+		}
+		list.Entries = append(list.Entries, given...)
+		for _, e := range given {
+			list.UIDNext = max(list.UIDNext, e.UID+1)
+		}
+		if err := maildir.WriteUIDList(f.Dir, list); err != nil {
+			return err
+		}
 	}
 	changed := 0
 	for s, uids := range changes {
@@ -262,10 +303,22 @@ func (im *importer) folder(ctx context.Context, f maildir.Folder, mailbox uint64
 		}
 		changed += uids.Len()
 	}
-	// What is gone there since an import before, as long as Dovecot gave out its UIDs.
+	// What is gone there since an import before, as long as Dovecot gave out its UIDs. In place,
+	// only what the list of the maildir has: the server can be about to put a new message there.
+	var listed map[uint32]bool
+	if im.inPlace {
+		list, err := maildir.ReadUIDList(f.Dir)
+		if err != nil {
+			return err
+		}
+		listed = map[uint32]bool{}
+		for _, e := range list.Entries {
+			listed[e.UID] = true
+		}
+	}
 	var gone uidset.Set
 	for uid := range have {
-		if f.UIDValidity != 0 && uid < f.UIDNext && !there.Has(uid) {
+		if f.UIDValidity != 0 && uid < f.UIDNext && !there.Has(uid) && (listed == nil || listed[uid]) {
 			gone.Add(uid)
 		}
 	}
@@ -316,8 +369,9 @@ func (im *importer) messages(ctx context.Context, mailbox uint64) (map[uint32]st
 const importLimit = 2 << 30
 
 // add adds the first messages of a list, up to 64 MB of them. It tells how many of the list
-// it took, and how many of those it added: a file can be gone meanwhile.
-func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Message) (took, added int, err error) {
+// it took, and how many of those it added: a file can be gone meanwhile. In place, given are
+// the UIDs this server gave to files that had none.
+func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Message) (took, added int, given []maildir.UIDEntry, err error) {
 	var (
 		batch   []store.NewMessage
 		deleted []int
@@ -342,22 +396,26 @@ func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Mess
 				fmt.Fprintf(im.out, "%s is gone\n", file)
 				continue
 			}
-			return 0, 0, fmt.Errorf("%s: %w", file, err)
+			return 0, 0, nil, fmt.Errorf("%s: %w", file, err)
 		}
 		s := stateOf(m)
 		if s.deleted {
 			deleted = append(deleted, len(batch))
 		}
-		batch = append(batch, store.NewMessage{Content: content, Mailboxes: []uint64{mailbox}, ReceivedAt: m.Received,
-			Flags: s.flags, Keywords: s.words(), UID: m.UID})
+		n := store.NewMessage{Content: content, Mailboxes: []uint64{mailbox}, ReceivedAt: m.Received,
+			Flags: s.flags, Keywords: s.words(), UID: m.UID}
+		if im.inPlace {
+			n.File = file
+		}
+		batch = append(batch, n)
 		size += m.Size
 	}
 	if len(batch) == 0 {
-		return took, 0, nil
+		return took, 0, nil, nil
 	}
 	done, err := im.store.AddMessages(ctx, im.account, batch)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	// Trashed and not expunged yet: \Deleted, which AddMessages does not give.
 	var uids uidset.Set
@@ -366,10 +424,18 @@ func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Mess
 	}
 	if len(uids) > 0 {
 		if _, err := im.store.ChangeMailboxFlags(ctx, im.account, mailbox, uids, store.MailboxFlags{AddDeleted: true}); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 	}
-	return took, len(done), nil
+	if im.inPlace {
+		for i, n := range batch {
+			if n.UID == 0 {
+				base, _, _ := strings.Cut(filepath.Base(n.File), ":")
+				given = append(given, maildir.UIDEntry{UID: done[i].UID, Base: base})
+			}
+		}
+	}
+	return took, len(done), given, nil
 }
 
 // copyCRLF copies a file with every line ending in CRLF, as IMAP gives it: a maildir has LF.

@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,8 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/maildir"
+	"github.com/gsid-nl/misiv-server/internal/maildirsync"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
@@ -71,7 +75,7 @@ func TestImportMaildir(t *testing.T) {
 	writeFile(t, filepath.Join(root, "subscriptions"), "V\t2\nSent Messages\nArchive\t2023\n")
 
 	var out bytes.Buffer
-	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, &out); err != nil {
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, false, &out); err != nil {
 		t.Fatal(err, out.String())
 	}
 	if !strings.Contains(out.String(), "INBOX: 3 added, 0 changed, 0 removed, 1 without a UID yet") {
@@ -140,7 +144,7 @@ func TestImportMaildir(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(root, "new", "1700000013.M13P13.host"), message(13))
 	out.Reset()
-	err = importMaildir(ctx, s, spooler, "ada@example.com", root, &out)
+	err = importMaildir(ctx, s, spooler, "ada@example.com", root, false, &out)
 	if err != nil || !strings.Contains(out.String(), "INBOX: 2 added, 1 changed, 1 removed\n") || !strings.Contains(out.String(), "Old: skipped: imported before") {
 		t.Errorf("again: %v: %s", err, out.String())
 	}
@@ -155,8 +159,103 @@ func TestImportMaildir(t *testing.T) {
 	// Mail came in here: the inbox is not the one of Dovecot any more.
 	writeFile(t, filepath.Join(root, "dovecot-uidlist"), "3 V1800000000 N2\n1 :1700000003.M3P3.host,S=10\n")
 	out.Reset()
-	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, &out); err == nil || !strings.Contains(out.String(), "INBOX: skipped") {
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, false, &out); err == nil || !strings.Contains(out.String(), "INBOX: skipped") {
 		t.Errorf("another UIDVALIDITY: %v: %s", err, out.String())
+	}
+}
+
+// A maildir of Dovecot taken over in place: its files are the blobs, and it stays the maildir of
+// the account.
+func TestImportMaildirInPlace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	database := testdb.New(t)
+	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(database, disk, changes.NewHub())
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	account, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "ada", Domain: "example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "vmail", "example.com", "ada")
+	writeFile(t, filepath.Join(root, "dovecot-uidlist"), "3 V1700000000 N4 G3085f01b7f11094c501100008c4a11c1\n3 :1700000003.M3P3.host,S=40\n")
+	three := filepath.Join(root, "cur", "1700000003.M3P3.host,S=40:2,S")
+	writeFile(t, three, "Subject: three\nMessage-ID: <3@example.com>\n\nhello\n")
+	// Dovecot did not see this one yet, and this one has CRLF already.
+	writeFile(t, filepath.Join(root, "new", "1700000004.M4P4.host"), "Subject: four\n\nhello\n")
+	writeFile(t, filepath.Join(root, ".Old", "cur", "1400000001.M1P1.host:2,F"), "Subject: old\r\n\r\nhello\r\n")
+
+	var out bytes.Buffer
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, true, &out); err != nil {
+		t.Fatal(err, out.String())
+	}
+	if !strings.Contains(out.String(), "INBOX: 2 added") || !strings.Contains(out.String(), "Old: 1 added") {
+		t.Errorf("said: %s", out.String())
+	}
+	if list, err := s.MaildirAccounts(ctx, 0, 10); err != nil || len(list) != 1 || list[0].Path != root {
+		t.Fatalf("maildir of the account: %+v, %v", list, err)
+	}
+	inbox, _ := s.MailboxByRole(ctx, account, store.RoleInbox)
+	messages, err := s.MailboxMessages(ctx, account, inbox, store.AllUIDs, false, store.WithMessage, 10)
+	if err != nil || len(messages) != 2 || messages[0].UID != 3 || messages[1].UID != 4 {
+		t.Fatalf("inbox: %+v, %v", messages, err)
+	}
+	// The file is the blob, read with CRLF.
+	name, lf, err := disk.Path(messages[0].Blob.ID)
+	if err != nil || !lf {
+		t.Fatalf("blob of 3: %v, %v", lf, err)
+	}
+	a, _ := os.Stat(name)
+	b, _ := os.Stat(three)
+	if !os.SameFile(a, b) {
+		t.Error("the blob of 3 is a copy")
+	}
+	f, err := s.OpenMessage(ctx, account, messages[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := io.ReadAll(f); string(data) != "Subject: three\r\nMessage-ID: <3@example.com>\r\n\r\nhello\r\n" {
+		t.Errorf("message 3: %q", data)
+	}
+	f.Close()
+	if count, _ := os.ReadDir(filepath.Join(dir, "blobs", "tmp")); len(count) != 0 {
+		t.Errorf("left in tmp: %d", len(count))
+	}
+	// The UID this server gave is in the maildir too, and the other folder has a list now.
+	if uids, err := maildir.ReadUIDList(root); err != nil || len(uids.Entries) != 2 || uids.Entries[1] != (maildir.UIDEntry{UID: 4, Base: "1700000004.M4P4.host"}) {
+		t.Errorf("uidlist: %+v, %v", uids, err)
+	}
+	if uids, err := maildir.ReadUIDList(filepath.Join(root, ".Old")); err != nil || len(uids.Entries) != 1 || uids.UIDValidity == 0 {
+		t.Errorf("uidlist of Old: %+v, %v", uids, err)
+	}
+
+	// The server takes over: no file twice, and the one in new/ goes to cur/.
+	sync := &maildirsync.Sync{Store: s, Blobs: disk, Template: filepath.Join(dir, "vmail", "%d", "%n"), Host: "mx", Log: slog.New(slog.DiscardHandler)}
+	if err := sync.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && (filepath.Base(filepath.Dir(path)) == "cur" || filepath.Base(filepath.Dir(path)) == "new") {
+			rel, _ := filepath.Rel(root, path)
+			files = append(files, rel)
+		}
+		return err
+	})
+	if !slices.Equal(files, []string{".Old/cur/1400000001.M1P1.host:2,F", "cur/1700000003.M3P3.host,S=40:2,S", "cur/1700000004.M4P4.host:2,"}) {
+		t.Errorf("files after the first sync: %q", files)
+	}
+	if list, _ := s.MaildirAccounts(ctx, 0, 10); len(list) != 0 {
+		t.Errorf("still behind: %+v", list)
 	}
 }
 

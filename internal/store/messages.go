@@ -58,6 +58,9 @@ type NewMessage struct {
 	// UID is the one it had on another mail server, in its only mailbox: at least the next one
 	// there. 0 is the next one.
 	UID uint32
+	// File is a file in a maildir of Dovecot that Content is a copy of, with CRLF: the blob store
+	// gets the file itself instead, see blob.Disk.AdoptLF.
+	File string
 }
 
 // Added is a message that was added.
@@ -109,7 +112,17 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 			return nil, err
 		}
 		incoming.early = true
+		if m.File != "" {
+			if err := s.adoptFile(m.File, incoming); err != nil {
+				return nil, err
+			}
+		}
 		list[i] = adding{incoming, keywords, mailboxes}
+	}
+	if slices.ContainsFunc(messages, func(m NewMessage) bool { return m.File != "" }) {
+		if err := s.SyncAdopted(); err != nil {
+			return nil, err
+		}
 	}
 	added, modseqs := make([]Added, len(list)), make([]uint64, len(list))
 	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
