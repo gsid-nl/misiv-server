@@ -325,14 +325,18 @@ func TestFailed(t *testing.T) {
 		t.Errorf("still in the queue folder: %v", err)
 	}
 
-	// Tried again, it fails again; then it is removed.
+	// Tried again, it fails again (the worker can be that quick); then it is removed.
+	before, err := f.dir.FailedOne(only)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := f.dir.Retry(only); err != nil {
 		t.Fatal(err)
 	}
-	if m, err := f.dir.FailedOne(only); err == nil {
-		t.Errorf("still failed: %+v", m)
-	}
-	waitFor(t, "the message failed again", func() bool { m, err := f.dir.FailedOne(only); return err == nil && !m.At.IsZero() })
+	waitFor(t, "the message failed again", func() bool {
+		m, err := f.dir.FailedOne(only)
+		return err == nil && m.At.After(before.At)
+	})
 	for _, name := range []string{only, broken} {
 		if err := f.dir.RemoveFailed(name); err != nil {
 			t.Fatal(err)
