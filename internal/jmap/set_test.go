@@ -413,7 +413,8 @@ func TestEvents(t *testing.T) {
 	if got := all(); !strings.HasSuffix(got, `"changed":{"a1":{"Email":"3"}}}`) {
 		t.Errorf("a keyword: %s", got)
 	}
-	if got := threads(); !strings.HasSuffix(got, `"changed":{"a1":{"Thread":"2"}}}`) {
+	// The stream can look after the keyword changed too: then it says the state of now, 3.
+	if got := threads(); !strings.HasSuffix(got, `"changed":{"a1":{"Thread":"2"}}}`) && !strings.HasSuffix(got, `"changed":{"a1":{"Thread":"3"}}}`) {
 		t.Errorf("only threads: %s", got)
 	}
 	if got := threads(); got != "" {
