@@ -428,6 +428,9 @@ func TestEvents(t *testing.T) {
 	if got := waiting(); got != "" {
 		t.Errorf("when the server stops: %s", got)
 	}
+	// A request that ends after the stop leaves under the lock.
+	f.handler.mu.Lock()
+	defer f.handler.mu.Unlock()
 	if n := len(f.handler.active); n > 1 {
 		t.Errorf("%d activities are left: %v", n, slices.Collect(func(yield func(activity) bool) {
 			for a := range f.handler.active {
