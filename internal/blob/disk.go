@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -205,7 +206,8 @@ func (d *Disk) List(ctx context.Context, first byte) ([]Ref, error) {
 	}
 	var list []Ref
 	for _, entry := range entries {
-		id, err := ParseID(entry.Name())
+		name, lf := strings.CutSuffix(entry.Name(), lfSuffix)
+		id, err := ParseID(name)
 		if err != nil {
 			continue
 		}
@@ -216,9 +218,26 @@ func (d *Disk) List(ctx context.Context, first byte) ([]Ref, error) {
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, Ref{ID: id, Size: info.Size()})
+		size := info.Size()
+		if lf {
+			if size, err = d.sizeLF(filepath.Join(d.dir, name[:2], entry.Name())); errors.Is(err, fs.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		list = append(list, Ref{ID: id, Size: size})
 	}
 	return list, ctx.Err()
+}
+
+func (d *Disk) sizeLF(name string) (int64, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	return SizeLF(f)
 }
 
 // PutAll does what Put does, but waits for the disk twice for all blobs together, where Put
@@ -273,6 +292,9 @@ func (d *Disk) syncAll() error {
 func (d *Disk) Open(_ context.Context, id ID) (File, error) {
 	f, err := os.Open(d.path(id))
 	if errors.Is(err, fs.ErrNotExist) {
+		if f, err := os.Open(d.path(id) + lfSuffix); err == nil {
+			return OpenLF(f)
+		}
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	if err != nil {
@@ -282,11 +304,30 @@ func (d *Disk) Open(_ context.Context, id ID) (File, error) {
 }
 
 func (d *Disk) Delete(_ context.Context, id ID) error {
-	err := os.Remove(d.path(id))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+	var failed []error
+	for _, name := range []string{d.path(id), d.path(id) + lfSuffix} {
+		if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failed = append(failed, err)
+		}
 	}
-	return err
+	return errors.Join(failed...)
+}
+
+// lfSuffix ends the name of a blob whose file has lines that end in LF alone, as Dovecot keeps
+// them, see AdoptLF.
+const lfSuffix = ".lf"
+
+// Path gives the file of a blob, for a maildir that has it too, and whether its lines can end in
+// LF alone.
+func (d *Disk) Path(id ID) (name string, lf bool, err error) {
+	name = d.path(id)
+	if _, err = os.Lstat(name); errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(name + lfSuffix); err == nil {
+			return name + lfSuffix, true, nil
+		}
+		return "", false, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return name, false, err
 }
 
 // Check writes a file and removes it: a disk that is full or turned read-only fails here.
@@ -349,6 +390,17 @@ func (c *contextReader) Read(p []byte) (int, error) {
 // is there already stays.
 func (d *Disk) Adopt(path string, id ID) error {
 	err := os.Link(path, d.path(id))
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	return err
+}
+
+// AdoptLF is Adopt for a file of a maildir of Dovecot, whose lines can end in LF alone: id is that
+// of its bytes with CRLF, as Open gives them. The file stays as it is, so the maildir and the
+// blob store share it.
+func (d *Disk) AdoptLF(path string, id ID) error {
+	err := os.Link(path, d.path(id)+lfSuffix)
 	if errors.Is(err, fs.ErrExist) {
 		return nil
 	}
