@@ -132,7 +132,9 @@ This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `
   `{SHA512-CRYPT}`, `{SHA256-CRYPT}`, `{MD5-CRYPT}`, `{CRYPT}` or `{ARGON2ID}`, or a hash of
   `crypt(3)` without the part in braces (`$6$...`, `$5$...`, `$1$...`, `$2y$...`). The first time
   somebody logs in with it, the server makes an Argon2id hash of the password.
-- `quotaBytes` is `null` for no limit. A full account gets no new mail.
+- `quotaBytes` is `null` for no limit. A full account gets no new mail. `usedBytes` is how much it
+  has. When it is 80% full, and again at 95%, the server puts a message in its Inbox that says so;
+  once it is emptier, it can be told again.
 - `suspended` keeps people out without losing their password: nobody can log in or send, and mail
   still comes in. What is in [the queue](#the-queue) still goes out. Who is connected is out within a few minutes. The same goes for a new password.
 - `id` is the number the log has for the account.

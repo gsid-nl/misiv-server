@@ -239,7 +239,7 @@ func startWorker(s *Server) (func(context.Context) error, error) {
 	return func(ctx context.Context) error {
 		group, ctx := errgroup.WithContext(ctx)
 		group.Go(func() error {
-			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Maildirs: s.maildirs, Segments: s.upkeep(), Log: s.log})
+			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Hostname: s.config.Hostname, Maildirs: s.maildirs, Segments: s.upkeep(), Log: s.log})
 		})
 		group.Go(func() error { return pusher.Run(ctx) })
 		if reporter != nil {

@@ -59,6 +59,8 @@ type Options struct {
 	// none.
 	Outbox  *outbox.Outbox
 	Spooler *blob.Spooler
+	// Hostname is the name of this server, for the messages that it writes itself.
+	Hostname string
 	// Maildirs keeps the maildirs with MISIV_MAIL_STORE=maildir, or is nil.
 	Maildirs *maildirsync.Sync
 	// Segments compacts and checks the segments with MISIV_MAIL_STORE=segments, and moves the mail
@@ -187,6 +189,13 @@ func Run(ctx context.Context, o Options) error {
 			return nil
 		})
 	}
+	jobs.Go(func() error {
+		q := quotaWarner{s, o.Spooler, o.Hostname, log, time.Now}
+		repeat(ctx, quotaPause, quotaPause, func() error { return q.run(ctx) }, func(err error) {
+			log.Error("telling people that their mailbox is almost full failed", "error", err)
+		})
+		return nil
+	})
 	jobs.Go(func() error {
 		// All of them in a bit more than a day. A server that restarts often gets to every part
 		// as well, because it starts with another one.
