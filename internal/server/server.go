@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,6 +44,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/queueworker"
+	"github.com/gsid-nl/misiv-server/internal/segstore"
 	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/stats"
@@ -454,9 +456,10 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		blobs blob.Store
 		err   error
 	)
-	if c.WarrenFSURL != "" {
+	switch {
+	case c.WarrenFSURL != "":
 		blobs, err = blob.NewWarrenFS(c.WarrenFSURL, c.WarrenFSBucket, c.WarrenFSToken)
-	} else {
+	case c.MailStore == "files":
 		blobs, err = blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
 	}
 	if err != nil {
@@ -478,10 +481,25 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		database.Close()
 		return nil, err
 	}
+	closeAll := database.Close
+	if blobs == nil {
+		// Segments know their places in the database.
+		name := c.Hostname
+		if name == "" {
+			name, _ = os.Hostname()
+		}
+		segments, err := segstore.New(database, filepath.Join(c.DataDir, "store"), name, log)
+		if err != nil {
+			database.Close()
+			return nil, err
+		}
+		blobs = segments
+		closeAll = func() error { return errors.Join(segments.Close(), database.Close()) }
+	}
 	hub := changes.NewHub()
 	messages := store.New(database, blobs, hub)
 	return &Server{
-		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: database.Close,
+		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
 	}, nil
 }

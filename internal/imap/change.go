@@ -328,7 +328,7 @@ func (c *conn) append(ctx context.Context, p *parser, _ string) (string, error) 
 			last := &messages[i]
 			if kept += last.Content.Size(); kept > keepAppend {
 				kept -= last.Content.Size()
-				ref, err := c.Store.PutBlob(ctx, last.Content)
+				ref, err := c.Store.PutBlob(blob.ForAccount(ctx, c.user.Account), last.Content)
 				if err != nil {
 					return "", err
 				}

@@ -156,7 +156,7 @@ func (s *Store) outgoingBlob(ctx context.Context, o NewOutgoing) (*incoming, err
 }
 
 func (s *Store) addOutgoing(ctx context.Context, tx *sql.Tx, o NewOutgoing, m *incoming) (id uint64, due []Due, err error) {
-	stored, err := s.addOutgoingBlob(ctx, tx, m)
+	stored, err := s.addOutgoingBlob(blob.ForAccount(ctx, o.Account), tx, m)
 	if err != nil {
 		return 0, nil, fmt.Errorf("blob %s: %w", m.ref.ID, err)
 	}

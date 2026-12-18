@@ -290,7 +290,7 @@ func (s *Store) OpenBlob(ctx context.Context, account uint64, id blob.ID) (blob.
 
 // Upload stores something an account uploads, which it can use for a day.
 func (s *Store) Upload(ctx context.Context, account uint64, content *blob.Spool) (blob.Ref, error) {
-	ref, err := s.PutBlob(ctx, content)
+	ref, err := s.PutBlob(blob.ForAccount(ctx, account), content)
 	if err != nil {
 		return blob.Ref{}, err
 	}

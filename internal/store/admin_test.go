@@ -287,6 +287,10 @@ func TestRemoveAccount(t *testing.T) {
 		t.Fatal(tables, err)
 	}
 	for _, table := range tables {
+		if table == "segments" {
+			// Of the blob store: they go when their blobs have gone.
+			continue
+		}
 		var n int
 		if err := f.db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE account_id = ?", f.account).Scan(&n); err != nil || n > 0 {
 			t.Errorf("%s has %d rows of it, %v", table, n, err)

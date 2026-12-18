@@ -83,6 +83,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_DATABASE_URL` | | `mysql://user:password@host:3306/name`, or `?socket=/run/mysqld/mysqld.sock` |
 | `MISIV_DATABASE_MAX_CONNECTIONS` | `100` | size of the connection pool; each message that comes in or is sent holds one until the database has it on its disk. The database must allow them all: MariaDB and MySQL allow 151 connections unless `max_connections` says otherwise |
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
+| `MISIV_MAIL_STORE` | `files` | how `MISIV_DATA_DIR` keeps the messages: `files` (a file per message) or `segments` (large files per account, smaller and faster to back up; new, see [docs/mailstore.md](docs/mailstore.md)) |
 | `MISIV_WARRENFS_URL`, `MISIV_WARRENFS_BUCKET`, `MISIV_WARRENFS_TOKEN` | bucket `misiv` | a WarrenFS that keeps the messages instead of `MISIV_DATA_DIR`, which then has only the queue folder: its address, the app it knows this server by, and the token of that app |
 | `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |

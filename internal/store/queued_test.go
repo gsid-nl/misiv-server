@@ -80,6 +80,9 @@ func (f *fixture) adopt(text string) {
 // A message from the queue folder is a blob already, and was judged before.
 func TestQueued(t *testing.T) {
 	f := newFixture(t)
+	if !f.adopts() {
+		t.Skip("the blob store does not take files as they are")
+	}
 	text := "Subject: queued\r\n\r\nhello\r\n"
 	f.adopt(text)
 	junk := map[uint64]float64{f.account: 0.9}

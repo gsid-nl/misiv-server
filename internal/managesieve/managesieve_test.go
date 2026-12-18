@@ -19,11 +19,11 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/auth"
-	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -67,11 +67,9 @@ func (c *client) expect(line, want string) {
 func TestManageSieve(t *testing.T) {
 	dir := t.TempDir()
 	ctx, stop := context.WithCancel(context.Background())
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := store.New(testdb.New(t), disk, changes.NewHub())
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
+	s := store.New(database, disk, changes.NewHub())
 	if err := s.AddDomain(ctx, "example.com"); err != nil {
 		t.Fatal(err)
 	}

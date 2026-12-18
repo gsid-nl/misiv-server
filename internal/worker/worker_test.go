@@ -19,6 +19,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -37,15 +38,13 @@ func TestRun(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	disk, err := blob.NewDisk(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, t.TempDir())
 	spooler, err := blob.NewSpooler(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := store.New(testdb.New(t), disk, changes.NewHub())
+	s := store.New(database, disk, changes.NewHub())
 	if err := s.AddDomain(ctx, "example.com"); err != nil {
 		t.Fatal(err)
 	}

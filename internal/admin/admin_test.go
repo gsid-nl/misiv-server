@@ -23,10 +23,10 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
-	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -42,11 +42,10 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	disk, err := blob.NewDisk(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &fixture{t: t, store: store.New(testdb.New(t), disk, changes.NewHub()), log: &bytes.Buffer{}}
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, t.TempDir())
+	var err error
+	f := &fixture{t: t, store: store.New(database, disk, changes.NewHub()), log: &bytes.Buffer{}}
 	if f.key, err = f.store.AddAPIKey(t.Context(), "panel"); err != nil {
 		t.Fatal(err)
 	}

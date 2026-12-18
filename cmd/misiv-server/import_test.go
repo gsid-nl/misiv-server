@@ -18,6 +18,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -36,15 +37,13 @@ func writeFile(t *testing.T, name, text string) {
 func TestImportMaildir(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
 	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := store.New(testdb.New(t), disk, changes.NewHub())
+	s := store.New(database, disk, changes.NewHub())
 	if err := s.AddDomain(ctx, "example.com"); err != nil {
 		t.Fatal(err)
 	}

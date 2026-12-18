@@ -28,6 +28,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 	"github.com/gsid-nl/misiv-server/internal/testdns"
@@ -62,15 +63,13 @@ func newFixture(t *testing.T, change func(*Options)) *fixture {
 	t.Helper()
 	stats.Take()
 	dir, ctx := t.TempDir(), context.Background()
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
 	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, db: testdb.New(t), dns: testdns.Records{}, stopped: make(chan error, 1)}
+	f := &fixture{t: t, db: database, dns: testdns.Records{}, stopped: make(chan error, 1)}
 	f.store = store.New(f.db, disk, changes.NewHub())
 	if err := f.store.AddDomain(ctx, "example.com"); err != nil {
 		t.Fatal(err)

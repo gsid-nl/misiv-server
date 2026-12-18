@@ -123,7 +123,7 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 		}()
 		// All blobs come before the account, see holdBlob.
 		for _, m := range list {
-			stored, err := s.addBlob(ctx, tx, m.incoming)
+			stored, err := s.addBlob(blob.ForAccount(ctx, account), tx, m.incoming)
 			if err != nil {
 				return fmt.Errorf("blob %s: %w", m.ref.ID, err)
 			}
@@ -339,7 +339,11 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 				return err
 			}
 		}
-		stored, err := addBlob(ctx, tx, message)
+		owner := ctx
+		if len(accounts) > 0 {
+			owner = blob.ForAccount(ctx, accounts[0])
+		}
+		stored, err := addBlob(owner, tx, message)
 		if err != nil {
 			return fmt.Errorf("blob %s: %w", message.ref.ID, err)
 		}

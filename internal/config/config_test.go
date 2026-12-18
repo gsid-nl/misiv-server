@@ -80,6 +80,8 @@ func TestLoadRefuses(t *testing.T) {
 		"hostname":        {db + "MISIV_HOSTNAME=mail", "MISIV_HOSTNAME"},
 		"no key":          {db + "MISIV_TLS_CERTIFICATE=/etc/ssl/mail.pem", "set both or none"},
 		"no token":        {db + "MISIV_WARRENFS_URL=http://127.0.0.1:7480", "MISIV_WARRENFS_URL and MISIV_WARRENFS_TOKEN belong together"},
+		"mail store":      {db + "MISIV_MAIL_STORE=mbox", "not files or segments"},
+		"segments where":  {db + "MISIV_MAIL_STORE=segments\nMISIV_WARRENFS_URL=http://127.0.0.1:7480\nMISIV_WARRENFS_TOKEN=t", "not in WarrenFS yet"},
 		"two ways":        {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=letsencrypt\nMISIV_TLS_CERTIFICATE=/a.pem\nMISIV_TLS_KEY=/b.pem", "one of them is enough"},
 		"no name":         {db + "MISIV_ACME=letsencrypt", "MISIV_ACME needs MISIV_HOSTNAME"},
 		"authority":       {db + "MISIV_HOSTNAME=mail.example.com\nMISIV_ACME=yes", "not letsencrypt or an https address"},

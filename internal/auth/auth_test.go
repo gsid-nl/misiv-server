@@ -14,20 +14,17 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
-	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
 func TestLogin(t *testing.T) {
 	database := testdb.New(t)
-	blobs, err := blob.NewDisk(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	blobs := testblobs.New(t, database, t.TempDir())
 	s := store.New(database, blobs, changes.NewHub())
 	ctx := context.Background()
 	if err := s.AddDomain(ctx, "example.com"); err != nil {
@@ -107,11 +104,9 @@ func TestLogin(t *testing.T) {
 // counted gives what was counted since the last time, as name/domain.
 // An account from another mail server gets a hash of Argon2id when it logs in.
 func TestUpgrade(t *testing.T) {
-	blobs, err := blob.NewDisk(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := store.New(testdb.New(t), blobs, changes.NewHub())
+	database := testdb.New(t)
+	blobs := testblobs.New(t, database, t.TempDir())
+	s := store.New(database, blobs, changes.NewHub())
 	ctx := context.Background()
 	if err := s.AddDomain(ctx, "example.com"); err != nil {
 		t.Fatal(err)

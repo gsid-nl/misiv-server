@@ -31,6 +31,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queueworker"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -192,10 +193,7 @@ func (waiting) Add(context.Context, []store.Due) error { return nil }
 func TestReporter(t *testing.T) {
 	database := testdb.New(t)
 	dir := t.TempDir()
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
 	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
 	if err != nil {
 		t.Fatal(err)

@@ -61,6 +61,8 @@ const (
 	flagsAt = 6
 	// MaxSize is the largest blob a record can keep.
 	MaxSize = 1<<32 - 1
+	// HeaderSize is the size of the header of a segment: where its first record starts.
+	HeaderSize = headerSize
 )
 
 // Errors of segments.

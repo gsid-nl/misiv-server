@@ -54,6 +54,20 @@ var (
 	ErrCorrupt = errors.New("blob does not match its hash")
 )
 
+type accountKey struct{}
+
+// ForAccount says which account a blob is stored for, so that a store that keeps the blobs of an
+// account together puts it with them.
+func ForAccount(ctx context.Context, account uint64) context.Context {
+	return context.WithValue(ctx, accountKey{}, account)
+}
+
+// AccountOf gives the account of ForAccount, or 0.
+func AccountOf(ctx context.Context) uint64 {
+	account, _ := ctx.Value(accountKey{}).(uint64)
+	return account
+}
+
 // File is an open blob. It can be read in parts, for a client that asks for one part of a
 // message.
 type File interface {

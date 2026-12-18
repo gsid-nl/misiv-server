@@ -29,6 +29,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -292,11 +293,10 @@ func newFixture(t *testing.T) *fixture {
 	recordWait = 5 * time.Millisecond
 	t.Cleanup(func() { recordWait = wait })
 	dir := t.TempDir()
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &fixture{t: t, db: testdb.New(t), queue: newMemory(), remote: newRemote(t)}
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
+	var err error
+	f := &fixture{t: t, db: database, queue: newMemory(), remote: newRemote(t)}
 	f.Store = store.New(f.db, disk, changes.NewHub())
 	if f.spooler, err = blob.NewSpooler(filepath.Join(dir, "spool")); err != nil {
 		t.Fatal(err)
@@ -785,10 +785,7 @@ func TestCrash(t *testing.T) {
 	connector := &buggy{Connector: f.remote}
 	connector.broken.Store(true)
 	f.options.Connector = connector
-	disk, err := blob.NewDisk(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	disk := testblobs.New(t, f.db, t.TempDir())
 	blobs := &buggyBlobs{Store: disk}
 	f.Store = store.New(f.db, blobs, changes.NewHub())
 	f.options.Store = f.Store

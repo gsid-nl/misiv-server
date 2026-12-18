@@ -48,15 +48,17 @@ segments with the queue folder as it is receive as fast as files do, no faster.
 - **Sieve scripts** stay in the database.
 
 The ID of a blob stays the SHA-256 of its bytes, so JMAP blob IDs and every table that names a blob
-stay as they are. What changes is that each account has its own copy of the bytes. A message to
-ten accounts on the same server is stored ten times; compression wins back more than that on
-almost every server.
+stay as they are. A blob is kept once, in a segment of the account it was first stored for: a
+message to ten accounts on the same server is in the segments of one of them, and a backup of the
+others reads it from there. That way removing blobs that nothing uses any more stays as it is, per
+blob. A blob that was stored for no account goes to the segments of account 0.
 
 ## Segments
 
-A segment belongs to one account and is a file in `<data>/store/<account>/<segment>.seg`. The
-database knows all segments (table `segments`) and the place of every blob of every account in
-them (table `blob_locations`).
+A segment belongs to one account and is a file in `<data>/store/<xx>/<account>/<segment>.seg`,
+where `xx` is the last byte of the number of the account in hex, so that no directory gets too
+large. The database knows all segments (table `segments`) and the place of every blob in them
+(table `blob_locations`).
 
 A segment starts with a header (`MISIVSEG`, the version of the format, the ID of the segment and
 of its account), then records one after the other. A segment that is sealed ends with a footer: the
@@ -96,11 +98,15 @@ made it writes in it. It grows in steps with `fallocate` (1, 2, 4 ... 64 MiB), s
 space in one piece also when many accounts grow at the same time, and a small account does not take
 64 MiB. It is sealed when it is 64 MiB, or when it is a week old.
 
-The role queue writes the messages of a round at the end of the active segments of their
-accounts, syncs all those segments at the same time, and then commits the rows of the messages,
-their places, and the new size of each segment in one transaction. Only then are the messages done
-in the queue. When the server stops halfway, the active segment is cut back on start to the size
-the database has: what came after it is not known to anyone, and the queue still has it.
+A blob is written at the end of the active segment of its account, and once that is synced, its
+place and the new size of the segment go to the database in one transaction. Who writes while
+another syncs waits for that sync, and then often finds that it covered its record too, so one sync
+is enough for many records (group commit). A small message goes to the database first, as it does
+with files, and is moved in batches: one sync per account for the whole batch.
+
+When the server stops halfway, its active segment is cut back to the size the database has when it
+is opened again: what came after it is not known to anyone, and the queue or the database still
+has it.
 
 ### Reading
 
@@ -110,8 +116,8 @@ was just compacted: the place is read again once.
 
 ### Removing
 
-A blob that no message or upload of the account uses any more is removed from `blob_locations`, as
-`RemoveUnusedBlobs` does for files now, and its bytes are counted as dead in its segment.
+A blob that nothing uses any more is removed from `blob_locations` by `RemoveUnusedBlobs`, as it
+removes files now, and its bytes are counted as dead in its segment.
 
 - A record of 256 KiB or more is marked as removed in its header, and gets a hole punched in its
   data at once (`fallocate` with `FALLOC_FL_PUNCH_HOLE`): its space is free without writing
@@ -183,9 +189,10 @@ Each step is a commit (or a few) with tests on MariaDB and MySQL, and where it m
 measurement on a real server.
 
 1. `internal/segment`: the format, writing, reading, cutting back on start, checking.
-2. The store: the tables `segments` and `blob_locations`, blobs of an account into its segments,
-   `OpenKnownBlob` looking there first. A setting chooses segments or files, files by default.
-3. The role queue writes into segments; the queue folder stays as it is.
+2. The store: the tables `segments` and `blob_locations`, blobs of an account into its segments.
+   `MISIV_MAIL_STORE` chooses segments or files, files by default.
+3. The role queue writes into segments; the queue folder stays as it is. This came with step 2:
+   the role queue sends the bytes with the message to a store that does not take queue files.
 4. Removing: dead bytes, holes, compaction, the check.
 5. Moving the mail there is: a task in the background, per account. `import:maildir` writes into
    segments.

@@ -30,6 +30,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -49,17 +50,15 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
 	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	hub := changes.NewHub()
 	f := &fixture{
-		t: t, ctx: context.Background(), store: store.New(testdb.New(t), disk, hub), spooler: spooler,
+		t: t, ctx: context.Background(), store: store.New(database, disk, hub), spooler: spooler,
 		clock: time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC), roles: map[string]string{},
 	}
 	if err := f.store.AddDomain(f.ctx, "example.com"); err != nil {

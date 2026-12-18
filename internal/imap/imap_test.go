@@ -28,6 +28,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testcert"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
@@ -50,11 +51,10 @@ func newFixture(t testing.TB, change func(*server)) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	ctx, stop := context.WithCancel(context.Background())
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &fixture{t: t, ctx: ctx, db: testdb.New(t)}
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
+	var err error
+	f := &fixture{t: t, ctx: ctx, db: database}
 	if f.spooler, err = blob.NewSpooler(filepath.Join(dir, "spool")); err != nil {
 		t.Fatal(err)
 	}
