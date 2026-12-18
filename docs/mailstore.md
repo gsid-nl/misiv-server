@@ -1,7 +1,9 @@
 # The mail store
 
 Status: design, being built (December 2026). This page says how Misiv server keeps the bytes of
-messages, why, and in which order it gets there. What it says about formats can change until the
+messages, why, and in which order it gets there. Three ways: a file per message (until now),
+segments per account (new), and the maildirs of Dovecot as they are (for a server that replaces
+Dovecot and Postfix). What it says about formats can change until the
 step that builds it is done.
 
 ## Why
@@ -195,6 +197,36 @@ Neither keeps everything that the backup format keeps (forwards, identities, the
 so a backup to restore an account is in the backup format, and these are for people and tools that
 want the mail itself.
 
+## Maildir in place
+
+A server that moves from Dovecot and Postfix can leave the mail where it is, in the maildirs of
+Dovecot, with `MISIV_MAIL_STORE=maildir`: Misiv server is then a drop-in replacement, and moving to
+segments can come later, when it suits.
+
+- **Where:** `MISIV_MAILDIR` says where the maildir of an account is, such as `/var/vmail/%d/%n`
+  (domain, the part before the @). An account can also have a path of its own, which
+  `import:accounts` takes from the users file (the `maildir` of PostfixAdmin).
+- **Taking over:** `import:maildir --in-place` reads the folders, UIDs, flags, keywords and
+  subscriptions as `import:maildir` does now, but the messages stay where they are: the database
+  notes the file of each one instead of copying it.
+- **Writing as Dovecot does:** a new message goes through `tmp/` into `new/` (a file of the queue
+  folder becomes that file as it is, one hard link per account), flags are in the names of the
+  files in `cur/`, folders are `.Folder` directories, and `dovecot-uidlist`, `dovecot-keywords` and
+  `subscriptions` stay up to date, under the lock file Dovecot uses. A message in two mailboxes
+  (JMAP allows that) is a hard link in each. Dovecot can take over again with the same UIDs, and
+  backups that copy the maildirs keep working.
+- **What stays in the database:** UIDs, flags, threads, the words for search: the database is
+  what counts, and the maildir is a copy of it that other tools can read. Keywords past the 26
+  that fit in the names of files are only in the database.
+- **Changes by others:** another program that writes in the maildir while Misiv server runs is not
+  seen at once. Running `import:maildir --in-place` again finds what changed, as a second run of
+  `import:maildir` does now.
+- **Later to segments:** a task in the background moves the messages of an account from its
+  maildir to segments (step 6), after which the maildir can go.
+
+mbox is not offered as a way to keep mail: every removed message means writing the rest of the
+file again, and other programs lock it in ways of their own. It is there to import and export.
+
 ## Object storage
 
 Sealed segments do not change, which is what S3 and WarrenFS are good at: they can be copied there
@@ -211,10 +243,11 @@ measurement on a real server.
    `MISIV_MAIL_STORE` chooses segments or files, files by default.
 3. The role queue writes into segments; the queue folder stays as it is. This came with step 2:
    the role queue sends the bytes with the message to a store that does not take queue files.
-4. Removing: dead bytes, holes, compaction, the check.
-5. Moving the mail there is: a task in the background, per account. `import:maildir` writes into
-   segments.
-6. `account:backup`, `domain:backup`, `account:restore`, and `docs/backup-format.md`; also as
+4. Maildir in place: `MISIV_MAIL_STORE=maildir`, `import:maildir --in-place`.
+5. Removing: dead bytes, holes, compaction, the check.
+6. Moving the mail there is to segments, from files or from maildirs: a task in the background,
+   per account. `import:maildir` writes into segments.
+7. `account:backup`, `domain:backup`, `account:restore`, and `docs/backup-format.md`; also as
    maildir and mbox, with `import:mbox`.
-7. The queue log.
-8. Segments in object storage.
+8. The queue log.
+9. Segments in object storage.
