@@ -533,6 +533,35 @@ func (s *Store) openSegment(ctx context.Context, id blob.ID) (blob.File, error) 
 	return file{f, seg}, nil
 }
 
+// Record gives the segment that has the record of a blob, and where in it, for a backup that
+// copies the record as it is. The caller closes the segment. A blob that is not in a segment, also
+// one that is not moved there yet, is blob.ErrNotFound.
+func (s *Store) Record(ctx context.Context, id blob.ID) (*segment.Segment, int64, error) {
+	var err error
+	// Twice: a compaction can move it between reading its place and opening the segment.
+	for range 2 {
+		var (
+			segmentID uint64
+			at        segment.Location
+			path      string
+			seg       *segment.Segment
+		)
+		if segmentID, at, err = s.location(ctx, id); err != nil {
+			return nil, 0, err
+		}
+		if path, err = s.segmentPath(ctx, segmentID); err != nil {
+			return nil, 0, err
+		}
+		if seg, err = segment.Open(path); err == nil {
+			return seg, at.Offset, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+	}
+	return nil, 0, err
+}
+
 // file is a blob that keeps its segment open until it is closed.
 type file struct {
 	blob.File

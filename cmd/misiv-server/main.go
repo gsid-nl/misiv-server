@@ -99,6 +99,11 @@ const usage = `misiv-server [--config FILE] COMMAND
   key:list                    show the names of the keys, and when they were used
   stats [DOMAIN]              show how much mail came in, was sent, delivered, refused or bounced, and how much
                               was spam: today, in the last 7 days and in the last 30, for all domains or for one
+  account:backup ADDRESS DIR  write a backup of the account in DIR, as docs/backup-format.md says: everything to make
+                              it again, here or on another server. Again into the same DIR only adds what is new
+  domain:backup DOMAIN DIR    the same for every account of DOMAIN, each in DIR/ADDRESS
+  account:restore DIR [ADDRESS]  make the account of the backup in DIR again, under ADDRESS instead of its own when
+                              given. It must not exist yet
   store:move                  with MISIV_MAIL_STORE=segments: move the mail that was kept as files before (files or
                               maildir) into segments now. The server does this in the background as well
   import:accounts FILE        make the accounts in FILE, a passwd-file of Dovecot (ADDRESS:{SCHEME}HASH, and the
@@ -150,7 +155,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1}, "store:move": {0, 0}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
+		"stats": {0, 1}, "store:move": {0, 0}, "account:backup": {2, 2}, "domain:backup": {2, 2}, "account:restore": {1, 2}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -264,6 +269,20 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			domain = args[0]
 		}
 		return showStats(ctx, s.Store, domain, out)
+	case "account:backup":
+		return backupAccount(ctx, s, args[0], args[1], out)
+	case "domain:backup":
+		return backupDomain(ctx, s, args[0], args[1], out)
+	case "account:restore":
+		spooler, err := blob.NewSpooler(filepath.Join(c.DataDir, "spool"))
+		if err != nil {
+			return err
+		}
+		as := ""
+		if len(args) == 2 {
+			as = args[1]
+		}
+		return restoreAccount(ctx, s, spooler, args[0], as, out)
 	case "store:move":
 		segments := s.Segments()
 		if segments == nil {
