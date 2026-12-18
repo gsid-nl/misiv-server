@@ -72,7 +72,7 @@ func eachMessage(ctx context.Context, s *store.Store, account, mailbox uint64, d
 			for i := range list {
 				ids[i] = list[i].Blob.ID
 			}
-			blobs := s.OpenBlobs(ids)
+			blobs := s.ReadBlobs(ids)
 			for _, m := range list {
 				f, err := blobs.Open(ctx, m.Blob.ID)
 				if err != nil {

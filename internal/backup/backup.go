@@ -112,12 +112,20 @@ func Write(ctx context.Context, o Options, a address.Address, dir string) (Stats
 		if err != nil {
 			return stats, err
 		}
+		// The blobs that are not in a pack yet, read ahead in the order of their places on the disk.
+		var ids []blob.ID
+		for _, m := range list {
+			if _, ok := p.where[m.Blob.ID]; !ok && len(m.Places) > 0 {
+				ids = append(ids, m.Blob.ID)
+			}
+		}
+		blobs := o.Store.ReadBlobs(ids)
 		for _, m := range list {
 			if len(m.Places) == 0 {
 				continue
 			}
 			if _, ok := p.where[m.Blob.ID]; !ok {
-				switch err := w.copy(ctx, o, m.Blob, &stats); {
+				switch err := w.copy(ctx, o, blobs, m.Blob, &stats); {
 				case errors.Is(err, errGone):
 					stats.Gone++
 					continue
@@ -125,6 +133,7 @@ func Write(ctx context.Context, o Options, a address.Address, dir string) (Stats
 					stats.Broken = append(stats.Broken, m.Blob.ID)
 					continue
 				case err != nil:
+					blobs.Close()
 					return stats, fmt.Errorf("blob %s: %w", m.Blob.ID, err)
 				}
 			}
@@ -133,10 +142,12 @@ func Write(ctx context.Context, o Options, a address.Address, dir string) (Stats
 				line.Mailboxes = append(line.Mailboxes, Place{ID: place.Mailbox, UID: place.UID})
 			}
 			if err := lines.Encode(line); err != nil {
+				blobs.Close()
 				return stats, err
 			}
 			stats.Messages++
 		}
+		blobs.Close()
 		if len(list) < messagesAtOnce {
 			break
 		}
@@ -273,7 +284,7 @@ type packWriter struct {
 }
 
 // copy adds a blob to the pack.
-func (pw *packWriter) copy(ctx context.Context, o Options, ref blob.Ref, stats *Stats) error {
+func (pw *packWriter) copy(ctx context.Context, o Options, blobs *store.BlobBatch, ref blob.Ref, stats *Stats) error {
 	if pw.w != nil && pw.w.Size() >= packMax {
 		if err := pw.finish(); err != nil {
 			return err
@@ -291,7 +302,7 @@ func (pw *packWriter) copy(ctx context.Context, o Options, ref blob.Ref, stats *
 	}
 	at, err := pw.copyRecord(ctx, o, ref.ID)
 	if errors.Is(err, blob.ErrNotFound) {
-		at, err = pw.append(ctx, o, ref)
+		at, err = pw.append(ctx, blobs, ref)
 	}
 	if err != nil {
 		return err
@@ -324,8 +335,8 @@ func (pw *packWriter) copyRecord(ctx context.Context, o Options, id blob.ID) (se
 }
 
 // append reads a blob from the store and writes it as a record.
-func (pw *packWriter) append(ctx context.Context, o Options, ref blob.Ref) (segment.Location, error) {
-	f, err := o.Store.OpenKnownBlob(ctx, ref.ID)
+func (pw *packWriter) append(ctx context.Context, blobs *store.BlobBatch, ref blob.Ref) (segment.Location, error) {
+	f, err := blobs.Open(ctx, ref.ID)
 	if errors.Is(err, blob.ErrNotFound) {
 		return segment.Location{}, errGone
 	}

@@ -4,6 +4,7 @@
 package segstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -178,12 +179,11 @@ func (s *Store) moveAccount(ctx context.Context, old *blob.Disk, account uint64)
 		}); err != nil {
 			return err
 		}
-		for _, id := range ids {
-			if err := m.add(ctx, id); err != nil {
-				return err
-			}
+		n := len(ids)
+		if err := m.addAll(ctx, ids); err != nil {
+			return err
 		}
-		if len(ids) < moveBatch {
+		if n < moveBatch {
 			break
 		}
 		if err := ctx.Err(); err != nil {
@@ -241,11 +241,7 @@ func (s *Store) movePart(ctx context.Context, old *blob.Disk, part byte) error {
 	}
 	for _, account := range slices.Sorted(maps.Keys(byAccount)) {
 		m := &mover{s: s, old: old, account: account}
-		for _, id := range byAccount[account] {
-			if err = m.add(ctx, id); err != nil {
-				break
-			}
-		}
+		err = m.addAll(ctx, byAccount[account])
 		if err == nil {
 			err = m.flush(ctx)
 		}
@@ -274,27 +270,56 @@ type mover struct {
 	bytes   int64
 }
 
-// add writes a blob of the old store. One that is not there is in the database yet, or was moved
-// by another.
-func (m *mover) add(ctx context.Context, id blob.ID) error {
+// addAll writes blobs of the old store, in the order of ids. It reads them from the disk in the
+// order of their places there, moveBatchBytes at a time: on a disk that spins that is up to ten
+// times as fast as in the order they came in.
+func (m *mover) addAll(ctx context.Context, ids []blob.ID) error {
+	for len(ids) > 0 {
+		read := m.old.ReadInOrder(ids, moveBatchBytes)
+		for i, data := range read {
+			if err := m.add(ctx, ids[i], data); err != nil {
+				return err
+			}
+		}
+		ids = ids[len(read):]
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// add writes a blob of the old store, with its bytes when they were read already. One that is not
+// there is in the database yet, or was moved by another.
+func (m *mover) add(ctx context.Context, id blob.ID, data []byte) error {
 	if m.written[id] {
 		return nil
 	}
-	f, err := m.old.Open(ctx, id)
-	if errors.Is(err, blob.ErrNotFound) {
-		return nil
+	var (
+		r    io.Reader
+		size int64
+	)
+	if data != nil {
+		r, size = bytes.NewReader(data), int64(len(data))
+	} else {
+		f, err := m.old.Open(ctx, id)
+		if errors.Is(err, blob.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		size, err = f.Seek(0, io.SeekEnd)
+		if err == nil {
+			_, err = f.Seek(0, io.SeekStart)
+		}
+		if err != nil {
+			return err
+		}
+		r = f
 	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	size, err := f.Seek(0, io.SeekEnd)
-	if err == nil {
-		_, err = f.Seek(0, io.SeekStart)
-	}
-	if err != nil {
-		return err
-	}
+	var err error
 	if m.t != nil && m.t.w.Size() > segment.HeaderSize && m.t.w.Size()+size > m.s.maxSize {
 		if err := m.flush(ctx); err != nil {
 			return err
@@ -309,7 +334,7 @@ func (m *mover) add(ctx context.Context, id blob.ID) error {
 			return err
 		}
 	}
-	at, err := m.t.w.Append(segment.Message, id, size, f)
+	at, err := m.t.w.Append(segment.Message, id, size, r)
 	if errors.Is(err, blob.ErrCorrupt) {
 		// A segment only has what its IDs stand for. It stays in the files, as it was.
 		m.s.log.Error("a message in the files is not the bytes its name stands for, and stays there", "blob", id.String(), "account", m.account)

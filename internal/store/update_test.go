@@ -586,3 +586,45 @@ func TestReadOldMessages(t *testing.T) {
 	}
 	f.blobs = disk
 }
+
+// ReadBlobs reads the blobs of a store of files ahead, and opens the others as OpenBlobs does.
+func TestReadBlobs(t *testing.T) {
+	f := newFixture(t)
+	var (
+		ids  []blob.ID
+		want []string
+	)
+	for i := range 5 {
+		m := f.deliver(fmt.Sprintf("Subject: %d\n\nhello\n", i))
+		ids = append(ids, m.Blob.ID)
+		want = append(want, fmt.Sprintf("Subject: %d\r\n\r\nhello\r\n", i))
+	}
+	// Small ones wait in the database first.
+	must(f.MovePendingBlobs(f.ctx, 1<<62))
+	// One twice, and one that is not there.
+	ids = append(ids, ids[0], blob.ID{1})
+	want = append(want, want[0], "not found")
+	b := f.ReadBlobs(ids)
+	defer b.Close()
+	_, ahead := f.blobs.(inOrder)
+	for i, id := range ids {
+		if i == 1 {
+			// Not every blob has to be opened.
+			continue
+		}
+		file, err := b.Open(f.ctx, id)
+		got := "not found"
+		if err == nil {
+			got = string(must(io.ReadAll(file)))
+			file.Close()
+		} else if !errors.Is(err, blob.ErrNotFound) {
+			t.Fatal(err)
+		}
+		if got != want[i] {
+			t.Errorf("%d: %q, want %q", i, got, want[i])
+		}
+		if i == 0 && ahead && len(b.read) != 4 {
+			t.Errorf("read ahead: %d", len(b.read))
+		}
+	}
+}

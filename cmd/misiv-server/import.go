@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/diskorder"
 	"github.com/gsid-nl/misiv-server/internal/maildir"
 	"github.com/gsid-nl/misiv-server/internal/sieve"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -368,28 +370,37 @@ func (im *importer) messages(ctx context.Context, mailbox uint64) (map[uint32]st
 // importLimit is how large a message can be: the other server took it in.
 const importLimit = 2 << 30
 
-// add adds the first messages of a list, up to 64 MB of them. It tells how many of the list
-// it took, and how many of those it added: a file can be gone meanwhile. In place, given are
-// the UIDs this server gave to files that had none.
+// add adds the first messages of a list, up to 64 MB of them, which it reads in the order of
+// their places on the disk. It tells how many of the list it took, and how many of those it
+// added: a file can be gone meanwhile. In place, given are the UIDs this server gave to files
+// that had none.
 func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Message) (took, added int, given []maildir.UIDEntry, err error) {
 	var (
 		batch   []store.NewMessage
 		deleted []int
-		size    int64
 	)
 	defer func() {
 		for _, m := range batch {
 			m.Content.Close()
 		}
 	}()
-	for _, m := range list {
-		if len(batch) > 0 && size+m.Size > 64<<20 {
-			break
-		}
+	names := make([]string, len(list))
+	for i, m := range list {
+		names[i] = m.File
+	}
+	files := diskorder.Read(names, 64<<20)
+	for i, m := range list[:len(files)] {
 		took++
 		content := im.spooler.New(importLimit)
-		file := m.File
-		if err := content.Fill(m.Size, func(w io.Writer) error { return copyCRLF(w, file) }); err != nil {
+		file, read := m.File, files[i]
+		fill := func(w io.Writer) error { return copyCRLF(w, file) }
+		switch {
+		case read.Err != nil:
+			fill = func(io.Writer) error { return read.Err }
+		case read.Data != nil:
+			fill = func(w io.Writer) error { return writeCRLF(w, bytes.NewReader(read.Data)) }
+		}
+		if err := content.Fill(m.Size, fill); err != nil {
 			content.Close()
 			if errors.Is(err, os.ErrNotExist) {
 				// Moved or removed while this ran: the next import sees where it went.
@@ -408,7 +419,6 @@ func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Mess
 			n.File = file
 		}
 		batch = append(batch, n)
-		size += m.Size
 	}
 	if len(batch) == 0 {
 		return took, 0, nil, nil
@@ -445,7 +455,12 @@ func copyCRLF(w io.Writer, name string) error {
 		return err
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(f, 64<<10)
+	return writeCRLF(w, f)
+}
+
+// writeCRLF copies what it reads with every line ending in CRLF.
+func writeCRLF(w io.Writer, from io.Reader) error {
+	r := bufio.NewReaderSize(from, 64<<10)
 	out := bufio.NewWriterSize(w, 64<<10)
 	last := byte(0)
 	for {

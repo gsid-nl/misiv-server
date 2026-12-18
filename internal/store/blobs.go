@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -276,6 +277,10 @@ type BlobBatch struct {
 	s     *Store
 	ids   []blob.ID
 	batch blob.Batch
+	// ahead are the blobs that ReadBlobs did not read yet, and read what it read and was not
+	// opened yet.
+	ahead []blob.ID
+	read  map[blob.ID][]byte
 }
 
 // OpenBlobs makes a batch for the blobs ids, which messages use, as OpenKnownBlob opens them.
@@ -283,8 +288,60 @@ func (s *Store) OpenBlobs(ids []blob.ID) *BlobBatch {
 	return &BlobBatch{s: s, ids: ids}
 }
 
+// readAheadBytes is how much ReadBlobs reads at once.
+const readAheadBytes = 32 << 20
+
+// inOrder is a blob store that reads many blobs in the order of their places on the disk.
+type inOrder interface {
+	ReadInOrder(ids []blob.ID, limit int64) [][]byte
+}
+
+// ReadBlobs is OpenBlobs for reading all of every blob, in the order of ids, such as for a
+// backup. A store of files on a disk reads them ahead, in the order of their places there: on a
+// disk that spins that is up to ten times as fast.
+func (s *Store) ReadBlobs(ids []blob.ID) *BlobBatch {
+	b := &BlobBatch{s: s, ids: ids}
+	if _, ok := s.blobs.(inOrder); ok {
+		b.ahead = ids
+	}
+	return b
+}
+
+// readAhead gives a blob that ReadBlobs read, or nil.
+func (b *BlobBatch) readAhead(id blob.ID) blob.File {
+	data, ok := b.read[id]
+	if !ok {
+		i := slices.Index(b.ahead, id)
+		if i < 0 {
+			return nil
+		}
+		b.ahead = b.ahead[i:]
+		got := b.s.blobs.(inOrder).ReadInOrder(b.ahead, readAheadBytes)
+		if b.read == nil {
+			b.read = map[blob.ID][]byte{}
+		}
+		clear(b.read)
+		for i, data := range got {
+			if data != nil {
+				b.read[b.ahead[i]] = data
+			}
+		}
+		b.ahead = b.ahead[len(got):]
+		if data, ok = b.read[id]; !ok {
+			return nil
+		}
+	}
+	delete(b.read, id)
+	return blob.Blob{ID: id, Data: data}.File()
+}
+
 // Open opens a blob, of the batch or not.
 func (b *BlobBatch) Open(ctx context.Context, id blob.ID) (blob.File, error) {
+	if b.ahead != nil || b.read != nil {
+		if f := b.readAhead(id); f != nil {
+			return f, nil
+		}
+	}
 	if b.ids != nil {
 		if batcher, ok := b.s.blobs.(blob.Batcher); ok && len(b.ids) > 1 {
 			batch, err := batcher.Batch(ctx, b.ids)

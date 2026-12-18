@@ -183,8 +183,12 @@ that is not in a segment yet is read from its file, and removing a message remov
 The worker moves the messages in the background, with the lowest priority for the disk: the
 accounts one after another, the messages of an account in the order they came in, as clients mostly
 read them. They go into segments of their own, of generation 1: the mail is old already, and these
-are never written in as active segments, so new mail does not wait for the move. Every 500
-messages or 64 MiB the segment is synced, the messages get their places in one transaction, and
+are never written in as active segments, so new mail does not wait for the move. It reads the
+files 64 MiB at a time in the order of their places on the disk (the first block that `FIEMAP`
+gives, or the inode), and writes them in the order they came in: on a disk that spins, reading a
+maildir in the order of its blocks took 16 s where the order the mail came in took 162 s. Backups,
+exports and `import:maildir` read files that way too. Every 500 messages or 64 MiB the segment is
+synced, the messages get their places in one transaction, and
 then their files go. After the accounts it goes through the 256 directories of `<data>/blobs` for
 what is left (uploads, mail being sent, files the database does not know), to an account that has
 it or to account 0. When nothing is left, `<data>/blobs` is removed and the server does not look

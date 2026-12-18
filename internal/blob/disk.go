@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/gsid-nl/misiv-server/internal/diskorder"
 )
 
 // Disk is a Store in a directory of a local disk: ab/abcd... for every blob, and tmp/ for
@@ -359,6 +361,22 @@ func (d *Disk) Open(_ context.Context, id ID) (File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// ReadInOrder reads the first blobs of ids that fit in limit bytes together, in the order of
+// their places on the disk, see diskorder.Read, and gives their bytes in the order of ids. A blob
+// without bytes there is not there, has lines that end in LF alone, or is too large: open it.
+func (d *Disk) ReadInOrder(ids []ID, limit int64) [][]byte {
+	names := make([]string, len(ids))
+	for i, id := range ids {
+		names[i] = d.path(id)
+	}
+	files := diskorder.Read(names, limit)
+	out := make([][]byte, len(files))
+	for i, f := range files {
+		out[i] = f.Data
+	}
+	return out
 }
 
 func (d *Disk) Delete(_ context.Context, id ID) error {
