@@ -114,7 +114,7 @@ With `MISIV_MAIL_STORE=maildir`, Misiv server replaces Postfix and Dovecot on th
 and the maildirs stay: every file in them is also the file of a message of Misiv server (a hard
 link, so nothing is on the disk twice), and the server keeps them as Dovecot does, a second or so
 behind. Dovecot can take over again later, and backups of the maildirs keep working. Moving the
-mail to segments can come later (see [docs/mailstore.md](mailstore.md)).
+mail to segments can come later, see the end of this section.
 
 What it needs:
 
@@ -148,3 +148,9 @@ maildir: remove it by hand.
 
 Back to Dovecot: stop Misiv server, give the maildirs back to the user of Dovecot (or let Dovecot
 run as `misiv-server`), and let it read them again with `doveadm force-resync -A '*'`.
+
+On to segments, once Misiv server is there to stay: stop it, set `MISIV_MAIL_STORE=segments` and
+remove `MISIV_MAILDIR`, and start it again. It reads every message from its file until it moved it,
+in the background (`misiv-server store:move` does it at once). The maildirs stay as they were but
+are not kept up to date any more: back to Dovecot is no longer possible then. Remove them when the
+log says that all mail is in segments.

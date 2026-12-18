@@ -58,6 +58,11 @@ type Store struct {
 	paths  sync.Map
 	// orphansAt is when Upkeep last looked for files without a segment.
 	orphansAt time.Time
+
+	// old is where the blobs were before, until Move moved them all, see move.go.
+	old    atomic.Pointer[blob.Disk]
+	moveMu sync.Mutex
+	moving moving
 }
 
 // active is the segment of an account that this server writes in.
@@ -478,6 +483,20 @@ func (s *Store) location(ctx context.Context, id blob.ID) (segmentID uint64, at 
 
 // Open opens a blob, or returns blob.ErrNotFound.
 func (s *Store) Open(ctx context.Context, id blob.ID) (blob.File, error) {
+	f, err := s.openSegment(ctx, id)
+	old := s.old.Load()
+	if old == nil || !errors.Is(err, blob.ErrNotFound) {
+		return f, err
+	}
+	if f, err := old.Open(ctx, id); !errors.Is(err, blob.ErrNotFound) {
+		return f, err
+	}
+	// Moved just now: its place is in the database before its file goes.
+	return s.openSegment(ctx, id)
+}
+
+// openSegment opens a blob that is in a segment.
+func (s *Store) openSegment(ctx context.Context, id blob.ID) (blob.File, error) {
 	segmentID, at, err := s.location(ctx, id)
 	if err != nil {
 		return nil, err
@@ -525,6 +544,11 @@ func (f file) Close() error { return errors.Join(f.File.Close(), f.seg.Close()) 
 // Delete removes a blob. Its record is dead from then on, and a large one gets a hole punched in it
 // at once.
 func (s *Store) Delete(ctx context.Context, id blob.ID) error {
+	if old := s.old.Load(); old != nil {
+		if err := old.Delete(ctx, id); err != nil {
+			return err
+		}
+	}
 	// Twice: a compaction can move the blob between reading its place and removing it.
 	for range 2 {
 		segmentID, at, removed, err := s.delete(ctx, id)
@@ -576,8 +600,34 @@ func (s *Store) delete(ctx context.Context, id blob.ID) (segmentID uint64, at se
 	return segmentID, at, true, tx.Commit()
 }
 
-// List gives the blobs whose ID starts with a byte.
+// List gives the blobs whose ID starts with a byte, also those that are not moved yet.
 func (s *Store) List(ctx context.Context, first byte) ([]blob.Ref, error) {
+	list, err := s.list(ctx, first)
+	old := s.old.Load()
+	if err != nil || old == nil {
+		return list, err
+	}
+	before, err := old.List(ctx, first)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Moved by another process, which removed the directory.
+		return list, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[blob.ID]bool, len(list))
+	for _, ref := range list {
+		known[ref.ID] = true
+	}
+	for _, ref := range before {
+		if !known[ref.ID] {
+			list = append(list, ref)
+		}
+	}
+	return list, nil
+}
+
+func (s *Store) list(ctx context.Context, first byte) ([]blob.Ref, error) {
 	from, to := blob.ID{first}, blob.ID{}
 	for i := range to {
 		to[i] = 0xff

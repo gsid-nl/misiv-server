@@ -62,6 +62,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/password"
+	"github.com/gsid-nl/misiv-server/internal/segstore"
 	"github.com/gsid-nl/misiv-server/internal/server"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -98,6 +99,8 @@ const usage = `misiv-server [--config FILE] COMMAND
   key:list                    show the names of the keys, and when they were used
   stats [DOMAIN]              show how much mail came in, was sent, delivered, refused or bounced, and how much
                               was spam: today, in the last 7 days and in the last 30, for all domains or for one
+  store:move                  with MISIV_MAIL_STORE=segments: move the mail that was kept as files before (files or
+                              maildir) into segments now. The server does this in the background as well
   import:accounts FILE        make the accounts in FILE, a passwd-file of Dovecot (ADDRESS:{SCHEME}HASH, and the
                               quota in userdb_quota_rule), with their passwords. Again: new hashes and quotas
   import:aliases FILE         make the aliases and forwards in FILE, a table of Postfix (ADDRESS TARGET, TARGET...)
@@ -147,7 +150,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
+		"stats": {0, 1}, "store:move": {0, 0}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -261,6 +264,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			domain = args[0]
 		}
 		return showStats(ctx, s.Store, domain, out)
+	case "store:move":
+		segments := s.Segments()
+		if segments == nil {
+			return errors.New("store:move is for MISIV_MAIL_STORE=segments: it moves the mail that was kept as files into segments")
+		}
+		return moveIntoSegments(ctx, segments, out)
 	case "import:maildir":
 		inPlace := args[0] == "--in-place"
 		if inPlace {
@@ -410,4 +419,24 @@ func readPassword(in io.Reader, out io.Writer) (string, error) {
 		return "", err
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// moveIntoSegments moves the mail that was kept as files into segments, as the worker does.
+func moveIntoSegments(ctx context.Context, segments *segstore.Store, out io.Writer) error {
+	if segments.Moved() {
+		fmt.Fprintln(out, "no mail is kept as files here")
+		return nil
+	}
+	start := time.Now()
+	for more := true; more; {
+		var err error
+		if more, err = segments.Move(ctx); err != nil {
+			return err
+		}
+	}
+	if !segments.Moved() {
+		return errors.New("not all mail is moved: another process is moving it now, or files are left that could not be moved (the log says which)")
+	}
+	fmt.Fprintf(out, "all mail is in segments now (%s)\n", time.Since(start).Round(time.Second))
+	return nil
 }

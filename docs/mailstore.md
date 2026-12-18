@@ -161,6 +161,31 @@ record, and whether each place in the database points to a record with that blob
 upkeep also removes files of segments that the database does not know and that are older than an
 hour, which a compaction or a new segment that stopped halfway leaves.
 
+### Moving there
+
+A server that kept a file per message (`MISIV_MAIL_STORE=files` or `maildir`) moves to segments
+when it starts again with `MISIV_MAIL_STORE=segments`. As long as `<data>/blobs` is there, a message
+that is not in a segment yet is read from its file, and removing a message removes its file too.
+
+The worker moves the messages in the background, with the lowest priority for the disk: the
+accounts one after another, the messages of an account in the order they came in, as clients mostly
+read them. They go into segments of their own, of generation 1: the mail is old already, and these
+are never written in as active segments, so new mail does not wait for the move. Every 500
+messages or 64 MiB the segment is synced, the messages get their places in one transaction, and
+then their files go. After the accounts it goes through the 256 directories of `<data>/blobs` for
+what is left (uploads, mail being sent, files the database does not know), to an account that has
+it or to account 0. When nothing is left, `<data>/blobs` is removed and the server does not look
+there any more. `misiv-server store:move` does the same in the foreground. One process moves at a
+time: it holds a `flock` on `<data>/blobs`.
+
+A file whose bytes are not what its name says (their SHA-256) is not moved, as a segment only has
+what its IDs stand for. It stays where it is and is read from there as before, the log says which,
+and `<data>/blobs` stays as well.
+
+From maildirs: the files in `<data>/blobs` are links to the files in the maildirs, so moving removes
+only the links. The maildirs stay as they were, are not kept up to date any more (`MISIV_MAILDIR`
+goes from the configuration), and can go once the log says that all mail is in segments.
+
 ## The queue log
 
 The queue folder writes a file per message now, and syncs it before the sender hears that the
@@ -253,8 +278,8 @@ segments can come later, when it suits.
   seen at once. Running `import:maildir --in-place` again finds what changed, as a second run of
   `import:maildir` does now. In place it only removes what `dovecot-uidlist` has and the folder
   not, as the server can be about to link a new message in.
-- **Later to segments:** a task in the background moves the messages of an account from its
-  maildir to segments (step 6), after which the maildir can go.
+- **Later to segments:** with `MISIV_MAIL_STORE=segments` the worker moves the messages to
+  segments, see "Moving there" above, after which the maildirs can go.
 
 mbox is not offered as a way to keep mail: every removed message means writing the rest of the
 file again, and other programs lock it in ways of their own. It is there to import and export.

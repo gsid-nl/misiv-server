@@ -61,9 +61,13 @@ type Options struct {
 	Spooler *blob.Spooler
 	// Maildirs keeps the maildirs with MISIV_MAIL_STORE=maildir, or is nil.
 	Maildirs *maildirsync.Sync
-	// Segments compacts and checks the segments with MISIV_MAIL_STORE=segments, or is nil.
-	Segments interface{ Upkeep(context.Context) error }
-	Log      *slog.Logger
+	// Segments compacts and checks the segments with MISIV_MAIL_STORE=segments, and moves the mail
+	// there that was kept as files before; or is nil.
+	Segments interface {
+		Upkeep(context.Context) error
+		Move(context.Context) (more bool, err error)
+	}
+	Log *slog.Logger
 }
 
 // Run works until the context is done. A job that fails or crashes is logged and tried again later:
@@ -136,6 +140,19 @@ func Run(ctx context.Context, o Options) error {
 		jobs.Go(func() error {
 			repeat(ctx, upkeepPause, 15*time.Minute, func() error { return o.Segments.Upkeep(ctx) }, func(err error) {
 				log.Error("compacting or checking the segments failed", "error", err)
+			})
+			return nil
+		})
+		jobs.Go(func() error {
+			// Until the mail that was kept as files is all moved; then it does nothing.
+			repeat(ctx, time.Hour, 15*time.Minute, func() error {
+				for {
+					if more, err := o.Segments.Move(ctx); err != nil || !more {
+						return err
+					}
+				}
+			}, func(err error) {
+				log.Error("moving mail from files into segments failed", "error", err)
 			})
 			return nil
 		})

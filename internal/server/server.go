@@ -510,6 +510,16 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 			database.Close()
 			return nil, err
 		}
+		// The mail of before, as files: read from there until the worker moved it.
+		if info, err := os.Stat(filepath.Join(c.DataDir, "blobs")); err == nil && info.IsDir() {
+			old, err := blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
+			if err != nil {
+				segments.Close()
+				database.Close()
+				return nil, err
+			}
+			segments.SetOld(old)
+		}
 		blobs = segments
 		closeAll = func() error { return errors.Join(segments.Close(), database.Close()) }
 	}
@@ -524,8 +534,14 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	}, nil
 }
 
+// Segments is the store of the messages with MISIV_MAIL_STORE=segments, or nil.
+func (s *Server) Segments() *segstore.Store { return s.segments }
+
 // upkeep is what the worker keeps up besides the database: the segments, or nothing.
-func (s *Server) upkeep() interface{ Upkeep(context.Context) error } {
+func (s *Server) upkeep() interface {
+	Upkeep(context.Context) error
+	Move(context.Context) (bool, error)
+} {
 	if s.segments == nil {
 		return nil
 	}

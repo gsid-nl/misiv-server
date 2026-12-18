@@ -70,6 +70,30 @@ func (d *Disk) tmp() string { return filepath.Join(d.dir, "tmp") }
 // Dir is the directory of the store.
 func (d *Disk) Dir() string { return d.dir }
 
+// RemoveIfEmpty removes the directory of the store when no blob is left in it: one that does not
+// stay in use after its blobs moved elsewhere. Files in tmp/ are of Puts that never finished.
+func (d *Disk) RemoveIfEmpty() error {
+	entries, err := os.ReadDir(d.dir)
+	if err != nil {
+		return err
+	}
+	if tmp, err := os.ReadDir(d.tmp()); err == nil {
+		for _, entry := range tmp {
+			os.Remove(filepath.Join(d.tmp(), entry.Name()))
+		}
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			return fmt.Errorf("%s: %w", filepath.Join(d.dir, entry.Name()), fs.ErrExist)
+		}
+		// Fails for a directory with a blob in it.
+		if err := unix.Rmdir(filepath.Join(d.dir, entry.Name())); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Join(d.dir, entry.Name()), err)
+		}
+	}
+	return unix.Rmdir(d.dir)
+}
+
 func (d *Disk) path(id ID) string {
 	name := id.String()
 	return filepath.Join(d.dir, name[:2], name)
