@@ -29,8 +29,8 @@ administrator or a control panel needs to do.
   for it when the server that takes a message also delivers.
 - **Forwarding** to other servers that survives their checks: SRS for the envelope sender and
   ARC for the results of SPF, DKIM and DMARC.
-- **Spam and security:** SPF, DKIM, DMARC, ARC, blocklists and a per-user Bayes filter built in, plus
-  a filter hook for external filters. The server accepts a message (250) only once it is in the
+- **Spam and security:** SPF, DKIM, DMARC, ARC, blocklists, a per-user Bayes filter and a check of
+  attachments that can harm a computer built in, plus a filter hook for external filters and ClamAV. The server accepts a message (250) only once it is in the
   queue folder on the disk.
 - **A queue folder** for everything that comes in or is sent, over SMTP or JMAP: the message with
   its envelope, in one file that is synced once. The role `queue` takes it into the database, and
@@ -114,6 +114,8 @@ go run ./cmd/misiv-server serve
 | `MISIV_JUNK_BLOCKLISTS` | | the same, but the mail is accepted and goes to Junk |
 | `MISIV_DOMAIN_BLOCKLISTS` | | blocklists with domains, such as `dbl.spamhaus.org` and `multi.surbl.org`: mail from a domain on one of them, or with a link to it, goes to Junk |
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
+| `MISIV_ATTACHMENTS` | `refuse` | what happens to mail with an attachment that can harm a computer: `refuse`, `junk` or `accept` |
+| `MISIV_CLAMD` | | ClamAV, which looks at every message for a virus: the socket of clamd, such as `/run/clamav/clamd.ctl`, or `127.0.0.1:3310` |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
 | `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `managesieve`, `admin`, `queue`, `delivery`, `worker`). The services of the package set it themselves. `queue` must run on every machine that runs `smtp-in`, `submission`, `jmap` or `worker`: they share the queue folder in `MISIV_DATA_DIR` |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
@@ -263,6 +265,15 @@ always refused.
 
 Spam is not forwarded to other servers, because they would blame this one for it. Who keeps a copy
 finds it in Junk, and for an address that only forwards it is refused.
+
+Most malware by mail is an attachment that runs as a program when somebody opens it, and that takes
+no virus scanner to see. Mail is refused with a program or a script (the file types that Gmail
+refuses, such as `.exe`, `.js`, `.iso` and `.lnk`, also when it has another name, is packed with
+gzip or is in a zip), or with an Office file with macros. A zip with a password goes to Junk, as
+nothing can look into it. `MISIV_ATTACHMENTS` can make the first go to Junk too. ClamAV can look at
+every message as well: it is a process of its own that takes over a gigabyte of memory, so it is
+only asked when `MISIV_CLAMD` says where it is. Messages over 25 MB, and all mail while it does not
+answer, come in without it.
 
 An address can send its mail on to others, here or at another server, with or without a copy in
 its own mailbox. An address that nobody has here can do that too:

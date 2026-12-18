@@ -52,6 +52,10 @@ const (
 	// that came in without it, because it did not answer.
 	InScanned      = "in.scanned"
 	InFilterFailed = "in.filter_failed"
+	// InVirusScanned are the messages that ClamAV looked at, and InVirusFailed those that came in
+	// without it, because it did not answer or the message was too large.
+	InVirusScanned = "in.virus_scanned"
+	InVirusFailed  = "in.virus_failed"
 	// InForwarded are the copies that went on to another server.
 	InForwarded = "in.forwarded"
 	// InSPF, InDKIM, InDMARC and InARC count the result of each message after it, such as

@@ -317,14 +317,15 @@ domain of the sender, or of the address that forwards it.
 | `in.connections` | connections of other servers on port 25 |
 | `in.messages`, `in.recipients`, `in.bytes` | messages that came in, their recipients and their size |
 | `in.encrypted` | messages that came over TLS |
-| `in.refused`, `in.refused.REASON` | messages that were refused: `dmarc`, `spam`, `loop`, `malformed`, `size`, `full` or `other` |
+| `in.refused`, `in.refused.REASON` | messages that were refused: `dmarc`, `spam`, `attachment` (one that can harm a computer), `virus`, `loop`, `malformed`, `size`, `full` or `other` |
 | `in.deferred`, `in.deferred.REASON` | messages that the sender has to try again later: `dmarc`, `spam`, `error` or `other` |
 | `in.broke_off` | messages of which the connection broke off before the end |
 | `in.recipient_refused`, `in.recipient_refused.REASON` | recipients that were refused: `unknown`, `relay` (not a domain here), `full`, `closed` (not `receiving`), `loop`, `blocklist`, `blocked` (by [a spam policy](#spam-policies)), `temporary` or `other` |
-| `in.spam`, `in.spam.REASON` | messages that went to Junk for everybody, and why: `dmarc`, `blocklist` or `filter` |
+| `in.spam`, `in.spam.REASON` | messages that went to Junk for everybody, and why: `dmarc`, `blocklist`, `filter` or `attachment` (a zip with a password) |
 | `in.ham` | messages that did not |
 | `in.own_spam` | recipients whose own filter put a message in Junk |
 | `in.scanned`, `in.filter_failed` | messages that the other spam filter looked at, and that came in without it because it did not answer |
+| `in.virus_scanned`, `in.virus_failed` | messages that ClamAV looked at, and that came in without it because it did not answer or they were over 25 MB |
 | `in.forwarded` | copies that went on to another server |
 | `in.spf.RESULT`, `in.dkim.RESULT`, `in.dmarc.RESULT`, `in.arc.RESULT` | what the checks said: `pass`, `fail`, `none` and so on. For DKIM it is `pass` when one signature passes |
 | `out.messages`, `out.recipients`, `out.bytes` | messages that accounts sent, in any way, their recipients and their size |

@@ -75,11 +75,14 @@ type session struct {
 	spam bool
 	// allowed: a recipient takes everything from the author, so it is not refused as spam.
 	allowed bool
+	// refusedFor is why the message is refused when it can harm a computer, for the statistics:
+	// virus or attachment.
+	refusedFor string
 }
 
 func (s *session) Reset() {
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
-	s.junk, s.verdict, s.junkHere, s.spam, s.allowed = nil, "", nil, false, false
+	s.junk, s.verdict, s.junkHere, s.spam, s.allowed, s.refusedFor = nil, "", nil, false, false, ""
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -242,6 +245,8 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 // reasonOf gives why a message is refused, for the statistics.
 func (s *session) reasonOf(answer *smtpserver.Answer) string {
 	switch {
+	case s.refusedFor != "":
+		return s.refusedFor
 	case s.spam || answer == errSpamForward:
 		return "spam"
 	case answer == errDMARC || answer == errDMARCLater:
@@ -355,6 +360,9 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 		return &result, size, errDMARC
 	case mailauth.Defer:
 		return &result, size, errDMARCLater
+	}
+	if err := s.checkHarm(ctx, id, incoming); err != nil {
+		return &result, size, err
 	}
 	if result.FromAuthor() {
 		// One that cannot be read is nobody that somebody wrote to.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
+	"github.com/gsid-nl/misiv-server/internal/clamd"
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
@@ -54,7 +55,12 @@ type Options struct {
 	DomainsListed func(context.Context, []string) []blocklist.Listing
 	// Filter is another program that looks at every message, or nil. Then DNS is needed as well.
 	Filter *filter.Client
-	DNS    mailauth.Resolver
+	// Attachments is what happens to a message with an attachment that can harm a computer:
+	// MalwareRefuse (also when it is empty), MalwareJunk or MalwareAccept.
+	Attachments string
+	// Clamd is ClamAV, which looks at every message for a virus, or nil.
+	Clamd *clamd.Client
+	DNS   mailauth.Resolver
 	// Outbox takes what addresses here forward to other servers. It is nil on a server that
 	// does not send mail.
 	Outbox *outbox.Outbox

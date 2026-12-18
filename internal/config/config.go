@@ -115,6 +115,12 @@ type Config struct {
 	Blocklists, JunkBlocklists, DomainBlocklists []string
 	// FilterURL is another spam filter, which speaks the protocol of rspamd. Empty is none.
 	FilterURL, FilterPassword string
+	// Attachments is what happens to mail with an attachment that can harm a computer: refuse,
+	// junk or accept.
+	Attachments string
+	// Clamd is the socket or the host:port of ClamAV, which looks at mail for viruses. Empty is
+	// none.
+	Clamd string
 	// MaxMessageBytes is the size of the largest message that is accepted.
 	MaxMessageBytes int64
 	// TrustedARCSealers are domains whose servers are believed when they forward a message
@@ -176,6 +182,8 @@ const (
 	domainBlocklists       = "MISIV_DOMAIN_BLOCKLISTS"
 	filterURL              = "MISIV_FILTER_URL"
 	filterPassword         = "MISIV_FILTER_PASSWORD"
+	attachments            = "MISIV_ATTACHMENTS"
+	clamdAddr              = "MISIV_CLAMD"
 	roles                  = "MISIV_ROLES"
 	logLevel               = "MISIV_LOG_LEVEL"
 )
@@ -229,6 +237,8 @@ var defaults = map[string]string{
 	junkBlocklists:         "",
 	filterURL:              "",
 	filterPassword:         "",
+	attachments:            "refuse",
+	clamdAddr:              "",
 	roles:                  "all",
 	logLevel:               "info",
 }
@@ -325,6 +335,8 @@ func parse(values map[string]string) (Config, error) {
 		Relay:               values[relay],
 		FilterURL:           values[filterURL],
 		FilterPassword:      values[filterPassword],
+		Attachments:         values[attachments],
+		Clamd:               values[clamdAddr],
 
 		TLSCertificate: values[tlsCertificate],
 		TLSKey:         values[tlsKey],
@@ -400,6 +412,8 @@ func parse(values map[string]string) (Config, error) {
 	switch {
 	case values[queueLog] != "on" && values[queueLog] != "off":
 		return c, fmt.Errorf("%s: %q is not on or off", queueLog, values[queueLog])
+	case c.Attachments != "refuse" && c.Attachments != "junk" && c.Attachments != "accept":
+		return c, fmt.Errorf("%s: %q is not refuse, junk or accept", attachments, c.Attachments)
 	case c.MailStore != "files" && c.MailStore != "segments" && c.MailStore != "maildir":
 		return c, fmt.Errorf("%s: %q is not files, segments or maildir", mailStore, c.MailStore)
 	case c.S3Endpoint != "" && (c.S3AccessKey == "" || c.S3SecretKey == ""):

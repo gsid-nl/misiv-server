@@ -29,6 +29,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/clamd"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/delivery"
@@ -186,6 +187,12 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	var err error
 	if options.Filter, err = s.filter(); err != nil {
 		return nil, err
+	}
+	options.Attachments = s.config.Attachments
+	if s.config.Clamd != "" {
+		if options.Clamd, err = clamd.New(s.config.Clamd); err != nil {
+			return nil, fmt.Errorf("MISIV_CLAMD: %w", err)
+		}
 	}
 	if options.TLS, err = s.encryption(); err != nil {
 		return nil, err
