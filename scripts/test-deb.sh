@@ -144,7 +144,7 @@ python3 mail.py second
 step "the files of a certificate"
 certificate mail.example.com
 RENEWED_LINEAGE=$PWD /usr/share/misiv-server/certbot-hook
-sed -i 's|^MISIV_ACME=|#&|; s|^#\(MISIV_TLS_\)|\1|' /etc/misiv-server/misiv-server.conf
+sed -i 's|^MISIV_ACME=|#&|; s|^#\(MISIV_TLS_CERTIFICATE=\)|\1|; s|^#\(MISIV_TLS_KEY=\)|\1|' /etc/misiv-server/misiv-server.conf
 systemctl restart misiv-server
 [ "$(issuer 993)" = mail.example.com ]
 
