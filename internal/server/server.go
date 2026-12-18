@@ -72,6 +72,8 @@ type Server struct {
 	auth func() *auth.Authenticator
 	// issuer is nil on a server that does not get its certificate by itself.
 	issuer *certs.Issuer
+	// certificates has those of other names, or is nil.
+	certificates *certs.Dir
 	// pushKey is what this installation signs push messages with.
 	pushKey *webpush.Key
 	// queue and outbox are nil on a server that does not send mail.
@@ -118,18 +120,30 @@ const watchOthers = 5 * time.Second
 
 var (
 	errHostname = errors.New("MISIV_HOSTNAME is not set: it is the name of this server in the MX records")
-	errNoTLS    = errors.New("MISIV_ACME and MISIV_TLS_CERTIFICATE are not set, and passwords are not read without encryption")
+	errNoTLS    = errors.New("MISIV_ACME, MISIV_TLS_CERTIFICATE and MISIV_TLS_DIR are not set, and passwords are not read without encryption")
 )
 
 // encryption gives the configuration of TLS, or nil when there is no certificate.
 func (s *Server) encryption() (*tls.Config, error) {
-	if s.issuer != nil {
-		return s.issuer.Config(), nil
+	var c *tls.Config
+	switch {
+	case s.issuer != nil:
+		c = s.issuer.Config()
+	case s.config.TLSCertificate != "":
+		var err error
+		if c, err = certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log); err != nil {
+			return nil, err
+		}
 	}
-	if s.config.TLSCertificate == "" {
-		return nil, nil
+	return s.withOthers(c), nil
+}
+
+// withOthers adds the certificates of MISIV_TLS_DIR, for clients that ask for one of their names.
+func (s *Server) withOthers(c *tls.Config) *tls.Config {
+	if s.certificates == nil {
+		return c
 	}
-	return certs.Load(s.config.TLSCertificate, s.config.TLSKey, s.log)
+	return certs.WithDir(c, s.certificates, s.config.Hostname)
 }
 
 // acmeCache keeps in the database what comes from ACME, for all servers that use it.
@@ -177,7 +191,7 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 		return nil, err
 	}
 	if options.TLS == nil {
-		s.log.Warn("MISIV_ACME and MISIV_TLS_CERTIFICATE are not set: mail comes in without encryption")
+		s.log.Warn("MISIV_ACME, MISIV_TLS_CERTIFICATE and MISIV_TLS_DIR are not set: mail comes in without encryption")
 	}
 	listener, err := net.Listen("tcp", s.config.SMTPListen)
 	if err != nil {
@@ -424,7 +438,7 @@ func startJMAP(s *Server) (func(context.Context) error, error) {
 		if encryption == nil {
 			return nil, errors.Join(errors.New("MISIV_ACME needs MISIV_JMAP_LISTEN on port 443 for everybody, because the authority looks there: use MISIV_TLS_CERTIFICATE behind a reverse proxy"), listener.Close())
 		}
-		encryption = s.issuer.HTTPSConfig()
+		encryption = s.withOthers(s.issuer.HTTPSConfig())
 		if err := s.certifyKeyDirectories(); err != nil {
 			return nil, errors.Join(err, listener.Close())
 		}
@@ -596,6 +610,16 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	}
 	if c.ACME != "" && slices.ContainsFunc(selected, func(r role) bool { return r.listens }) {
 		s.issuer = certs.NewIssuer(c.Hostname, c.ACME, acmeCache{s.Store}, log)
+	}
+	if c.TLSDir != "" && slices.ContainsFunc(selected, func(r role) bool { return r.listens }) {
+		if s.certificates, err = certs.LoadDir(c.TLSDir, log); err != nil {
+			return fmt.Errorf("MISIV_TLS_DIR: %w", err)
+		}
+		// A mail server that asks for no name, or another, gets the one of this server.
+		if s.issuer == nil && c.TLSCertificate == "" && !s.certificates.Covers(c.Hostname) {
+			return fmt.Errorf("MISIV_TLS_DIR has no certificate for %s (MISIV_HOSTNAME), which clients get that ask for no name or another: add one, or set MISIV_TLS_CERTIFICATE or MISIV_ACME", c.Hostname)
+		}
+		log.Info("certificates for other names", "dir", c.TLSDir, "names", len(s.certificates.Names()))
 	}
 	if c.LessorMQURL != "" {
 		if c.Hostname == "" {

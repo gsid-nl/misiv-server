@@ -103,6 +103,10 @@ type Config struct {
 	// TLSCertificate and TLSKey are files in PEM; empty is a server without TLS, unless ACME is
 	// set.
 	TLSCertificate, TLSKey string
+	// TLSDir is a directory with a folder for each certificate of other names, with
+	// fullchain.pem and privkey.pem: a client gets the one for the name it asks for. Empty is
+	// none.
+	TLSDir string
 	// ACME is the directory of an authority that the server gets its certificate from by itself.
 	// Empty is none.
 	ACME string
@@ -163,6 +167,7 @@ const (
 	adminListen            = "MISIV_ADMIN_LISTEN"
 	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
 	tlsKey                 = "MISIV_TLS_KEY"
+	tlsDir                 = "MISIV_TLS_DIR"
 	acme                   = "MISIV_ACME"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
 	trustedARCSealers      = "MISIV_TRUSTED_ARC_SEALERS"
@@ -215,6 +220,7 @@ var defaults = map[string]string{
 	adminListen:            "127.0.0.1:8091",
 	tlsCertificate:         "",
 	tlsKey:                 "",
+	tlsDir:                 "",
 	acme:                   "",
 	maxMessageMB:           "50",
 	trustedARCSealers:      "",
@@ -322,6 +328,7 @@ func parse(values map[string]string) (Config, error) {
 
 		TLSCertificate: values[tlsCertificate],
 		TLSKey:         values[tlsKey],
+		TLSDir:         values[tlsDir],
 	}
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("%s is not set", databaseURL)

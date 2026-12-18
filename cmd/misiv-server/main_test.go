@@ -108,6 +108,8 @@ func TestServer(t *testing.T) {
 		{string(openpgpKey), []string{"openpgp:add", "ada@example.com"}, ""},
 		{"", []string{"openpgp:remove", "ada@example.com"}, ""},
 		{"", []string{"openpgp:remove", "ada@example.com"}, "not found"},
+		{"", []string{"spam:learn", "ada@example.com"}, ""},
+		{"", []string{"spam:learn", "eve@example.com"}, "not found"},
 		{string(openpgpKey), []string{"openpgp:add", "Ada@example.com"}, ""},
 		{"", []string{"domain:catch-all", "example.com", "info@example.com"}, ""},
 		{"", []string{"domain:catch-all", "example.com", "eve@example.com"}, "not found"},
