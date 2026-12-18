@@ -220,6 +220,20 @@ func TestParameters(t *testing.T) {
 	}
 }
 
+// A server without 8BITMIME gets 8-bit text in quoted-printable.
+func TestSevenBit(t *testing.T) {
+	s := with("EHLO", "250-mx.example.org\n250 SIZE 1000")
+	c := s.connect(t)
+	m := mail("Subject: x\r\n\r\nCaf\xc3\xa9\r\n")
+	m.EightBit = true
+	if _, err := c.Send(m, recipients("a@example.org")); err != nil {
+		t.Fatal(err)
+	}
+	if s.got[1] != "MAIL FROM:<ada@example.com> SIZE=89" || !strings.Contains(s.content.String(), "Caf=C3=A9") {
+		t.Errorf("%q: %q", s.got, s.content.String())
+	}
+}
+
 // Dots at the start of a line must arrive as they are, however the content is read.
 func TestDots(t *testing.T) {
 	for _, body := range []string{".", "..\r\n.\r\n", "a\r\n.b\r\n..\r\n", ".\r\n.\r\n.\r\n", "a.\r\nb", "", "\r\n.", strings.Repeat("\r\n.", 50_000)} {

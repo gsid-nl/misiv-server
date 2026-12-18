@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/message"
 )
 
 // The times RFC 5321 (4.5.3.2) says to wait at least, or longer.
@@ -276,6 +278,12 @@ func (c *Client) send(m Message, recipients []Recipient) (_ []Reply, sent bool, 
 	if _, ok := c.Extension("SMTPUTF8"); m.UTF8 && !ok {
 		return all(Reply{553, "5.6.7", "The server does not take characters outside ASCII in an address or a header"})
 	}
+	if _, ok := c.Extension("8BITMIME"); m.EightBit && !ok {
+		var err error
+		if m, err = sevenBit(m); err != nil {
+			return replies, false, err
+		}
+	}
 	if limit, _ := strconv.ParseInt(c.extensions["SIZE"], 10, 64); limit > 0 && m.Size > limit {
 		return all(Reply{552, "5.3.4", fmt.Sprintf("The message has %d bytes, and the server takes at most %d", m.Size, limit)})
 	}
@@ -376,6 +384,24 @@ func (c *Client) send(m Message, recipients []Recipient) (_ []Reply, sent bool, 
 // nonsense makes a temporary error of an answer that says yes to something else.
 func nonsense(r Reply) Reply {
 	return Reply{451, "4.5.0", "The server gave an answer that makes no sense: " + r.String()}
+}
+
+// sevenBit gives a message with 8-bit text in a form for a server that only takes 7-bit. There are
+// hardly any left, so it is read at once.
+func sevenBit(m Message) (Message, error) {
+	r, err := m.Open()
+	if err != nil {
+		return m, err
+	}
+	data, err := io.ReadAll(r)
+	r.Close()
+	if err != nil {
+		return m, err
+	}
+	data = message.SevenBit(data)
+	m.Open = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
+	m.Size, m.EightBit = int64(len(data)), false
+	return m, nil
 }
 
 func (c *Client) mail(m Message) string {
