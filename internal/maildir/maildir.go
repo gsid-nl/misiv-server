@@ -138,26 +138,8 @@ var uidFiles = []string{"dovecot-uidlist", "courierimapuiddb"}
 
 // readUIDHeader reads the UIDVALIDITY and the next UID of a folder.
 func readUIDHeader(dir string) (uidvalidity, uidnext uint32, err error) {
-	for _, name := range uidFiles {
-		f, err := os.Open(filepath.Join(dir, name))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return 0, 0, err
-		}
-		defer f.Close()
-		header, err := bufio.NewReader(f).ReadString('\n')
-		if err != nil && header == "" {
-			return 0, 0, fmt.Errorf("%s: %w", name, err)
-		}
-		uidvalidity, uidnext, ok := parseUIDHeader(strings.TrimSpace(header))
-		if !ok {
-			return 0, 0, fmt.Errorf("%s: a first line that is not known: %q", name, header)
-		}
-		return uidvalidity, uidnext, nil
-	}
-	return 0, 0, nil
+	list, err := ReadUIDList(dir)
+	return list.UIDValidity, list.UIDNext, err
 }
 
 // parseUIDHeader reads "3 V1700000000 N42 G..." of version 3, and "1 1700000000 42" of
