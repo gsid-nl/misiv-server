@@ -252,7 +252,7 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 	case e.Kind == queuedir.Out && e.Out != nil:
 		o := *e.Out
 		o.Content = content
-		if _, due, err = w.Store.AddOutgoingQueued(ctx, o); errors.Is(err, store.ErrExists) {
+		if _, due, err = w.Store.AddOutgoingQueued(ctx, o, isBlob); errors.Is(err, store.ErrExists) {
 			// It was taken in before the server stopped.
 			err = nil
 		}

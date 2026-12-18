@@ -78,6 +78,9 @@ func (d *Dir) failLog(n logName, failure []byte) error {
 		return err
 	}
 	name := inName()
+	if e.Kind == Out && e.Out != nil {
+		name = OutName(e.Out.ID)
+	}
 	f, err := os.OpenFile(d.failedDir.path, unix.O_TMPFILE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err

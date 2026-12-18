@@ -47,7 +47,8 @@ type Envelope struct {
 	Kind string
 	// Ref is the hash and size of the message; empty for one to send that is a blob already.
 	Ref blob.Ref
-	// For In, what Store.Deliver takes, with what the filters said.
+	// For In, what Store.Deliver takes, with what the filters said. Received is also when a
+	// message to send came in the log.
 	Route    *store.Route        `json:",omitempty"`
 	Role     string              `json:",omitempty"`
 	Received time.Time           `json:",omitzero"`
@@ -136,8 +137,8 @@ func Open(path string) (*Dir, error) {
 	return d, nil
 }
 
-// WriteLog says whether Put writes the messages that come in in the log (the default), or each in
-// a file of its own. What is in the log is read either way.
+// WriteLog says whether Put writes the messages that come in or are sent in the log (the default),
+// or each in a file of its own. What is in the log is read either way.
 func (d *Dir) WriteLog(on bool) { d.putLog = on }
 
 // Path gives the path of a queue file.
@@ -180,8 +181,8 @@ func (d *Dir) Exists(name string) bool {
 func OutName(id uint64) string { return fmt.Sprintf("out-%d", id) }
 
 // Put writes a message with its envelope, and returns its name when both are safe on the disk.
-// content is nil for one to send that is a blob already. The file of a large spool gets a name in
-// the folder; a smaller one is written once.
+// content is nil for one to send that is a blob already. One that is not large goes in the log;
+// the file of a large spool gets a name in the folder, and a smaller one is written once.
 func (d *Dir) Put(e Envelope, content *blob.Spool) (name string, err error) {
 	name = inName()
 	if e.Kind == Out {
@@ -195,11 +196,16 @@ func (d *Dir) Put(e Envelope, content *blob.Spool) (name string, err error) {
 			return "", err
 		}
 	}
+	inLog := d.putLog && (e.Kind == In && content != nil || e.Kind == Out) && e.Ref.Size <= logMax
+	if inLog && e.Received.IsZero() {
+		// When it came in the folder, see Made: a file has its time of its own.
+		e.Received = time.Now().UTC()
+	}
 	data, err := json.Marshal(e)
 	if err != nil {
 		return "", err
 	}
-	if d.putLog && e.Kind == In && content != nil && e.Ref.Size <= logMax {
+	if inLog {
 		return d.log.put(data, content, e.Ref.Size)
 	}
 	if len(data) > inAttribute {
@@ -339,6 +345,9 @@ func (d *Dir) Waiting(id uint64) (Envelope, bool) {
 			f.Close()
 			return e, true
 		}
+	}
+	if d.log != nil {
+		return d.log.out(id)
 	}
 	return Envelope{}, false
 }

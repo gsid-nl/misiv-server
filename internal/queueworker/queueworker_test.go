@@ -6,6 +6,7 @@ package queueworker
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -402,5 +403,46 @@ func TestRunLog(t *testing.T) {
 	}
 	if got := f.inbox(); len(got) != 21 {
 		t.Errorf("the inbox has %d: %v", len(got), got)
+	}
+}
+
+// A message to send goes through the log, and its bytes into the blob store.
+func TestSendThroughLog(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	w := New(Options{Dir: f.dir, Store: f.store, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	go func() { stopped <- w.Run(ctx) }()
+	id, err := f.store.OutgoingID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "Subject: out\r\n\r\nthrough the log\r\n"
+	out := store.NewOutgoing{ID: id, Account: f.ada, Recipients: []store.NewRecipient{{Address: address.Address{Local: "bob", Domain: "example.org"}}}}
+	out.Content = f.spool(text)
+	name, err := f.dir.Put(queuedir.Envelope{Kind: queuedir.Out, Out: &out}, out.Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !queuedir.InLog(name) {
+		t.Fatalf("not in the log: %s", name)
+	}
+	f.empty()
+	cancel()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	// The blob first: adding the message again writes its bytes.
+	b, err := f.store.OpenKnownBlob(t.Context(), blob.ID(sha256.Sum256([]byte(text))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(b)
+	b.Close()
+	if err != nil || string(got) != text {
+		t.Errorf("the blob has %q, %v", got, err)
+	}
+	if _, _, err := f.store.AddOutgoingQueued(t.Context(), out, false); !errors.Is(err, store.ErrExists) {
+		t.Errorf("not taken in: %v", err)
 	}
 }

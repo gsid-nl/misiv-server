@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
@@ -303,5 +304,63 @@ func TestLogWatch(t *testing.T) {
 	_, data := f.read(after)
 	if !bytes.Equal(data, []byte("Subject: after\r\n\r\nhello\r\n")) {
 		t.Errorf("read %q", data)
+	}
+}
+
+// A message to send goes in the log too, and is found by its ID until it is taken in.
+func TestLogOut(t *testing.T) {
+	f := newLogFixture(t)
+	ref, _ := f.spool([]byte("sent before")).Ref()
+	before, err := f.Put(Envelope{Kind: Out, Out: &store.NewOutgoing{ID: 7, Account: 3, Blob: ref, Offset: 2}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "Subject: out\r\n\r\nbye\r\n"
+	name, err := f.Put(Envelope{Kind: Out, Out: &store.NewOutgoing{ID: 8, Account: 3}}, f.spool([]byte(text)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !InLog(before) || !InLog(name) {
+		t.Fatalf("not in the log: %s and %s", before, name)
+	}
+	if e, data := f.read(before); e.Kind != Out || e.Out.Blob != ref || e.Out.Offset != 2 || e.Ref != (blob.Ref{}) || len(data) != 0 || e.Received.IsZero() {
+		t.Errorf("a blob already: %+v and %q", e, data)
+	}
+	if e, data := f.read(name); e.Out.ID != 8 || e.Ref.Size != int64(len(text)) || string(data) != text {
+		t.Errorf("with its message: %+v and %q", e, data)
+	}
+	// Also for another process.
+	other, err := Open(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Close() })
+	for _, d := range []*Dir{f.Dir, other} {
+		for _, id := range []uint64{7, 8} {
+			if e, ok := d.Waiting(id); !ok || e.Out.ID != id {
+				t.Errorf("%d not waiting: %+v", id, e)
+			}
+		}
+		if _, ok := d.Waiting(9); ok {
+			t.Error("9 is waiting")
+		}
+	}
+	f.found()
+	if err := f.Remove(before); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.Waiting(7); ok {
+		t.Error("7 is still waiting")
+	}
+	// One that fails is a file with the name of a message to send.
+	if err := f.Fail(name, "no good"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := f.Failed()
+	if err != nil || len(list) != 1 || list[0].Name != OutName(8) {
+		t.Fatalf("failed %+v, %v", list, err)
+	}
+	if _, ok := f.Waiting(8); ok {
+		t.Error("8 is still waiting")
 	}
 }

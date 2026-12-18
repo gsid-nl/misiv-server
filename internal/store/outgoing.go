@@ -104,24 +104,23 @@ type Due struct {
 // safe and will be sent or bounced. The deliveries it gives are for the queue; one that
 // does not get there is found by LostDeliveries.
 func (s *Store) AddOutgoing(ctx context.Context, o NewOutgoing) (id uint64, due []Due, err error) {
-	return s.addOutgoingFrom(ctx, o, false)
+	return s.addOutgoingFrom(ctx, o, false, false)
 }
 
-// AddOutgoingQueued is AddOutgoing for a message from the queue folder, whose file is a blob
-// already when the blob store adopts it: see Adopt. It returns ErrExists when it was added before.
-func (s *Store) AddOutgoingQueued(ctx context.Context, o NewOutgoing) (id uint64, due []Due, err error) {
-	return s.addOutgoingFrom(ctx, o, true)
+// AddOutgoingQueued is AddOutgoing for a message from the queue folder; adopted: its file is a
+// blob already, see Adopt. It returns ErrExists when it was added before.
+func (s *Store) AddOutgoingQueued(ctx context.Context, o NewOutgoing, adopted bool) (id uint64, due []Due, err error) {
+	return s.addOutgoingFrom(ctx, o, true, adopted)
 }
 
-func (s *Store) addOutgoingFrom(ctx context.Context, o NewOutgoing, queued bool) (id uint64, due []Due, err error) {
+func (s *Store) addOutgoingFrom(ctx context.Context, o NewOutgoing, queued, adopted bool) (id uint64, due []Due, err error) {
 	incoming, err := s.outgoingBlob(ctx, o)
 	if err != nil {
 		return 0, nil, err
 	}
 	incoming.early = !queued
 	if queued {
-		// Messages to send are files of their own in the queue folder, never in its log.
-		if err := s.placeQueued(blob.ForAccount(ctx, o.Account), incoming, s.adopts()); err != nil {
+		if err := s.placeQueued(blob.ForAccount(ctx, o.Account), incoming, adopted); err != nil {
 			return 0, nil, err
 		}
 	}

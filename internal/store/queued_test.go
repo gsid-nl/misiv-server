@@ -41,7 +41,7 @@ func TestOutgoingID(t *testing.T) {
 	if got, due, err := f.AddOutgoing(f.ctx, o); err != nil || got != id || len(due) != 1 {
 		t.Fatalf("got %d and %v, %v", got, due, err)
 	}
-	if _, _, err := f.AddOutgoingQueued(f.ctx, o); !errors.Is(err, ErrExists) {
+	if _, _, err := f.AddOutgoingQueued(f.ctx, o, false); !errors.Is(err, ErrExists) {
 		t.Errorf("a second time: %v", err)
 	}
 	// Without one it gets the next.
@@ -122,7 +122,7 @@ func TestQueued(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, due, err := f.AddOutgoingQueued(f.ctx, NewOutgoing{ID: id, Content: f.spool(text), Recipients: to("a@example.org")}); err != nil || got != id || len(due) != 1 {
+	if got, due, err := f.AddOutgoingQueued(f.ctx, NewOutgoing{ID: id, Content: f.spool(text), Recipients: to("a@example.org")}, f.adopts()); err != nil || got != id || len(due) != 1 {
 		t.Fatalf("got %d and %v, %v", got, due, err)
 	}
 	f.readable(text)

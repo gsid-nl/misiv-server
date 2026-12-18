@@ -3,8 +3,8 @@
 
 package queuedir
 
-// The queue log: a message that comes in and is not large is not a file of its own, but a record
-// in a log file, after the others. One fdatasync makes all records that wait safe at the same time
+// The queue log: a message that comes in or is sent and is not large is not a file of its own, but
+// a record in a log file, after the others. One fdatasync makes all records that wait safe at the same time
 // (group commit), and since a log file is written full of zeros before it is used, writing in it
 // changes nothing but data: fdatasync needs no commit of the journal. A log file of which all
 // records were taken in is used again. See docs/mailstore.md.
@@ -31,6 +31,7 @@ package queuedir
 // were taken in, and frees the file when all of them were. Both attributes say the generation too.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -328,7 +329,14 @@ func (l *queueLog) append(p *logPut, need int64) (string, error) {
 		return "", err
 	}
 	w := io.MultiWriter(io.NewOffsetWriter(l.f, offset+recordHeaderSize+int64(len(p.envelope))), sum)
-	n, err := io.CopyBuffer(w, p.content.Reader(), make([]byte, min(p.size+1, 256<<10)))
+	var (
+		n   int64
+		err error
+	)
+	if p.content != nil {
+		// A message to send that is a blob already has none.
+		n, err = io.CopyBuffer(w, p.content.Reader(), make([]byte, min(p.size+1, 256<<10)))
+	}
 	if err == nil && n != p.size {
 		err = fmt.Errorf("the message has %d bytes, not %d", n, p.size)
 	}
@@ -677,9 +685,17 @@ func (d *Dir) LogWaiting() (int, error) {
 
 // waiting counts the records of a log file after where all were taken in.
 func waiting(f *os.File) int {
+	n := 0
+	eachWaiting(f, func(int64, record) bool { n++; return true })
+	return n
+}
+
+// eachWaiting calls do for the records of a log file after where all were taken in, up to where
+// they are safe, while it returns true.
+func eachWaiting(f *os.File, do func(at int64, r record) bool) {
 	gen, state, err := readLogHeader(f)
 	if err != nil || state == stateFree {
-		return 0
+		return
 	}
 	at := int64(logHeaderSize)
 	if g, offset, ok := mark(f, doneAttribute); ok && g == gen && offset > at {
@@ -692,16 +708,48 @@ func waiting(f *os.File) int {
 			limit = offset
 		}
 	}
-	n := 0
 	for at < limit {
 		r, err := readRecord(f, at, gen, false)
-		if err != nil || r.kind != kindMessage {
-			break
+		if err != nil || r.kind != kindMessage || !do(at, r) {
+			return
 		}
-		n++
 		at += r.length()
 	}
-	return n
+}
+
+// out finds the envelope of a message to send that waits in the log. The role queue takes them in
+// within moments, so there are few to look through.
+func (l *queueLog) out(id uint64) (Envelope, bool) {
+	list, err := l.numbers()
+	if err != nil {
+		return Envelope{}, false
+	}
+	var (
+		found Envelope
+		ok    bool
+	)
+	for _, no := range list {
+		f, err := os.Open(l.path(no))
+		if err != nil {
+			continue
+		}
+		eachWaiting(f, func(at int64, r record) bool {
+			data := make([]byte, r.envelope)
+			if _, err := f.ReadAt(data, at+recordHeaderSize); err != nil || !bytes.Contains(data, []byte(`"Kind":"out"`)) {
+				return true
+			}
+			var e Envelope
+			if json.Unmarshal(data, &e) == nil && e.Kind == Out && e.Out != nil && e.Out.ID == id {
+				found, ok = e, true
+			}
+			return !ok
+		})
+		f.Close()
+		if ok {
+			return found, true
+		}
+	}
+	return Envelope{}, false
 }
 
 // logMessage is the message of a record.

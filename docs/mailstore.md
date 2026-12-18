@@ -206,8 +206,8 @@ goes from the configuration), and can go once the log says that all mail is in s
 ## The queue log
 
 Without it, the queue folder writes a file per message, and syncs it before the sender hears that
-the message is safe. With it (`MISIV_QUEUE_LOG=on`, the default), the messages that come in are
-written after each other in a log of 64 MiB files in `queue/log/`, with their envelopes, and one
+the message is safe. With it (`MISIV_QUEUE_LOG=on`, the default), the messages that come in or are
+sent are written after each other in a log of 64 MiB files in `queue/log/`, with their envelopes, and one
 `fdatasync` makes all of those that are waiting safe at the same time (group commit). A log file is
 written full of zeros before it is used, so that writing in it changes nothing but data and
 `fdatasync` needs no commit of the journal. A log file of which all messages are done is used
@@ -216,8 +216,9 @@ again, not removed, so the zeros are written once.
 The role queue reads the records from the log, writes them into the blob store without a sync
 (segments, or files), and marks them done once the database and the blob store have them on their
 disks: one sync of the blob store for a whole batch. A message of more than 4 MiB still gets a
-file of its own, so that it does not hold up the small ones behind it, and so does a message to
-send.
+file of its own, so that it does not hold up the small ones behind it. A message to send that is a
+blob already, such as a draft, is a record with only its envelope. JMAP finds a message to send
+that is still in the log by its ID, so that a submission is never missing while it waits there.
 
 The format, in `internal/queuedir/log.go`:
 
@@ -230,7 +231,8 @@ The format, in `internal/queuedir/log.go`:
   attribute `user.misiv.synced` to where its records are safe, and the role queue reads up to
   there; it sets `user.misiv.done` to where all records before were taken in. A file whose writer
   stopped is read up to the first record that is not whole.
-- A message in the log that fails for good goes to `queue/failed/` as a file of its own.
+- A message in the log that fails for good goes to `queue/failed/` as a file of its own, with the
+  name `out-ID` when it is one to send.
 
 ## Backup and restore
 
