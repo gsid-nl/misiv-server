@@ -417,6 +417,35 @@ func TestSpamPolicies(t *testing.T) {
 	)
 }
 
+func TestVacationAndSieve(t *testing.T) {
+	f := newFixture(t)
+	f.steps(
+		step{"POST /v1/domains", `{"name": "example.com"}`, `201`},
+		step{"POST /v1/accounts", `{"address": "ada@example.com", "aliases": ["info@example.com"]}`, `201`},
+		step{"GET /v1/accounts/ada@example.com/vacation", ``, `200 {"enabled": false, "fromDate": null, "toDate": null, "subject": null, "textBody": null, "htmlBody": null}`},
+		step{"PUT /v1/accounts/info@example.com/vacation", `{"enabled": true, "fromDate": "2026-12-24T00:00:00+01:00", "toDate": "2027-01-02T00:00:00Z", "subject": "Away", "textBody": "Back in January."}`,
+			`200 {"enabled": true, "fromDate": "2026-12-23T23:00:00Z", "toDate": "2027-01-02T00:00:00Z", "subject": "Away", "textBody": "Back in January.", "htmlBody": null}`},
+		step{"PUT /v1/accounts/ada@example.com/vacation", `{"enabled": true, "fromDate": "2027-01-02T00:00:00Z", "toDate": "2026-12-24T00:00:00Z"}`, `400 {"error": "invalid"}`},
+		step{"PUT /v1/accounts/eve@example.com/vacation", `{"enabled": true}`, `404`},
+		step{"DELETE /v1/accounts/ada@example.com/vacation", ``, `204`},
+		step{"GET /v1/accounts/ada@example.com/vacation", ``, `200 {"enabled": false, "subject": null}`},
+
+		step{"GET /v1/accounts/ada@example.com/sieve", ``, `200 {"scripts": []}`},
+		step{"PUT /v1/accounts/ada@example.com/sieve/rules", `{"content": "require \"fileinto\";\nif header :contains \"subject\" \"invoice\" { fileinto \"Invoices\"; }\n", "active": true}`,
+			`201 {"name": "rules", "active": true}`},
+		step{"PUT /v1/accounts/ada@example.com/sieve/rules", `{"content": "keep;\n"}`, `200 {"name": "rules", "active": true, "content": "keep;\n"}`},
+		step{"PUT /v1/accounts/ada@example.com/sieve/other", `{"content": "nonsense"}`, `400 {"error": "invalid"}`},
+		step{"PUT /v1/accounts/ada@example.com/sieve/other", `{"content": "discard;\n", "active": false}`, `201 {"name": "other", "active": false}`},
+		step{"GET /v1/accounts/ada@example.com/sieve", ``, `200 {"scripts": [{"name": "rules", "active": true}, {"name": "other", "active": false}]}`},
+		step{"PUT /v1/accounts/ada@example.com/sieve/rules", `{"content": "keep;\n", "active": false}`, `200 {"active": false}`},
+		step{"GET /v1/accounts/ada@example.com/sieve/rules", ``, `200 {"name": "rules", "active": false, "content": "keep;\n"}`},
+		step{"PUT /v1/accounts/ada@example.com/sieve/other", `{"content": "discard;\n", "active": true}`, `200 {"active": true}`},
+		step{"DELETE /v1/accounts/ada@example.com/sieve/other", ``, `204`},
+		step{"DELETE /v1/accounts/ada@example.com/sieve/other", ``, `404`},
+		step{"GET /v1/accounts/ada@example.com/sieve", ``, `200 {"scripts": [{"name": "rules", "active": false}]}`},
+	)
+}
+
 func TestOpenPGP(t *testing.T) {
 	f := newFixture(t)
 	content, err := os.ReadFile("../openpgp/testdata/ada.asc")

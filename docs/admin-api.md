@@ -152,6 +152,38 @@ This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `
 What is removed cannot be brought back. The account is gone at once, so the address is free again,
 and the server removes the mail itself in the next minutes. Mail that was sent before still goes out, unless it is taken out of [the queue](#the-queue) first.
 
+## Away and filters
+
+An account can answer by itself while somebody is away, and sort its mail with Sieve scripts. People
+do that themselves from a mail program (JMAP, ManageSieve); a control panel does it here, with any
+address of the account.
+
+| | |
+|---|---|
+| `GET /v1/accounts/ada@example.com/vacation` | the answer while away |
+| `PUT /v1/accounts/ada@example.com/vacation` | set it, in the place of what it was |
+| `DELETE /v1/accounts/ada@example.com/vacation` | switch it off and forget it |
+
+```json
+{"enabled": true, "fromDate": "2026-12-24T00:00:00Z", "toDate": "2027-01-02T00:00:00Z", "subject": "Away", "textBody": "Back in January.", "htmlBody": null}
+```
+
+It is the VacationResponse of JMAP (RFC 8621, 8): mail from `fromDate` on and before `toDate` gets
+it, and `null` is no limit. Without a subject it says `Auto: ` and the subject of the message, and
+without a text the server writes one. The same person gets it once a week at most, and lists and
+programs never.
+
+| | |
+|---|---|
+| `GET /v1/accounts/ada@example.com/sieve` | the scripts, `{"scripts": [{"name": "rules", "active": true}]}` |
+| `GET /v1/accounts/ada@example.com/sieve/rules` | one, with its `content` |
+| `PUT /v1/accounts/ada@example.com/sieve/rules` | `{"content": "require \"fileinto\"; ...", "active": true}`: add it (201) or change it (200) |
+| `DELETE /v1/accounts/ada@example.com/sieve/rules` | remove it |
+
+One script is active at most: making one active makes the other not, and `"active": false` leaves
+none. Without `active` that stays as it was. A script that the server cannot run is refused, with
+what is wrong in it; the [README](../README.md) says which extensions there are.
+
 ## Forwards
 
 An address can send its mail on to others, here or elsewhere. It can be one of an account, or one

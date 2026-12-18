@@ -82,6 +82,13 @@ func New(o Options) http.Handler {
 		"GET /v1/accounts/{address}/spam":               h.showAccountSpam,
 		"PUT /v1/accounts/{address}/spam":               h.setAccountSpam,
 		"DELETE /v1/accounts/{address}/spam":            h.removeAccountSpam,
+		"GET /v1/accounts/{address}/vacation":           h.showVacation,
+		"PUT /v1/accounts/{address}/vacation":           h.setVacation,
+		"DELETE /v1/accounts/{address}/vacation":        h.removeVacation,
+		"GET /v1/accounts/{address}/sieve":              h.listSieve,
+		"GET /v1/accounts/{address}/sieve/{name}":       h.showSieve,
+		"PUT /v1/accounts/{address}/sieve/{name}":       h.setSieve,
+		"DELETE /v1/accounts/{address}/sieve/{name}":    h.removeSieve,
 
 		"GET /v1/forwards":              h.listForwards,
 		"GET /v1/forwards/{address}":    h.showForwards,
