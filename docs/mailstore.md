@@ -177,6 +177,24 @@ The format gets a page of its own, `docs/backup-format.md`, with a version numbe
 something other mail servers could read and write as well; the format of the segments is not, and
 can change between versions of Misiv server.
 
+### Maildir and mbox
+
+Not every tool reads that format, so a backup or export can also be written in the two formats
+that almost every mail program and server knows, and read back from them:
+
+- **Maildir** (`--format maildir`), as Dovecot writes it: a file per message, folders as
+  `.Folder`, flags in the names of the files, and `dovecot-uidlist`, `dovecot-keywords` and
+  `subscriptions` next to them, so that UIDs, keywords and subscriptions stay. Sieve scripts go to
+  `sieve/`, as `import:sieve` reads them. `import:maildir` reads it back, as it does now.
+- **mbox** (`--format mbox`, the mboxrd kind of RFC 4155): a file per folder, with the flags in
+  `Status`, `X-Status` and `X-Keywords` headers, as Thunderbird and mutt read them. UIDs do not
+  fit in mbox, so a client that reads the account again after a restore from mbox loads it again.
+  `import:mbox` reads it.
+
+Neither keeps everything that the backup format keeps (forwards, identities, the password hash),
+so a backup to restore an account is in the backup format, and these are for people and tools that
+want the mail itself.
+
 ## Object storage
 
 Sealed segments do not change, which is what S3 and WarrenFS are good at: they can be copied there
@@ -196,6 +214,7 @@ measurement on a real server.
 4. Removing: dead bytes, holes, compaction, the check.
 5. Moving the mail there is: a task in the background, per account. `import:maildir` writes into
    segments.
-6. `account:backup`, `domain:backup`, `account:restore`, and `docs/backup-format.md`.
+6. `account:backup`, `domain:backup`, `account:restore`, and `docs/backup-format.md`; also as
+   maildir and mbox, with `import:mbox`.
 7. The queue log.
 8. Segments in object storage.
