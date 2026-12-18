@@ -16,6 +16,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/group"
+	"github.com/gsid-nl/misiv-server/internal/maildirsync"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/stats"
@@ -27,6 +28,9 @@ const keepOutgoing = 30 * 24 * time.Hour
 
 // movePause is how long a new message stays in the database at least.
 const movePause = 3 * time.Second
+
+// maildirPause is how far the maildirs are behind the database at most, when they keep up.
+const maildirPause = time.Second
 
 // emptyPause is how long the mail of an account can stay after somebody removed the account.
 const emptyPause = 10 * time.Second
@@ -51,7 +55,9 @@ type Options struct {
 	// none.
 	Outbox  *outbox.Outbox
 	Spooler *blob.Spooler
-	Log     *slog.Logger
+	// Maildirs keeps the maildirs with MISIV_MAIL_STORE=maildir, or is nil.
+	Maildirs *maildirsync.Sync
+	Log      *slog.Logger
 }
 
 // Run works until the context is done. A job that fails or crashes is logged and tried again later:
@@ -120,6 +126,14 @@ func Run(ctx context.Context, o Options) error {
 		})
 		return nil
 	})
+	if o.Maildirs != nil {
+		jobs.Go(func() error {
+			repeat(ctx, maildirPause, time.Minute, func() error { return o.Maildirs.Run(ctx) }, func(err error) {
+				log.Error("bringing the maildirs up to date failed", "error", err)
+			})
+			return nil
+		})
+	}
 	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error { return errors.Join(s.MarkHistory(ctx), s.ForgetOldHistory(ctx)) }, func(err error) {
 			log.Error("removing what is known of mail that was removed long ago failed", "error", err)

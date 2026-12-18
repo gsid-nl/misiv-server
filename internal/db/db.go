@@ -117,6 +117,10 @@ func IsConflict(err error) bool { return isError(err, 1213) || isError(err, 1020
 // refers to it.
 func IsReferenced(err error) bool { return isError(err, 1451) }
 
+// IsMissingParent tells whether a statement failed because the row a foreign key points to is
+// not there.
+func IsMissingParent(err error) bool { return isError(err, 1452) }
+
 func isError(err error, number uint16) bool {
 	var e *mysql.MySQLError
 	return errors.As(err, &e) && e.Number == number

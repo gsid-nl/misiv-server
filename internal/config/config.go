@@ -39,9 +39,13 @@ type Config struct {
 	// WarrenFSURL, WarrenFSBucket and WarrenFSToken are a WarrenFS that keeps the messages instead
 	// of blobs/ in DataDir: its address, the app bucket and the token of that app.
 	WarrenFSURL, WarrenFSBucket, WarrenFSToken string
-	// MailStore is how DataDir keeps the messages: files (a file per message, in blobs/) or
-	// segments (per account, in store/; docs/mailstore.md).
+	// MailStore is how DataDir keeps the messages: files (a file per message, in blobs/),
+	// segments (per account, in store/; docs/mailstore.md) or maildir (files, which the maildirs
+	// of Dovecot share).
 	MailStore string
+	// Maildir is where the maildir of an account is with MailStore maildir, such as
+	// /var/vmail/%d/%n: %d is the domain, %n the part before the @, %u the whole address.
+	Maildir string
 	// HTTPListen is the address of the HTTP server, with /healthz.
 	HTTPListen string
 	// Hostname is the name of this server in the MX records; the server greets with it.
@@ -116,6 +120,7 @@ const (
 	warrenFSBucket         = "MISIV_WARRENFS_BUCKET"
 	warrenFSToken          = "MISIV_WARRENFS_TOKEN"
 	mailStore              = "MISIV_MAIL_STORE"
+	maildirPath            = "MISIV_MAILDIR"
 	httpListen             = "MISIV_HTTP_LISTEN"
 	hostname               = "MISIV_HOSTNAME"
 	smtpListen             = "MISIV_SMTP_LISTEN"
@@ -176,6 +181,7 @@ var defaults = map[string]string{
 	warrenFSBucket:         "misiv",
 	warrenFSToken:          "",
 	mailStore:              "files",
+	maildirPath:            "",
 	relay:                  "",
 	outgoingAddress:        "",
 	deliveriesAtOnce:       "500",
@@ -278,6 +284,7 @@ func parse(values map[string]string) (Config, error) {
 		WarrenFSBucket:      values[warrenFSBucket],
 		WarrenFSToken:       values[warrenFSToken],
 		MailStore:           values[mailStore],
+		Maildir:             values[maildirPath],
 		Relay:               values[relay],
 		FilterURL:           values[filterURL],
 		FilterPassword:      values[filterPassword],
@@ -351,10 +358,16 @@ func parse(values map[string]string) (Config, error) {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", warrenFSURL, warrenFSToken)
 	}
 	switch {
-	case c.MailStore != "files" && c.MailStore != "segments":
-		return c, fmt.Errorf("%s: %q is not files or segments", mailStore, c.MailStore)
+	case c.MailStore != "files" && c.MailStore != "segments" && c.MailStore != "maildir":
+		return c, fmt.Errorf("%s: %q is not files, segments or maildir", mailStore, c.MailStore)
 	case c.MailStore == "segments" && c.WarrenFSURL != "":
 		return c, fmt.Errorf("%s=segments and %s: segments are on the disk, not in WarrenFS yet", mailStore, warrenFSURL)
+	case c.MailStore == "maildir" && c.WarrenFSURL != "":
+		return c, fmt.Errorf("%s=maildir and %s: a maildir links the files of the messages, which are on the disk then", mailStore, warrenFSURL)
+	case c.MailStore == "maildir" && !filepath.IsAbs(c.Maildir):
+		return c, fmt.Errorf("%s=maildir needs %s: where the maildir of an account is, such as /var/vmail/%%d/%%n", mailStore, maildirPath)
+	case c.MailStore != "maildir" && c.Maildir != "":
+		return c, fmt.Errorf("%s is only for %s=maildir", maildirPath, mailStore)
 	}
 	mb, err := strconv.ParseInt(values[maxMessageMB], 10, 64)
 	if err != nil || mb < 1 || mb > 1024 {

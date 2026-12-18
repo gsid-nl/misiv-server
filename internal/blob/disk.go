@@ -67,6 +67,9 @@ func NewDisk(dir string) (*Disk, error) {
 
 func (d *Disk) tmp() string { return filepath.Join(d.dir, "tmp") }
 
+// Dir is the directory of the store.
+func (d *Disk) Dir() string { return d.dir }
+
 func (d *Disk) path(id ID) string {
 	name := id.String()
 	return filepath.Join(d.dir, name[:2], name)

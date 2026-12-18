@@ -37,6 +37,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/jmap"
 	"github.com/gsid-nl/misiv-server/internal/localmail"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
+	"github.com/gsid-nl/misiv-server/internal/maildirsync"
 	"github.com/gsid-nl/misiv-server/internal/managesieve"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/openpgp"
@@ -79,7 +80,9 @@ type Server struct {
 	direct *delivery.Direct
 	// sieve runs the Sieve scripts of the accounts, for smtp-in and delivery.
 	sieve *sievefilter.Filter
-	close func() error
+	// maildirs is nil unless MISIV_MAIL_STORE is maildir.
+	maildirs *maildirsync.Sync
+	close    func() error
 }
 
 // A role is a part of the server that can run in a process of its own, on another server.
@@ -220,7 +223,7 @@ func startWorker(s *Server) (func(context.Context) error, error) {
 	return func(ctx context.Context) error {
 		group, ctx := errgroup.WithContext(ctx)
 		group.Go(func() error {
-			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Log: s.log})
+			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Maildirs: s.maildirs, Log: s.log})
 		})
 		group.Go(func() error { return pusher.Run(ctx) })
 		if reporter != nil {
@@ -459,11 +462,23 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	switch {
 	case c.WarrenFSURL != "":
 		blobs, err = blob.NewWarrenFS(c.WarrenFSURL, c.WarrenFSBucket, c.WarrenFSToken)
-	case c.MailStore == "files":
+	case c.MailStore == "files" || c.MailStore == "maildir":
 		blobs, err = blob.NewDisk(filepath.Join(c.DataDir, "blobs"))
 	}
 	if err != nil {
 		return nil, err
+	}
+	var maildirs *maildirsync.Sync
+	if c.MailStore == "maildir" {
+		disk := blobs.(*blob.Disk)
+		if err := maildirsync.Check(disk, c.Maildir); err != nil {
+			return nil, err
+		}
+		host := c.Hostname
+		if host == "" {
+			host, _ = os.Hostname()
+		}
+		maildirs = &maildirsync.Sync{Blobs: disk, Template: c.Maildir, Host: host, Log: log.With("role", "maildir")}
 	}
 	spooler, err := blob.NewSpooler(filepath.Join(c.DataDir, "spool"))
 	if err != nil {
@@ -498,8 +513,11 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	}
 	hub := changes.NewHub()
 	messages := store.New(database, blobs, hub)
+	if maildirs != nil {
+		maildirs.Store = messages
+	}
 	return &Server{
-		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll,
+		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
 	}, nil
 }
