@@ -162,14 +162,21 @@ func TestWarrenFSOpen(t *testing.T) {
 	// More than a page in one folder.
 	defer func(page int) { warrenPage = page }(warrenPage)
 	warrenPage = 3
+	// The blobs above count too when their hash starts the same.
 	var want []Ref
-	for i := 0; len(want) < 7; i++ {
+	for _, body := range [][]byte{small, large} {
+		if id := ID(sha256.Sum256(body)); id[0] == 0x42 {
+			want = append(want, Ref{id, int64(len(body))})
+		}
+	}
+	for i, put := 0, 0; put < 7; i++ {
 		body := []byte(strconv.Itoa(i))
 		if id := ID(sha256.Sum256(body)); id[0] == 0x42 {
 			if err := w.Put(ctx, spoolOf(t, dir, body)); err != nil {
 				t.Fatal(err)
 			}
 			want = append(want, Ref{id, int64(len(body))})
+			put++
 		}
 	}
 	got, err := w.List(ctx, 0x42)
