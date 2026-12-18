@@ -46,6 +46,9 @@ type Config struct {
 	// Maildir is where the maildir of an account is with MailStore maildir, such as
 	// /var/vmail/%d/%n: %d is the domain, %n the part before the @, %u the whole address.
 	Maildir string
+	// QueueLog: messages that come in are written in the log of the queue folder, many with one
+	// sync, instead of a file each (MISIV_QUEUE_LOG, on or off).
+	QueueLog bool
 	// HTTPListen is the address of the HTTP server, with /healthz.
 	HTTPListen string
 	// Hostname is the name of this server in the MX records; the server greets with it.
@@ -121,6 +124,7 @@ const (
 	warrenFSToken          = "MISIV_WARRENFS_TOKEN"
 	mailStore              = "MISIV_MAIL_STORE"
 	maildirPath            = "MISIV_MAILDIR"
+	queueLog               = "MISIV_QUEUE_LOG"
 	httpListen             = "MISIV_HTTP_LISTEN"
 	hostname               = "MISIV_HOSTNAME"
 	smtpListen             = "MISIV_SMTP_LISTEN"
@@ -182,6 +186,7 @@ var defaults = map[string]string{
 	warrenFSToken:          "",
 	mailStore:              "files",
 	maildirPath:            "",
+	queueLog:               "on",
 	relay:                  "",
 	outgoingAddress:        "",
 	deliveriesAtOnce:       "500",
@@ -285,6 +290,7 @@ func parse(values map[string]string) (Config, error) {
 		WarrenFSToken:       values[warrenFSToken],
 		MailStore:           values[mailStore],
 		Maildir:             values[maildirPath],
+		QueueLog:            values[queueLog] == "on",
 		Relay:               values[relay],
 		FilterURL:           values[filterURL],
 		FilterPassword:      values[filterPassword],
@@ -358,6 +364,8 @@ func parse(values map[string]string) (Config, error) {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", warrenFSURL, warrenFSToken)
 	}
 	switch {
+	case values[queueLog] != "on" && values[queueLog] != "off":
+		return c, fmt.Errorf("%s: %q is not on or off", queueLog, values[queueLog])
 	case c.MailStore != "files" && c.MailStore != "segments" && c.MailStore != "maildir":
 		return c, fmt.Errorf("%s: %q is not files, segments or maildir", mailStore, c.MailStore)
 	case c.MailStore == "segments" && c.WarrenFSURL != "":

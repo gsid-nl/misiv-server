@@ -489,6 +489,7 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	if err != nil {
 		return nil, err
 	}
+	folder.WriteLog(c.QueueLog)
 	database, err := db.Open(ctx, c.DatabaseURL, c.DatabaseMaxConnections)
 	if err != nil {
 		return nil, err

@@ -301,14 +301,14 @@ type Arrival struct {
 // The quota is not looked at. Route did when the recipient was accepted, and by now the
 // message cannot be refused for one of them.
 func (s *Store) Deliver(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing) (Arrival, error) {
-	return s.deliver(ctx, to, role, content, receivedAt, forwards, nil, "")
+	return s.deliver(ctx, to, role, content, receivedAt, forwards, nil, "", false)
 }
 
 // deliver is Deliver. queued is the name of the file in the queue folder that the message comes
-// from, where it was judged already (junk says how), and which is a blob already; empty for
-// another message.
+// from, where it was judged already (junk says how); empty for another message. adopted: its file
+// is a blob already.
 func (s *Store) deliver(ctx context.Context, to Route, role string, content *blob.Spool, receivedAt time.Time, forwards []NewOutgoing,
-	junk map[uint64]float64, queuedAs string) (Arrival, error) {
+	junk map[uint64]float64, queuedAs string, adopted bool) (Arrival, error) {
 	queued := queuedAs != ""
 	forwards = slices.Clone(forwards)
 	for i := range forwards {
@@ -340,7 +340,7 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 		if len(accounts) > 0 {
 			owner = blob.ForAccount(ctx, accounts[0])
 		}
-		if err := s.placeQueued(owner, message); err != nil {
+		if err := s.placeQueued(owner, message, adopted); err != nil {
 			return Arrival{}, err
 		}
 	}

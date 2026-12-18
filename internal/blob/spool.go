@@ -65,6 +65,9 @@ type Spool struct {
 	// started is how much of the file is on its way to the disk.
 	started int64
 	ref     *Ref
+	// at has the message when it is somewhere else already, see ReaderSpool; closer goes with it.
+	at     io.ReaderAt
+	closer io.Closer
 }
 
 // unnamed makes a file without a name, so it is gone when it is closed, also when the
@@ -174,10 +177,13 @@ func (s *Spool) Ref() (Ref, error) {
 }
 
 // Bytes gives the message when it is small enough to be in memory.
-func (s *Spool) Bytes() (data []byte, ok bool) { return s.memory, s.file == nil }
+func (s *Spool) Bytes() (data []byte, ok bool) { return s.memory, s.file == nil && s.at == nil }
 
 // Reader reads the message from its start. Several readers can be in use together.
 func (s *Spool) Reader() *io.SectionReader {
+	if s.at != nil {
+		return io.NewSectionReader(s.at, 0, s.size)
+	}
 	if s.file != nil {
 		return io.NewSectionReader(&parts{s.file, s.written, s.memory}, 0, s.size)
 	}
@@ -230,8 +236,17 @@ func FileSpool(f *os.File, ref Ref) *Spool {
 	return &Spool{file: f, size: ref.Size, written: ref.Size, limit: ref.Size, ref: &ref}
 }
 
+// ReaderSpool reads a message that is somewhere else already, such as in a log, with the hash and
+// size it has. Closing it closes c.
+func ReaderSpool(r io.ReaderAt, c io.Closer, ref Ref) *Spool {
+	return &Spool{at: r, closer: c, size: ref.Size, written: ref.Size, limit: ref.Size, ref: &ref}
+}
+
 // Close frees the memory or the file.
 func (s *Spool) Close() error {
+	if s.closer != nil {
+		return s.closer.Close()
+	}
 	s.memory = nil
 	if s.file != nil {
 		return s.file.Close()

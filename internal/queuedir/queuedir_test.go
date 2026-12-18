@@ -37,6 +37,9 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A file per message, as these tests look at them; log_test.go has the log.
+	d.WriteLog(false)
+	t.Cleanup(func() { d.Close() })
 	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
 	if err != nil {
 		t.Fatal(err)
@@ -62,6 +65,9 @@ func (f *fixture) names() (messages, others []string) {
 		f.t.Fatal(err)
 	}
 	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
 		if message(entry.Name()) {
 			messages = append(messages, entry.Name())
 		} else {
@@ -79,7 +85,7 @@ func (f *fixture) read(name string) (Envelope, []byte) {
 		f.t.Fatal(err)
 	}
 	defer file.Close()
-	data, err := io.ReadAll(file)
+	data, err := io.ReadAll(io.NewSectionReader(file, 0, 1<<62))
 	if err != nil {
 		f.t.Fatal(err)
 	}

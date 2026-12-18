@@ -6,6 +6,7 @@ package queueworker
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -33,26 +35,36 @@ type fixture struct {
 	ada     uint64
 }
 
+// newFixture has the blob store of the tests: files, or segments with MISIV_TEST_MAIL_STORE.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	return newFixtureWith(t, func(d *blob.Disk) blob.Store { return d })
+	return newFixtureWith(t, nil)
 }
 
 // newFixtureWith gives the store the blob store that blobs makes of a Disk.
 func newFixtureWith(t *testing.T, blobs func(*blob.Disk) blob.Store) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
+	database := testdb.New(t)
+	var chosen blob.Store
+	if blobs == nil {
+		chosen = testblobs.New(t, database, filepath.Join(dir, "blobs"))
+	} else {
+		disk, err := blob.NewDisk(filepath.Join(dir, "blobs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chosen = blobs(disk)
 	}
-	f := &fixture{t: t, store: store.New(testdb.New(t), blobs(disk), changes.NewHub())}
+	f := &fixture{t: t, store: store.New(database, chosen, changes.NewHub())}
+	var err error
 	if f.spooler, err = blob.NewSpooler(filepath.Join(dir, "spool")); err != nil {
 		t.Fatal(err)
 	}
 	if f.dir, err = queuedir.Open(filepath.Join(dir, "queue")); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { f.dir.Close() })
 	if err := f.store.AddDomain(t.Context(), "example.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +123,7 @@ func (f *fixture) inbox() []string {
 	return subjects
 }
 
-// empty waits until the folder is empty.
+// empty waits until the folder and its log are empty.
 func (f *fixture) empty() {
 	f.t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
@@ -119,17 +131,24 @@ func (f *fixture) empty() {
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		if len(entries) == 0 {
+		entries = slices.DeleteFunc(entries, func(e os.DirEntry) bool { return e.IsDir() })
+		inLog, err := f.dir.LogWaiting()
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if len(entries) == 0 && inLog == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			f.t.Fatalf("still in the folder: %v", entries)
+			f.t.Fatalf("still in the folder: %v, and %d in the log", entries, inLog)
 		}
 	}
 }
 
 func TestRun(t *testing.T) {
 	f := newFixture(t)
+	// Files, which this test changes.
+	f.dir.WriteLog(false)
 	f.in("Subject: there before\r\n\r\nhello\r\n")
 	// The server stopped right after this one was synced; it is whole.
 	left := f.in("Subject: left\r\n\r\nhello\r\n")
@@ -243,6 +262,8 @@ func TestFailed(t *testing.T) {
 	again = time.Millisecond
 	t.Cleanup(func() { again = 10 * time.Second })
 	f := newFixture(t)
+	// Files, which this test changes.
+	f.dir.WriteLog(false)
 	ctx := t.Context()
 	bob, err := f.store.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "bob", Domain: "example.com"}})
 	if err != nil {
@@ -337,5 +358,45 @@ func TestTakenTwice(t *testing.T) {
 	}
 	if got := f.inbox(); len(got) != 1 {
 		t.Errorf("the inbox has %v", got)
+	}
+}
+
+// Messages in the log come in, and leave the log once they are safe in the database and the blob
+// store; one that cannot come in goes to the folder failed as a file.
+func TestRunLog(t *testing.T) {
+	again = time.Millisecond
+	t.Cleanup(func() { again = 10 * time.Second })
+	f := newFixture(t)
+	ctx := t.Context()
+	bob, err := f.store.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "bob", Domain: "example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.RemoveAccount(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
+	before := f.in("Subject: before\r\n\r\nhello\r\n")
+	if !queuedir.InLog(before) {
+		t.Fatalf("not in the log: %s", before)
+	}
+	run, cancel := context.WithCancel(ctx)
+	stopped := make(chan error, 1)
+	w := New(Options{Dir: f.dir, Store: f.store, Log: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	go func() { stopped <- w.Run(run) }()
+	for i := range 20 {
+		f.in(fmt.Sprintf("Subject: %d\r\n\r\nhello\r\n", i))
+	}
+	if _, err := f.dir.Put(queuedir.Envelope{Kind: queuedir.In, Route: &store.Route{Accounts: []uint64{bob}}, Role: store.RoleInbox, Received: time.Now()},
+		f.spool("Subject: for bob\r\n\r\nhello\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the failed message", func() bool { list, _ := f.dir.Failed(); return len(list) == 1 })
+	f.empty()
+	cancel()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if got := f.inbox(); len(got) != 21 {
+		t.Errorf("the inbox has %d: %v", len(got), got)
 	}
 }

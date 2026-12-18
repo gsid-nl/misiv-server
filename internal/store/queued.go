@@ -73,14 +73,14 @@ func (s *Store) Judge(ctx context.Context, to Route, role string, content *blob.
 }
 
 // DeliverQueued is Deliver for a message from the queue folder, with the name of its file:
-// Judge said what is junk, and its file is a blob already when the store adopts it. It gives ErrExists for a file
-// that was taken in before: the server stopped before it was removed.
-func (s *Store) DeliverQueued(ctx context.Context, name string, to Route, role string, content *blob.Spool, receivedAt time.Time,
+// Judge said what is junk, and adopted tells that its file is a blob already (see Adopt). It
+// gives ErrExists for a file that was taken in before: the server stopped before it was removed.
+func (s *Store) DeliverQueued(ctx context.Context, name string, adopted bool, to Route, role string, content *blob.Spool, receivedAt time.Time,
 	forwards []NewOutgoing, junk map[uint64]float64) (Arrival, error) {
 	if name == "" {
 		return Arrival{}, fmt.Errorf("%w: a queue file without its name", ErrInvalid)
 	}
-	return s.deliver(ctx, to, role, content, receivedAt, forwards, junk, name)
+	return s.deliver(ctx, to, role, content, receivedAt, forwards, junk, name, adopted)
 }
 
 // keepTaken is how long the names of queue files that were taken in are kept.
@@ -147,19 +147,20 @@ func (s *Store) adoptFile(name string, m *incoming) error {
 	return nil
 }
 
-// Defers tells whether the blob store writes the bytes of a queue file with its message without
-// waiting for the disk, see blob.Deferrer: SyncAdopted makes them safe, before the file goes.
+// Defers tells whether the blob store writes the bytes of a message from the queue folder that it
+// did not adopt without waiting for the disk, see blob.Deferrer: SyncAdopted makes them safe,
+// before the message leaves the queue folder.
 func (s *Store) Defers() bool {
 	_, ok := s.blobs.(blob.Deferrer)
-	return ok && !s.adopts()
+	return ok
 }
 
 // placeQueued gives the blob of a message from the queue folder its place before the transaction
-// that adds the message, where the queue file keeps its bytes safe until SyncAdopted: the blob
-// store adopted the file, or writes the bytes without waiting for the disk. Otherwise they go to
+// that adds the message, where the queue folder keeps its bytes safe until SyncAdopted: the blob
+// store adopted its file, or writes the bytes without waiting for the disk. Otherwise they go to
 // the blob store with the message, as those of any other.
-func (s *Store) placeQueued(ctx context.Context, m *incoming) error {
-	if s.adopts() {
+func (s *Store) placeQueued(ctx context.Context, m *incoming, adopted bool) error {
+	if adopted {
 		m.placed = true
 		return nil
 	}
@@ -174,16 +175,22 @@ func (s *Store) placeQueued(ctx context.Context, m *incoming) error {
 	return nil
 }
 
-// SyncAdopted makes what Adopt did safe, see blob.Disk.SyncAdopted, or what placeQueued wrote,
+// SyncAdopted makes what Adopt did safe, see blob.Disk.SyncAdopted, and what placeQueued wrote,
 // see blob.Deferrer.
 func (s *Store) SyncAdopted() error {
-	if a, ok := s.blobs.(Adopter); ok {
-		return a.SyncAdopted()
+	a, adopts := s.blobs.(Adopter)
+	d, defers := s.blobs.(blob.Deferrer)
+	if !adopts && !defers {
+		return ErrNoAdopt
 	}
-	if d, ok := s.blobs.(blob.Deferrer); ok {
-		return d.SyncDeferred()
+	var errs []error
+	if adopts {
+		errs = append(errs, a.SyncAdopted())
 	}
-	return ErrNoAdopt
+	if defers {
+		errs = append(errs, d.SyncDeferred())
+	}
+	return errors.Join(errs...)
 }
 
 // Durable tells how long after a commit the database has it on its disk at the latest: 0 when

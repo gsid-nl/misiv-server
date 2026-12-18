@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -29,6 +30,8 @@ type Disk struct {
 	// ordered: the journal writes the changes of names in the order they were made, so one that
 	// is on the disk has all before it there as well.
 	ordered bool
+	// deferred: PutDeferred wrote files that are not synced yet.
+	deferred atomic.Bool
 }
 
 // NewDisk opens the store in dir and makes its directories when they are not there. Files
@@ -113,6 +116,29 @@ func (d *Disk) Put(ctx context.Context, content *Spool) error {
 // Place is Put up to the sync, which it gives: see Placer. A blob that was there already, whole
 // or not, is safe when Place returns.
 func (d *Disk) Place(ctx context.Context, content *Spool) (sync func() error, err error) {
+	return d.place(ctx, content, true)
+}
+
+// PutDeferred is Put without the sync, see Deferrer.
+func (d *Disk) PutDeferred(ctx context.Context, content *Spool) error {
+	_, err := d.place(ctx, content, false)
+	return err
+}
+
+// SyncDeferred syncs the file system once for all that PutDeferred wrote before.
+func (d *Disk) SyncDeferred() error {
+	if !d.deferred.Swap(false) {
+		return nil
+	}
+	if err := d.syncAll(); err != nil {
+		d.deferred.Store(true)
+		return err
+	}
+	return nil
+}
+
+// place is Place, and with sync false it leaves the sync to SyncDeferred.
+func (d *Disk) place(ctx context.Context, content *Spool, sync bool) (func() error, error) {
 	ref, err := content.Ref()
 	if err != nil {
 		return nil, err
@@ -146,6 +172,11 @@ func (d *Disk) Place(ctx context.Context, content *Spool) (sync func() error, er
 	if err != nil {
 		done()
 		return nil, err
+	}
+	if !sync {
+		d.deferred.Store(true)
+		done()
+		return safe, nil
 	}
 	return func() error {
 		defer done()

@@ -120,7 +120,8 @@ func (s *Store) addOutgoingFrom(ctx context.Context, o NewOutgoing, queued bool)
 	}
 	incoming.early = !queued
 	if queued {
-		if err := s.placeQueued(blob.ForAccount(ctx, o.Account), incoming); err != nil {
+		// Messages to send are files of their own in the queue folder, never in its log.
+		if err := s.placeQueued(blob.ForAccount(ctx, o.Account), incoming, s.adopts()); err != nil {
 			return 0, nil, err
 		}
 	}

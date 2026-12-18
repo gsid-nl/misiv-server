@@ -85,6 +85,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
 | `MISIV_MAIL_STORE` | `files` | how `MISIV_DATA_DIR` keeps the messages: `files` (a file per message), `segments` (large files per account, smaller and faster to back up; new, see [docs/mailstore.md](docs/mailstore.md); a server that kept files moves them there in the background) or `maildir` (files, and a maildir per account as Dovecot keeps them, with the same files: the mail of Dovecot stays where it is, see [docs/migrate.md](docs/migrate.md)) |
 | `MISIV_MAILDIR` | | with `maildir`: where the maildir of an account is, such as `/var/vmail/%d/%n` (`%d` the domain, `%n` the part before the @, `%u` the whole address); on the file system of `MISIV_DATA_DIR`, and owned by the user of the server |
+| `MISIV_QUEUE_LOG` | `on` | `on`: a message that comes in is written in the log of the queue folder, many with one sync, instead of in a file of its own (one of more than 4 MiB always is); `off`: a file each. See [docs/mailstore.md](docs/mailstore.md). |
 | `MISIV_WARRENFS_URL`, `MISIV_WARRENFS_BUCKET`, `MISIV_WARRENFS_TOKEN` | bucket `misiv` | a WarrenFS that keeps the messages instead of `MISIV_DATA_DIR`, which then has only the queue folder: its address, the app it knows this server by, and the token of that app |
 | `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
 | `MISIV_SMTP_LISTEN` | `:25` | where mail from other servers comes in |

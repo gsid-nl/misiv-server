@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -46,7 +47,8 @@ type FailedMessage struct {
 	Failure
 }
 
-// Fail moves a message to the failed folder, with the reason.
+// Fail moves a message to the failed folder, with the reason. One in the log goes there as a file
+// of its own, with a new name.
 func (d *Dir) Fail(name, reason string) error {
 	if err := os.MkdirAll(d.failedDir.path, 0o700); err != nil {
 		return err
@@ -55,10 +57,51 @@ func (d *Dir) Fail(name, reason string) error {
 	if err != nil {
 		return err
 	}
+	if n, ok := parseLogName(name); ok && d.log != nil {
+		return d.failLog(n, data)
+	}
 	if err := unix.Setxattr(d.Path(name), failedAttribute, data, 0); err != nil {
 		return err
 	}
 	return move(d, d.failedDir, name, Base(name))
+}
+
+// failLog copies a message in the log to the failed folder, and marks it as done in the log.
+func (d *Dir) failLog(n logName, failure []byte) error {
+	e, m, err := d.log.read(n)
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	envelope, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	name := inName()
+	f, err := os.OpenFile(d.failedDir.path, unix.O_TMPFILE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := io.Copy(f, io.NewSectionReader(m, 0, 1<<62)); err != nil {
+		return err
+	}
+	if len(envelope) > inAttribute {
+		if err := d.failedDir.write(name+envelopeFile, envelope); err != nil {
+			return err
+		}
+		envelope = []byte(inFile)
+	}
+	if err := errors.Join(unix.Fsetxattr(int(f.Fd()), attribute, envelope, 0), unix.Fsetxattr(int(f.Fd()), failedAttribute, failure, 0)); err != nil {
+		return err
+	}
+	if err := d.failedDir.link(f, d.failedDir.Path(name)); err != nil {
+		return err
+	}
+	if !e.Received.IsZero() {
+		os.Chtimes(d.failedDir.Path(name), e.Received, e.Received)
+	}
+	return d.log.remove(n)
 }
 
 // move moves a message from one folder to another. An envelope in a file of its own goes along

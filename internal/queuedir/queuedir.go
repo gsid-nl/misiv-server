@@ -82,6 +82,12 @@ var (
 	ErrUnreadable = errors.New("a queue file whose envelope cannot be read")
 )
 
+// Message is the message of a queue file, or of a record in the log. Close it when done.
+type Message interface {
+	io.ReaderAt
+	io.Closer
+}
+
 // Putter puts messages in the queue folder: a Dir, or something that does more with them.
 type Putter interface {
 	Put(e Envelope, content *blob.Spool) (name string, err error)
@@ -94,6 +100,10 @@ type Dir struct {
 	syncNames bool
 	// failedDir is the folder failed in it; nil in that one.
 	failedDir *Dir
+	// log is the log folder in it, see log.go; nil in the folder failed. putLog: Put writes
+	// messages that come in there.
+	log    *queueLog
+	putLog bool
 }
 
 // Open opens the queue folder in path, and makes it when it is not there.
@@ -119,11 +129,52 @@ func Open(path string) (*Dir, error) {
 		return nil, fmt.Errorf("%w: %s: %v", ErrNoAttributes, path, err)
 	}
 	d.failedDir = &Dir{path: filepath.Join(path, failedFolder), syncNames: d.syncNames}
+	if d.log, err = openLog(filepath.Join(path, logFolder), d.syncNames); err != nil {
+		return nil, err
+	}
+	d.putLog = true
 	return d, nil
 }
 
+// WriteLog says whether Put writes the messages that come in in the log (the default), or each in
+// a file of its own. What is in the log is read either way.
+func (d *Dir) WriteLog(on bool) { d.putLog = on }
+
 // Path gives the path of a queue file.
 func (d *Dir) Path(name string) string { return filepath.Join(d.path, name) }
+
+// inName gives a new name for a message that comes in.
+func inName() string { return fmt.Sprintf("%s-%016x-%s", In, time.Now().UnixNano(), rand.Text()[:10]) }
+
+// Made gives when a message came in the queue folder.
+func (d *Dir) Made(name string) (time.Time, error) {
+	if n, ok := parseLogName(name); ok && d.log != nil {
+		e, m, err := d.log.read(n)
+		if err != nil {
+			return time.Time{}, err
+		}
+		m.Close()
+		if e.Received.IsZero() {
+			return time.Now(), nil
+		}
+		return e.Received, nil
+	}
+	info, err := os.Stat(d.Path(name))
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
+}
+
+// Exists tells whether a queue file is there; a message in the log never comes back once it is
+// done.
+func (d *Dir) Exists(name string) bool {
+	if InLog(name) {
+		return false
+	}
+	_, err := os.Stat(d.Path(name))
+	return err == nil
+}
 
 // OutName is the name of the queue file of a message to send with this ID.
 func OutName(id uint64) string { return fmt.Sprintf("out-%d", id) }
@@ -132,7 +183,7 @@ func OutName(id uint64) string { return fmt.Sprintf("out-%d", id) }
 // content is nil for one to send that is a blob already. The file of a large spool gets a name in
 // the folder; a smaller one is written once.
 func (d *Dir) Put(e Envelope, content *blob.Spool) (name string, err error) {
-	name = fmt.Sprintf("in-%016x-%s", time.Now().UnixNano(), rand.Text()[:10])
+	name = inName()
 	if e.Kind == Out {
 		if e.Out == nil || e.Out.ID == 0 {
 			return "", errors.New("a message to send without its ID")
@@ -147,6 +198,9 @@ func (d *Dir) Put(e Envelope, content *blob.Spool) (name string, err error) {
 	data, err := json.Marshal(e)
 	if err != nil {
 		return "", err
+	}
+	if d.putLog && e.Kind == In && content != nil && e.Ref.Size <= logMax {
+		return d.log.put(data, content, e.Ref.Size)
 	}
 	if len(data) > inAttribute {
 		if err := d.write(name+envelopeFile, data); err != nil {
@@ -235,9 +289,12 @@ func syncDir(path string) error {
 	return errors.Join(f.Sync(), f.Close())
 }
 
-// Read opens a queue file. Close the file when done. It returns ErrDone for one that is done,
-// and an error of fs.ErrNotExist for one that is gone.
-func (d *Dir) Read(name string) (Envelope, *os.File, error) {
+// Read opens a queue file, or a message in the log. Close the message when done. It returns
+// ErrDone for one that is done, and an error of fs.ErrNotExist for one that is gone.
+func (d *Dir) Read(name string) (Envelope, Message, error) {
+	if n, ok := parseLogName(name); ok && d.log != nil {
+		return d.log.read(n)
+	}
 	f, err := os.Open(d.Path(name))
 	if err != nil {
 		return Envelope{}, nil, err
@@ -292,6 +349,9 @@ func Base(name string) string { return strings.TrimSuffix(name, newFile) }
 // Remove takes a file that is done out of the folder. Its envelope goes first: when the server
 // stops in between, the file is seen to be done.
 func (d *Dir) Remove(name string) error {
+	if n, ok := parseLogName(name); ok && d.log != nil {
+		return d.log.remove(n)
+	}
 	path := d.Path(name)
 	err := os.Remove(d.Path(Base(name) + envelopeFile))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -323,7 +383,16 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, check bool)) er
 	if _, err := unix.InotifyAddWatch(fd, d.path, unix.IN_CREATE|unix.IN_MOVED_TO); err != nil {
 		return err
 	}
+	// The writers of the log set an attribute after each sync.
+	logWatch, err := unix.InotifyAddWatch(fd, d.log.dir, unix.IN_ATTRIB|unix.IN_CREATE|unix.IN_MOVED_TO)
+	if err != nil {
+		return err
+	}
+	inLog := func(name string) { found(name, false) }
 	scan := func() error {
+		if err := d.log.scan(inLog); err != nil {
+			return err
+		}
 		entries, err := os.ReadDir(d.path)
 		if err != nil {
 			return err
@@ -361,6 +430,7 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, check bool)) er
 		if err != nil {
 			return err
 		}
+		logChanged := false
 		for at := 0; at+unix.SizeofInotifyEvent <= n; {
 			event := (*unix.InotifyEvent)(unsafe.Pointer(&buf[at]))
 			name := string(buf[at+unix.SizeofInotifyEvent : at+unix.SizeofInotifyEvent+int(event.Len)])
@@ -371,8 +441,17 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, check bool)) er
 				}
 				continue
 			}
+			if int(event.Wd) == logWatch {
+				logChanged = true
+				continue
+			}
 			if name = strings.TrimRight(name, "\x00"); message(name) {
 				found(name, false)
+			}
+		}
+		if logChanged {
+			if err := d.log.scan(inLog); err != nil {
+				return err
 			}
 		}
 	}
@@ -388,6 +467,10 @@ func (d *Dir) Removed(ctx context.Context, nudge chan<- struct{}) error {
 	events := os.NewFile(uintptr(fd), "inotify")
 	defer events.Close()
 	if _, err := unix.InotifyAddWatch(fd, d.path, unix.IN_DELETE); err != nil {
+		return err
+	}
+	// The role queue sets an attribute of a log file when it took messages in.
+	if _, err := unix.InotifyAddWatch(fd, d.log.dir, unix.IN_ATTRIB); err != nil {
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { events.SetReadDeadline(time.Now()) })

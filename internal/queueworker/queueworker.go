@@ -15,7 +15,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -174,8 +173,8 @@ func permanent(err error) bool {
 // giveUp moves a message to the folder failed when it was tried long enough, and tells whether
 // it did.
 func (w *Worker) giveUp(name string, err error, tries int) bool {
-	info, statErr := os.Stat(w.Dir.Path(name))
-	if statErr != nil || !(permanent(err) && tries >= permanentTries || time.Since(info.ModTime()) > lifetime) {
+	made, madeErr := w.Dir.Made(name)
+	if madeErr != nil || !(permanent(err) && tries >= permanentTries || time.Since(made) > lifetime) {
 		return false
 	}
 	if err := w.Dir.Fail(name, err.Error()); err != nil {
@@ -186,7 +185,7 @@ func (w *Worker) giveUp(name string, err error, tries int) bool {
 	w.Log.Error("a message in the queue folder failed for good, and is in the folder failed now", "name", name, "tries", tries, "error", err)
 	w.forget(name)
 	// Somebody can have put it back already, before it was forgotten.
-	if _, err := os.Stat(w.Dir.Path(name)); err == nil {
+	if w.Dir.Exists(name) {
 		w.found(name, false)
 	}
 	return true
@@ -195,7 +194,7 @@ func (w *Worker) giveUp(name string, err error, tries int) bool {
 // take takes a message into the database. adopted tells that its file is a blob now, or that
 // its bytes are in the blob store without a sync: SyncAdopted comes before the file goes.
 func (w *Worker) take(ctx context.Context, name string, check bool) (adopted bool, err error) {
-	e, f, err := w.Dir.Read(name)
+	e, m, err := w.Dir.Read(name)
 	if errors.Is(err, queuedir.ErrDone) {
 		return false, nil
 	}
@@ -205,31 +204,36 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 	if err != nil {
 		return false, err
 	}
-	defer f.Close()
+	defer m.Close()
 	var content *blob.Spool
+	var isBlob bool
 	if e.Ref != (blob.Ref{}) {
-		if check && !whole(f, e.Ref) {
+		if check && !whole(m, e.Ref) {
 			// Its sender never heard that it was safe.
 			w.Log.Warn("a queue file that is not whole is removed", "name", name)
 			return false, nil
 		}
-		// A blob store that cannot adopt it gets its bytes with the message: one that defers
-		// needs SyncAdopted too before the file goes.
-		switch err := w.Store.Adopt(w.Dir.Path(name), e.Ref.ID); {
+		// A blob store that cannot adopt it, or a message in the log, gets its bytes with the
+		// message: one that defers needs SyncAdopted too before it leaves the queue folder.
+		err := store.ErrNoAdopt
+		if !queuedir.InLog(name) {
+			err = w.Store.Adopt(w.Dir.Path(name), e.Ref.ID)
+		}
+		switch {
 		case err == nil:
-			adopted = true
+			adopted, isBlob = true, true
 		case errors.Is(err, store.ErrNoAdopt):
 			adopted = w.Store.Defers()
 		default:
 			return false, err
 		}
-		content = blob.FileSpool(f, e.Ref)
+		content = blob.ReaderSpool(m, nil, e.Ref)
 	}
 	var due []store.Due
 	switch {
 	case e.Kind == queuedir.In && e.Route != nil && content != nil:
 		var arrival store.Arrival
-		arrival, err = w.Store.DeliverQueued(ctx, name, *e.Route, e.Role, content, e.Received, e.Forwards, e.Junk)
+		arrival, err = w.Store.DeliverQueued(ctx, name, isBlob, *e.Route, e.Role, content, e.Received, e.Forwards, e.Junk)
 		if errors.Is(err, store.ErrExists) {
 			// It was taken in before the server stopped.
 			return adopted, nil
@@ -239,7 +243,7 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 				if len(route.Accounts) == 0 && len(e.Forwards) == 0 {
 					return adopted, errNowhere
 				}
-				if arrival, err = w.Store.DeliverQueued(ctx, name, route, e.Role, content, e.Received, e.Forwards, e.Junk); errors.Is(err, store.ErrExists) {
+				if arrival, err = w.Store.DeliverQueued(ctx, name, isBlob, route, e.Role, content, e.Received, e.Forwards, e.Junk); errors.Is(err, store.ErrExists) {
 					return adopted, nil
 				}
 			}
@@ -278,10 +282,10 @@ func (w *Worker) withoutRemoved(ctx context.Context, name string, route store.Ro
 	return route, true
 }
 
-// whole tells whether a file has the bytes of the hash.
-func whole(f *os.File, ref blob.Ref) bool {
+// whole tells whether a message has the bytes of the hash.
+func whole(m queuedir.Message, ref blob.Ref) bool {
 	h := sha256.New()
-	n, err := io.Copy(h, io.NewSectionReader(f, 0, 1<<62))
+	n, err := io.Copy(h, io.NewSectionReader(m, 0, 1<<62))
 	return err == nil && n == ref.Size && blob.ID(h.Sum(nil)) == ref.ID
 }
 
