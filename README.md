@@ -45,7 +45,8 @@ administrator or a control panel needs to do.
 
 There is a package for Debian and Ubuntu, and [docs/install.md](docs/install.md) goes from an empty
 machine to the first message. The server runs under systemd, as a user of its own that has no more
-rights than it needs.
+rights than it needs. A server with Postfix and Dovecot moves over with its accounts, passwords,
+aliases, mail and Sieve scripts: see [docs/migrate.md](docs/migrate.md).
 
 ## Development
 

@@ -206,6 +206,8 @@ wrong password, so nobody is blocked for that.
 - **Monitoring:** `http://127.0.0.1:8090/healthz` (misiv-server) and `http://127.0.0.1:8093/healthz`
   (misiv-queue) answer 200 as long as the database and the disk work. Mail that waits in
   `/var/lib/misiv-server/queue` for more than a few seconds means that misiv-queue does not run.
+- **From Postfix and Dovecot:** accounts, passwords, aliases, mail and Sieve scripts come along, see
+  [Moving from Postfix and Dovecot](migrate.md).
 - **A control panel** uses the [administration API](admin-api.md) on `127.0.0.1:8091`, with a key of
   `misiv-server key:add NAME`.
 - **OpenPGP keys** of the addresses can be [published here](openpgp.md), so that others can send them

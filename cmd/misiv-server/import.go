@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -68,6 +70,23 @@ type importer struct {
 // what is new there, changes the flags that changed and removes what is gone, until the account
 // is used here: see the usage of import:maildir.
 func importMaildir(ctx context.Context, s *store.Store, spooler *blob.Spooler, addr, dir string, out io.Writer) error {
+	return readable(importMaildirAs(ctx, s, spooler, addr, dir, out))
+}
+
+// readable says what to do about a file that this process may not read: as root it is the user
+// of the server by now.
+func readable(err error) error {
+	if errors.Is(err, fs.ErrPermission) {
+		name := "misiv-server"
+		if u, uerr := user.Current(); uerr == nil {
+			name = u.Username
+		}
+		return fmt.Errorf("%w: the user %s must be able to read the files, such as when they are copied with rsync --chown=%s:", err, name, name)
+	}
+	return err
+}
+
+func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler, addr, dir string, out io.Writer) error {
 	a, err := address.Parse(addr)
 	if err != nil {
 		return err
@@ -384,6 +403,10 @@ func copyCRLF(w io.Writer, name string) error {
 // the one above it, as Pigeonhole of Dovecot has them. A script that this server cannot run is
 // skipped, and said.
 func importSieve(ctx context.Context, s *store.Store, addr, dir string, out io.Writer) error {
+	return readable(importSieveAs(ctx, s, addr, dir, out))
+}
+
+func importSieveAs(ctx context.Context, s *store.Store, addr, dir string, out io.Writer) error {
 	a, err := address.Parse(addr)
 	if err != nil {
 		return err
