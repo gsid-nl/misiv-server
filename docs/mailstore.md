@@ -206,17 +206,24 @@ segments can come later, when it suits.
 - **Where:** `MISIV_MAILDIR` says where the maildir of an account is, such as `/var/vmail/%d/%n`
   (domain, the part before the @). An account can also have a path of its own, which
   `import:accounts` takes from the users file (the `maildir` of PostfixAdmin).
+- **How:** Misiv server keeps a file per message as it does with `files`, in `MISIV_DATA_DIR`,
+  and every file in a maildir is a hard link to one of those: no message is on the disk twice.
+  That needs `MISIV_DATA_DIR` on the same file system as the maildirs, and the maildirs owned by
+  the user Misiv server runs as (Linux only lets a user link files of its own); the server checks
+  both when it starts. To go back to Dovecot, Dovecot runs as that user too.
 - **Taking over:** `import:maildir --in-place` reads the folders, UIDs, flags, keywords and
-  subscriptions as `import:maildir` does now, but the messages stay where they are: the database
-  notes the file of each one instead of copying it.
-- **Writing as Dovecot does:** a new message goes through `tmp/` into `new/` (a file of the queue
-  folder becomes that file as it is, one hard link per account), flags are in the names of the
-  files in `cur/`, folders are `.Folder` directories, and `dovecot-uidlist`, `dovecot-keywords` and
+  subscriptions as `import:maildir` does now, but links the files instead of copying them.
+- **Writing as Dovecot does:** a new message is linked into `new/` (or into `cur/` once it has
+  flags) with a name as Dovecot gives them, flags are in the names of the files in `cur/`, folders
+  are `.Folder` directories, and `dovecot-uidlist`, `dovecot-keywords` and
   `subscriptions` stay up to date, under the lock file Dovecot uses. A message in two mailboxes
   (JMAP allows that) is a hard link in each. Dovecot can take over again with the same UIDs, and
   backups that copy the maildirs keep working.
 - **What stays in the database:** UIDs, flags, threads, the words for search: the database is
-  what counts, and the maildir is a copy of it that other tools can read. Keywords past the 26
+  what counts, and the maildir follows it. A task follows every account from the MODSEQ it got to
+  the last time: it links new messages in, renames files whose flags changed, moves files between
+  folders, removes expunged ones, and writes `dovecot-uidlist` for the folders it changed. Clients
+  of Misiv server do not wait for it; the maildir is behind by a second or so. Keywords past the 26
   that fit in the names of files are only in the database.
 - **Changes by others:** another program that writes in the maildir while Misiv server runs is not
   seen at once. Running `import:maildir --in-place` again finds what changed, as a second run of
