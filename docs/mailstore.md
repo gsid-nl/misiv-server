@@ -1,0 +1,192 @@
+# The mail store
+
+Status: design, being built (December 2026). This page says how Misiv server keeps the bytes of
+messages, why, and in which order it gets there. What it says about formats can change until the
+step that builds it is done.
+
+## Why
+
+Until now every message is a file of its own, named after the SHA-256 of its bytes, in
+`<data>/blobs/ab/abcd...`. All accounts that got the same message share the file. Everything that
+changes (mailboxes, UIDs, flags, keywords, threads) and every index (subject, sender, the words
+for search, the parsed structure) is in the database.
+
+That works, but it has three problems:
+
+- A backup of one account has to find thousands of files all over the disk: on a disk that turns,
+  one seek per message.
+- Every message costs a file: an inode, a name in a directory, and a commit of the journal of the
+  file system when it is synced.
+- Object storage (S3, WarrenFS) is slow for many small objects. It is made to write a large object
+  once and to read it often.
+
+So the bytes go into segments: large files per account, only ever written at their end, with the
+messages compressed. A prototype measured this on a server with two 7200 rpm disks in RAID 1, with
+a real mailbox of 15,220 messages (1,738 MB):
+
+| | a file per message | segments |
+|---|---|---|
+| import of the mailbox | 40.2 s | 15.0 s |
+| on the disk | 1,772 MB | 1,077 MB |
+| backup of the account, cache empty | 48.7 s | 8.8 s |
+| opening 2,000 messages at random, cache empty (p50) | 10.6 ms | 6.2 ms |
+| receiving, 1 session (with the queue log below) | 23 per s | 75 per s |
+| receiving, 10 sessions | 64 per s | 203 per s |
+| receiving, 100 sessions | 203 per s | 351 per s |
+
+Receiving is only faster when the queue folder writes a log as well, instead of a file per message:
+segments with the queue folder as it is receive as fast as files do, no faster.
+
+## What is where
+
+- **The database** keeps what it keeps now: everything that changes, and every index. It also gets
+  where the bytes of each message are: segment, offset and length.
+- **Segments** keep the bytes of messages, exactly as they came in: DKIM signatures, S/MIME and
+  OpenPGP, and what IMAP gives for `BODY[]` need every byte. A message is not cut into parts and
+  attachments are not kept apart: putting it together again byte for byte is a risk, and it gains
+  little. Uploads of JMAP go into the segments of their account too.
+- **Sieve scripts** stay in the database.
+
+The ID of a blob stays the SHA-256 of its bytes, so JMAP blob IDs and every table that names a blob
+stay as they are. What changes is that each account has its own copy of the bytes. A message to
+ten accounts on the same server is stored ten times; compression wins back more than that on
+almost every server.
+
+## Segments
+
+A segment belongs to one account and is a file in `<data>/store/<account>/<segment>.seg`. The
+database knows all segments (table `segments`) and the place of every blob of every account in
+them (table `blob_locations`).
+
+A segment starts with a header (`MISIVSEG`, the version of the format, the ID of the segment and
+of its account), then records one after the other. A segment that is sealed ends with a footer: the
+list of its records, and a checksum. A sealed segment never changes again; the only thing done to
+it later is punching holes where records were removed (see below).
+
+A record has a header of 52 bytes and then its data:
+
+| bytes | what |
+|---|---|
+| 4 | `MSR1` |
+| 1 | kind: message, upload |
+| 1 | compression: none, zstd, zstd in frames |
+| 2 | 0 |
+| 4 | length of the data |
+| 4 | length of the bytes before compression |
+| 4 | CRC-32C of the data and then the header, with this field 0 |
+| 32 | SHA-256 of the bytes before compression: the ID of the blob |
+
+The data is the message compressed with zstd, without a dictionary (one made from mail gained
+1.6% and cost 600 MB of memory). When compressing does not make it smaller, such as for a message
+that is mostly a JPEG, the bytes are kept as they are. A message of more than 1 MiB is compressed
+in frames of 1 MiB each, after a table with the length of every frame, so that reading a part of
+it (IMAP `BODY[]<start.length>`) only unpacks the frames it needs. A frame that does not get
+smaller is kept as it is; the table says which.
+
+A record does not depend on where it is: compaction and backup copy it as it is.
+
+With the SHA-256 and the CRC in every record, a segment says everything about itself: it can be
+checked, and read back, without the database.
+
+### Writing
+
+Each account has at most one segment that is not sealed, its active segment. Only the server that
+made it writes in it. It grows in steps with `fallocate` (1, 2, 4 ... 64 MiB), so that it gets
+space in one piece also when many accounts grow at the same time, and a small account does not take
+64 MiB. It is sealed when it is 64 MiB, or when it is a week old.
+
+The role queue writes the messages of a round at the end of the active segments of their
+accounts, syncs all those segments at the same time, and then commits the rows of the messages,
+their places, and the new size of each segment in one transaction. Only then are the messages done
+in the queue. When the server stops halfway, the active segment is cut back on start to the size
+the database has: what came after it is not known to anyone, and the queue still has it.
+
+### Reading
+
+The place is in the database; the server keeps the segments it reads open (a cache of file
+descriptors, not one per account) and reads with `pread`. A segment that is gone when it is opened
+was just compacted: the place is read again once.
+
+### Removing
+
+A blob that no message or upload of the account uses any more is removed from `blob_locations`, as
+`RemoveUnusedBlobs` does for files now, and its bytes are counted as dead in its segment.
+
+- A record of 256 KiB or more gets a hole punched in it at once (`fallocate` with
+  `FALLOC_FL_PUNCH_HOLE`): its space is free without writing anything else.
+- A sealed segment of which 40% or more is dead is compacted: its live records are written to a
+  new segment, that one is synced, the places move in one transaction, and the old segment is
+  removed.
+
+Mail helps here: almost everything that is removed is young (spam, the trash after 30 days,
+newsletters). Records that live through a compaction go to segments of an older generation, which
+seldom change again, so that a byte is written about once more on average, not over and over.
+
+Compaction runs in the background with a low priority for the disk, a few segments at a time.
+
+Until its hole is punched or its segment is compacted, a removed message is still in the bytes of
+the segment, as a file is on a disk until its blocks are used again. Encryption with a key per
+account would make removing the key enough; that is for later.
+
+### Checking
+
+A task reads the sealed segments now and then, and checks the CRC of every record. A record that
+does not match is reported; once segments are kept in more than one place, it is repaired from
+another.
+
+## The queue log
+
+The queue folder writes a file per message now, and syncs it before the sender hears that the
+message is safe. Instead, the messages that come in are written after each other in a log of
+64 MiB files, with their envelopes, and one `fdatasync` makes all of those that are waiting safe at
+the same time (group commit). A log file is written full of zeros before it is used, so that
+writing in it changes nothing but data and `fdatasync` needs no commit of the journal. A log file
+of which all messages are done is used again, not removed, so the zeros are written once.
+
+The role queue reads the records from the log, writes them into the segments, and marks them done
+after its transaction. A message of more than 4 MiB still gets a file of its own, so that it does
+not hold up the small ones behind it.
+
+## Backup and restore
+
+`account:backup ADDRESS DIR` and `domain:backup DOMAIN DIR` write a backup that is complete:
+everything needed to put the account back on any Misiv server, also to move it to another one.
+
+- The records of the blobs of the account, copied from its segments.
+- Everything of the account in the database: its addresses, password hash, quota, mailboxes with
+  their UIDVALIDITY and UIDNEXT, messages with their UIDs, flags, keywords, dates and threads,
+  Sieve scripts, identities, vacation response, forwards.
+- Not what is made from the bytes again (the parsed structure, the words for search): that is
+  done again on restore.
+
+A backup in a directory that has one already only adds the records it does not have yet, and
+writes the database part again. A compaction does not make it copy a segment again, since it
+copies records, not segments.
+
+`account:restore DIR [ADDRESS]` puts an account back from such a directory.
+
+The format gets a page of its own, `docs/backup-format.md`, with a version number. That format is
+something other mail servers could read and write as well; the format of the segments is not, and
+can change between versions of Misiv server.
+
+## Object storage
+
+Sealed segments do not change, which is what S3 and WarrenFS are good at: they can be copied there
+and read from there, with a cache on the local disk. Active segments and the queue log stay on the
+local disk. This comes after everything above.
+
+## Order of building
+
+Each step is a commit (or a few) with tests on MariaDB and MySQL, and where it matters a
+measurement on a real server.
+
+1. `internal/segment`: the format, writing, reading, cutting back on start, checking.
+2. The store: the tables `segments` and `blob_locations`, blobs of an account into its segments,
+   `OpenKnownBlob` looking there first. A setting chooses segments or files, files by default.
+3. The role queue writes into segments; the queue folder stays as it is.
+4. Removing: dead bytes, holes, compaction, the check.
+5. Moving the mail there is: a task in the background, per account. `import:maildir` writes into
+   segments.
+6. `account:backup`, `domain:backup`, `account:restore`, and `docs/backup-format.md`.
+7. The queue log.
+8. Segments in object storage.

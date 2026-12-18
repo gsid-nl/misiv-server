@@ -22,7 +22,8 @@ administrator or a control panel needs to do.
   web and mobile clients. No POP3.
 - **Mailboxes** (folders, UIDs, flags, accounts and domains) in MariaDB or MySQL.
 - **Messages** on local disk, in S3 (MinIO, Garage, Ceph, AWS), or in WarrenFS, GSID's
-  replicated file store (to be published).
+  replicated file store (to be published). They are moving to segments per account, for fast
+  backups per account and domain: see [docs/mailstore.md](docs/mailstore.md).
 - **Queues** (outgoing delivery with retries and bounces, incoming processing) in
   [LessorMQ](https://github.com/gsid-nl/lessormq). The first attempt at a delivery does not wait
   for it when the server that takes a message also delivers.
