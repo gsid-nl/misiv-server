@@ -832,7 +832,7 @@ func emailParse(ctx context.Context, c *call) (any, error) {
 				o[p] = nil
 			}
 		}
-		if err := c.showContent(ctx, v, o, ref, m); err != nil {
+		if err := c.showContent(ctx, v, o, ref, m, nil); err != nil {
 			return nil, err
 		}
 		parsed[id] = o

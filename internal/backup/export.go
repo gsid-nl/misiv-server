@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/maildir"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/uidset"
@@ -67,17 +68,25 @@ func eachMessage(ctx context.Context, s *store.Store, account, mailbox uint64, d
 			if err != nil {
 				return err
 			}
+			ids := make([]blob.ID, len(list))
+			for i := range list {
+				ids[i] = list[i].Blob.ID
+			}
+			blobs := s.OpenBlobs(ids)
 			for _, m := range list {
-				f, err := s.OpenKnownBlob(ctx, m.Blob.ID)
+				f, err := blobs.Open(ctx, m.Blob.ID)
 				if err != nil {
+					blobs.Close()
 					return fmt.Errorf("message %d: %w", m.UID, err)
 				}
 				err = do(m, f)
 				f.Close()
 				if err != nil {
+					blobs.Close()
 					return err
 				}
 			}
+			blobs.Close()
 			if len(list) < 1000 {
 				break
 			}

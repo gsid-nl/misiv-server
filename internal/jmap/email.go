@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
@@ -136,6 +137,16 @@ func emailGet(ctx context.Context, c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// What the database does not have is read from the messages, which are looked up together.
+	var blobs *store.BlobBatch
+	if v.content {
+		list := make([]blob.ID, 0, len(emails))
+		for _, e := range emails {
+			list = append(list, e.Blob.ID)
+		}
+		blobs = c.h.Store.OpenBlobs(list)
+		defer blobs.Close()
+	}
 	return c.get(state, ids, func(id string) (object, error) {
 		number, _ := parseID(emailPrefix, id)
 		e, ok := emails[number]
@@ -168,7 +179,7 @@ func emailGet(ctx context.Context, c *call) (any, error) {
 		if !v.content {
 			return o, nil
 		}
-		return o, c.showContent(ctx, v, o, blobRef{id: e.Blob.ID}, e.Content)
+		return o, c.showContent(ctx, v, o, blobRef{id: e.Blob.ID}, e.Content, blobs)
 	})
 }
 
@@ -192,8 +203,8 @@ func keywords(m store.Message) map[string]bool {
 
 // showContent adds the properties that are in the message itself. ref is the blob of the
 // message, which is only opened when the database does not have what is asked for.
-func (c *call) showContent(ctx context.Context, v *view, o object, ref blobRef, m *message.Content) error {
-	s := &shown{ctx: ctx, c: c, view: v, ref: ref, message: m}
+func (c *call) showContent(ctx context.Context, v *view, o object, ref blobRef, m *message.Content, blobs *store.BlobBatch) error {
+	s := &shown{ctx: ctx, c: c, view: v, ref: ref, message: m, blobs: blobs}
 	defer s.close()
 	var err error
 	for _, p := range v.email {
@@ -261,6 +272,8 @@ type shown struct {
 	view    *view
 	ref     blobRef
 	message *message.Content
+	// blobs opens the message, nil for one at a time.
+	blobs *store.BlobBatch
 
 	blob    *content
 	partIDs map[*message.Part]string
@@ -276,7 +289,13 @@ func (s *shown) close() {
 // read gives some bytes of the message.
 func (s *shown) read(start, end int64) (io.Reader, error) {
 	if s.blob == nil {
-		file, err := s.c.h.Store.OpenKnownBlob(s.ctx, s.ref.id)
+		var file blob.File
+		var err error
+		if s.blobs != nil {
+			file, err = s.blobs.Open(s.ctx, s.ref.id)
+		} else {
+			file, err = s.c.h.Store.OpenKnownBlob(s.ctx, s.ref.id)
+		}
 		if err != nil {
 			return nil, err
 		}

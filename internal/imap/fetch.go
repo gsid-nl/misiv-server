@@ -151,6 +151,9 @@ type telling struct {
 	// turn is closed when all that comes before this is written, and done when this is ready.
 	turn, done chan struct{}
 
+	// blobs opens the messages, when the items need them.
+	blobs *store.BlobBatch
+
 	// gone is how many messages are not there any more.
 	gone, unreadable int
 	// broken is why nothing can be written any more, and err why this stopped.
@@ -263,6 +266,14 @@ func (t *telling) tell() error {
 		return err
 	}
 	t.gone = t.seqs.Len() - len(list)
+	if t.file {
+		ids := make([]blob.ID, len(list))
+		for i := range list {
+			ids[i] = list[i].Blob.ID
+		}
+		t.blobs = t.Store.OpenBlobs(ids)
+		defer t.blobs.Close()
+	}
 	var seen map[uint32]bool
 	if t.sees {
 		if seen, err = t.setSeen(t.ctx, list); err != nil {
@@ -425,7 +436,7 @@ func (m *fetched) prepare() (err error) {
 		}
 	}
 	if m.telling.file {
-		if m.file, err = m.Store.OpenKnownBlob(m.ctx, m.Blob.ID); err != nil {
+		if m.file, err = m.blobs.Open(m.ctx, m.Blob.ID); err != nil {
 			return err
 		}
 		if m.start, err = m.read(m.start, 0, min(m.Blob.Size, startSize)); err != nil {

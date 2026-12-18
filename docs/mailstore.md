@@ -124,9 +124,14 @@ stopped is free again, and the next one that writes for the account goes on in i
 
 ### Reading
 
-The place is in the database; the server keeps the segments it reads open (a cache of file
-descriptors, not one per account) and reads with `pread`. A segment that is gone when it is opened
-was just compacted: the place is read again once.
+The place is in the database, and the record is read with `pread`. A segment that is gone when it
+is opened was just compacted: the place is read again once.
+
+Looking up a place is a query, which costs more than reading a small message from a file: on a
+test machine 65 µs of the 90 µs. A command about many messages, such as a FETCH of the headers of
+5000, makes a batch: one query per thousand places, and the segment stays open while the messages
+after each other are in it, as mail that came in after each other is. That is 9.5 µs a message. A
+place that a compaction changed since is looked up again, one at a time.
 
 ### Removing
 

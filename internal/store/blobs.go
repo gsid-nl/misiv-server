@@ -265,6 +265,48 @@ func (s *Store) PendingContent(ctx context.Context, ids []blob.ID) (map[blob.ID]
 	})
 }
 
+// BlobBatch opens the blobs of many messages, such as for one FETCH: a blob store that looks up
+// where its blobs are does that for all of them at once, when the first one is opened. One
+// goroutine uses it.
+type BlobBatch struct {
+	s     *Store
+	ids   []blob.ID
+	batch blob.Batch
+}
+
+// OpenBlobs makes a batch for the blobs ids, which messages use, as OpenKnownBlob opens them.
+func (s *Store) OpenBlobs(ids []blob.ID) *BlobBatch {
+	return &BlobBatch{s: s, ids: ids}
+}
+
+// Open opens a blob, of the batch or not.
+func (b *BlobBatch) Open(ctx context.Context, id blob.ID) (blob.File, error) {
+	if b.ids != nil {
+		if batcher, ok := b.s.blobs.(blob.Batcher); ok && len(b.ids) > 1 {
+			batch, err := batcher.Batch(ctx, b.ids)
+			if err != nil {
+				return nil, err
+			}
+			b.batch = batch
+		}
+		b.ids = nil
+	}
+	if b.batch != nil {
+		if f, err := b.batch.Open(ctx, id); !errors.Is(err, blob.ErrNotFound) {
+			return f, err
+		}
+	}
+	return b.s.OpenKnownBlob(ctx, id)
+}
+
+// Close lets go of what the batch has open; files it opened stay open until they are closed.
+func (b *BlobBatch) Close() error {
+	if b.batch == nil {
+		return nil
+	}
+	return b.batch.Close()
+}
+
 // OpenBlob opens a blob for an account: one of its messages, something it uploaded, or one of
 // its Sieve scripts. The ID of a blob is no secret, so for any other it is ErrNotFound.
 func (s *Store) OpenBlob(ctx context.Context, account uint64, id blob.ID) (blob.File, error) {

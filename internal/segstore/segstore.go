@@ -671,9 +671,10 @@ func (s *Store) Record(ctx context.Context, id blob.ID) (*segment.Segment, int64
 }
 
 // file is a blob that keeps its segment open until it is closed.
+// file is a blob in a segment; closing it closes the segment, or lets go of it.
 type file struct {
 	blob.File
-	seg *segment.Segment
+	seg io.Closer
 }
 
 func (f file) Close() error { return errors.Join(f.File.Close(), f.seg.Close()) }

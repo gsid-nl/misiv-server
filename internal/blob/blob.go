@@ -107,6 +107,19 @@ type Deferrer interface {
 	SyncDeferred() error
 }
 
+// Batcher is a Store that looks up where blobs are: it does that for many at once, such as for all
+// the messages of one FETCH.
+type Batcher interface {
+	Batch(ctx context.Context, ids []ID) (Batch, error)
+}
+
+// Batch opens the blobs it was made for. ErrNotFound means: not as the batch knew it, so open it
+// from the Store.
+type Batch interface {
+	Open(ctx context.Context, id ID) (File, error)
+	Close() error
+}
+
 // Placer is a Store that can give a blob its place before its bytes are safe. The database can
 // commit the message then while they go to the disk, and the server answers when both are done:
 // one wait for the disk instead of two.
