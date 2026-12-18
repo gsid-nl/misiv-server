@@ -143,8 +143,10 @@ What the maildir has: the folders as `.Folder.Child` (a dot in a name becomes `_
 with the UIDs of the server, `dovecot-keywords` and `subscriptions`. A message that is new on the
 server is linked into `cur/`. A file that another program puts in a maildir is left alone; a new
 round of `import:maildir --in-place` takes it in. A message of Dovecot whose lines end in LF stays
-so on the disk, and the server gives it with CRLF, as Dovecot does. A removed account keeps its
-maildir: remove it by hand.
+so on the disk, and the server gives it with CRLF, as Dovecot does. The maildir of a removed
+account goes once the worker removed its mail. One that a new account with the same address has
+by then stays, and so does one outside the directory where `MISIV_MAILDIR` starts: the log says
+where that is, to remove it by hand.
 
 Back to Dovecot: stop Misiv server, give the maildirs back to the user of Dovecot (or let Dovecot
 run as `misiv-server`), and let it read them again with `doveadm force-resync -A '*'`.

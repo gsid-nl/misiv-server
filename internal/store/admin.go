@@ -362,6 +362,11 @@ func (s *Store) EmptyRemovedAccount(ctx context.Context) (worked bool, err error
 		if more, err := s.emptyAccount(ctx, tx, account); err != nil || more {
 			return err
 		}
+		// Its maildir goes from the disk after this, with MISIV_MAIL_STORE maildir.
+		if _, err := tx.ExecContext(ctx, "INSERT INTO maildir_removals (path, removed_at) SELECT path, ? FROM maildirs WHERE account_id = ? AND path <> ''",
+			s.now(), account); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, "DELETE FROM accounts WHERE id = ?", account)
 		return err
 	})

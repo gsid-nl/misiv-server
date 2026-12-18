@@ -25,11 +25,11 @@ type MaildirAccount struct {
 }
 
 // MaildirAccounts gives the accounts whose maildir is behind, at most limit after the account
-// after.
+// after. An account that was removed is not one of them: its maildir goes, see MaildirRemovals.
 func (s *Store) MaildirAccounts(ctx context.Context, after uint64, limit int) ([]MaildirAccount, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT a.id, COALESCE(md.path, ''), COALESCE(md.synced_modseq, 0), a.modseq
 		FROM accounts a LEFT JOIN maildirs md ON md.account_id = a.id
-		WHERE a.id > ? AND (md.account_id IS NULL OR a.modseq > md.synced_modseq) ORDER BY a.id LIMIT ?`, after, limit)
+		WHERE a.id > ? AND a.removed_at IS NULL AND (md.account_id IS NULL OR a.modseq > md.synced_modseq) ORDER BY a.id LIMIT ?`, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -55,6 +55,37 @@ func (s *Store) SetMaildir(ctx context.Context, account uint64, path string) err
 	if db.IsMissingParent(err) {
 		return fmt.Errorf("account %d: %w", account, ErrNotFound)
 	}
+	return err
+}
+
+// MaildirRemoval is the maildir of an account that was removed.
+type MaildirRemoval struct {
+	ID   uint64
+	Path string
+	// InUse: an account that is there has this maildir now, such as a new one with the same
+	// address.
+	InUse bool
+}
+
+// MaildirRemovals gives at most limit maildirs of accounts that were removed.
+func (s *Store) MaildirRemovals(ctx context.Context, limit int) ([]MaildirRemoval, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id, r.path, EXISTS (SELECT 1 FROM maildirs md WHERE md.path = r.path)
+		FROM maildir_removals r ORDER BY r.id LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	var list []MaildirRemoval
+	return list, scanAll(rows, func() error {
+		var r MaildirRemoval
+		err := rows.Scan(&r.ID, &r.Path, &r.InUse)
+		list = append(list, r)
+		return err
+	})
+}
+
+// MaildirRemoved says that the maildir of a removal is gone.
+func (s *Store) MaildirRemoved(ctx context.Context, id uint64) error {
+	_, err := s.exec(ctx, "DELETE FROM maildir_removals WHERE id = ?", id)
 	return err
 }
 

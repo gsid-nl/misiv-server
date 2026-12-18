@@ -53,8 +53,7 @@ const failPause = time.Minute
 // where they start must be on the same file system, and belong to the user the server runs as,
 // as Linux only lets a user link files of its own.
 func Check(blobs *blob.Disk, template string) error {
-	top, _, _ := strings.Cut(template, "%")
-	top = filepath.Dir(top + "x")
+	top := top(template)
 	info, err := os.Stat(top)
 	if err != nil {
 		return fmt.Errorf("the maildirs: %w", err)
@@ -76,6 +75,12 @@ func Check(blobs *blob.Disk, template string) error {
 	return nil
 }
 
+// top is the directory where the maildirs of a template start.
+func top(template string) string {
+	top, _, _ := strings.Cut(template, "%")
+	return filepath.Dir(top + "x")
+}
+
 // Path gives the maildir of an address by the template.
 func Path(template, local, domain string) string {
 	return strings.NewReplacer("%d", domain, "%n", local, "%u", local+"@"+domain, "%%", "%").Replace(template)
@@ -88,6 +93,9 @@ func (s *Sync) Run(ctx context.Context) error {
 	defer s.mu.Unlock()
 	if s.whole == nil {
 		s.whole, s.failed = map[uint64]bool{}, map[uint64]time.Time{}
+	}
+	if err := s.removeGone(ctx); err != nil {
+		return err
 	}
 	after := uint64(0)
 	for {
@@ -114,6 +122,38 @@ func (s *Sync) Run(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// removeGone removes the maildirs of accounts that were removed: only a maildir where the
+// maildirs of the template are, and not one that an account that is there has now.
+func (s *Sync) removeGone(ctx context.Context) error {
+	list, err := s.Store.MaildirRemovals(ctx, 100)
+	if err != nil {
+		return err
+	}
+	top := top(s.Template)
+	for _, r := range list {
+		path := filepath.Clean(r.Path)
+		inside := filepath.IsAbs(path) && strings.HasPrefix(path, top+string(filepath.Separator)) && path == r.Path
+		switch {
+		case r.InUse:
+		case !inside:
+			s.Log.Warn("the maildir of a removed account is not where the maildirs are: remove it by hand", "path", r.Path, "maildirs", top)
+		case !exists(filepath.Join(path, "cur")):
+			if exists(path) {
+				s.Log.Warn("the maildir of a removed account is not a maildir: remove it by hand", "path", path)
+			}
+		default:
+			if err := os.RemoveAll(path); err != nil {
+				return err
+			}
+			s.Log.Info("the maildir of a removed account was removed", "path", path)
+		}
+		if err := s.Store.MaildirRemoved(ctx, r.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // errBehind: a blob is in the database still, so not in a file that a maildir can link to.

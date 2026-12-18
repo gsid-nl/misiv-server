@@ -315,3 +315,72 @@ func TestRefuse(t *testing.T) {
 		t.Error("a lost message is not an error")
 	}
 }
+
+// The maildir of a removed account goes, but not one that a new account with the same address has.
+func TestRemoved(t *testing.T) {
+	f := newFixture(t)
+	f.run()
+	if _, err := os.Stat(filepath.Join(f.root, "cur")); err != nil {
+		t.Fatal(err)
+	}
+	remove := func(account uint64) {
+		t.Helper()
+		if err := f.store.RemoveAccount(f.ctx, account); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			worked, err := f.store.EmptyRemovedAccount(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !worked {
+				break
+			}
+		}
+	}
+	remove(f.account)
+	f.run()
+	if _, err := os.Stat(f.root); !os.IsNotExist(err) {
+		t.Fatalf("the maildir of the removed account: %v", err)
+	}
+	if list, err := f.store.MaildirRemovals(f.ctx, 10); err != nil || len(list) != 0 {
+		t.Fatalf("removals left: %+v, %v", list, err)
+	}
+
+	// Removed and made again before the worker came by: the new account keeps the maildir.
+	ada, _ := address.Parse("ada@example.com")
+	again, err := f.store.AddAccount(f.ctx, store.NewAccount{Address: ada})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.run()
+	bob, _ := address.Parse("bob@example.com")
+	other, err := f.store.AddAccount(f.ctx, store.NewAccount{Address: bob})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.run()
+	if err := f.store.SetMaildir(f.ctx, other, f.root); err != nil {
+		t.Fatal(err)
+	}
+	remove(again)
+	f.run()
+	if _, err := os.Stat(filepath.Join(f.root, "cur")); err != nil {
+		t.Fatalf("a maildir that an account has: %v", err)
+	}
+
+	// Not where the maildirs are: left alone.
+	outside := t.TempDir()
+	os.Mkdir(filepath.Join(outside, "cur"), 0o700)
+	if err := f.store.SetMaildir(f.ctx, other, outside); err != nil {
+		t.Fatal(err)
+	}
+	remove(other)
+	f.run()
+	if _, err := os.Stat(filepath.Join(outside, "cur")); err != nil {
+		t.Fatalf("a maildir outside: %v", err)
+	}
+	if list, err := f.store.MaildirRemovals(f.ctx, 10); err != nil || len(list) != 0 {
+		t.Fatalf("removals left: %+v, %v", list, err)
+	}
+}
