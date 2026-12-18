@@ -35,14 +35,28 @@ func sayBackup(out io.Writer, a address.Address, dir string, stats backup.Stats)
 	}
 }
 
-func backupAccount(ctx context.Context, s *server.Server, addr, dir string, out io.Writer) error {
+func backupAccount(ctx context.Context, s *server.Server, format, addr, dir string, out io.Writer) error {
 	a, err := address.Parse(addr)
 	if err != nil {
 		return err
 	}
-	stats, err := backup.Write(ctx, backupOptions(s), a, dir)
+	var stats backup.Stats
+	switch format {
+	case "":
+		stats, err = backup.Write(ctx, backupOptions(s), a, dir)
+	case "maildir":
+		stats, err = backup.ExportMaildir(ctx, backupOptions(s), a, dir)
+	case "mbox":
+		stats, err = backup.ExportMbox(ctx, backupOptions(s), a, dir)
+	default:
+		return fmt.Errorf("--format %s: maildir or mbox", format)
+	}
 	if err != nil {
 		return err
+	}
+	if format != "" {
+		fmt.Fprintf(out, "%s: %d messages (%.1f MB) as %s in %s\n", a, stats.Messages, float64(stats.Bytes)/1e6, format, dir)
+		return nil
 	}
 	sayBackup(out, a, dir, stats)
 	return nil
@@ -75,4 +89,12 @@ func restoreAccount(ctx context.Context, s *server.Server, spooler *blob.Spooler
 	}
 	fmt.Fprintf(out, "%s is back: %d messages in %d mailboxes\n", done.Address, done.Messages, done.Mailboxes)
 	return nil
+}
+
+func importMbox(ctx context.Context, s *server.Server, spooler *blob.Spooler, addr, path string, out io.Writer) error {
+	a, err := address.Parse(addr)
+	if err != nil {
+		return err
+	}
+	return backup.ImportMbox(ctx, backup.RestoreOptions{Store: s.Store, Spooler: spooler, Out: out}, a, path)
 }

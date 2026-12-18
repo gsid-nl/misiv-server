@@ -226,14 +226,20 @@ can change between versions of Misiv server.
 Not every tool reads that format, so a backup or export can also be written in the two formats
 that almost every mail program and server knows, and read back from them:
 
-- **Maildir** (`--format maildir`), as Dovecot writes it: a file per message, folders as
-  `.Folder`, flags in the names of the files, and `dovecot-uidlist`, `dovecot-keywords` and
-  `subscriptions` next to them, so that UIDs, keywords and subscriptions stay. Sieve scripts go to
-  `sieve/`, as `import:sieve` reads them. `import:maildir` reads it back, as it does now.
-- **mbox** (`--format mbox`, the mboxrd kind of RFC 4155): a file per folder, with the flags in
-  `Status`, `X-Status` and `X-Keywords` headers, as Thunderbird and mutt read them. UIDs do not
-  fit in mbox, so a client that reads the account again after a restore from mbox loads it again.
-  `import:mbox` reads it.
+- **Maildir** (`account:backup --format maildir ADDRESS DIR`), as Dovecot writes it: a file per
+  message, folders as `.Folder`, flags and up to 26 keywords in the names of the files, and
+  `dovecot-uidlist`, `dovecot-keywords` and `subscriptions` next to them, so that UIDs, keywords
+  and subscriptions stay. Sieve scripts go to `sieve/` with `.dovecot.sieve` pointing to the
+  active one, as `import:sieve` reads them. `import:maildir` reads it back. A dot in the name of a
+  folder becomes `_`, since maildir uses it between the names of a path. DIR must not have a
+  maildir yet.
+- **mbox** (`account:backup --format mbox ADDRESS DIR`, the mboxrd kind of RFC 4155): a file per
+  folder (`INBOX.mbox`, `Projects/2026.mbox`), lines ending in LF, with the flags in `Status`,
+  `X-Status` and `X-Keywords` headers, as Thunderbird and mutt read them. UIDs do not fit in mbox,
+  so a client that reads the account again after a restore from mbox loads it again.
+  `import:mbox ADDRESS PATH` reads a file into the folder of its name, or every mbox in a
+  directory, also a folder of Thunderbird (`Folder` with `Folder.sbd/`, the flags in
+  `X-Mozilla-Status` and `X-Mozilla-Keys`). It adds every message again when it runs again.
 
 Neither keeps everything that the backup format keeps (forwards, identities, the password hash),
 so a backup to restore an account is in the backup format, and these are for people and tools that

@@ -100,7 +100,9 @@ const usage = `misiv-server [--config FILE] COMMAND
   stats [DOMAIN]              show how much mail came in, was sent, delivered, refused or bounced, and how much
                               was spam: today, in the last 7 days and in the last 30, for all domains or for one
   account:backup ADDRESS DIR  write a backup of the account in DIR, as docs/backup-format.md says: everything to make
-                              it again, here or on another server. Again into the same DIR only adds what is new
+                              it again, here or on another server. Again into the same DIR only adds what is new.
+                              --format maildir or mbox (before ADDRESS): only the mail, in a format that other
+                              programs read; maildir as Dovecot keeps it, mbox a file per folder. In an empty DIR
   domain:backup DOMAIN DIR    the same for every account of DOMAIN, each in DIR/ADDRESS
   account:restore DIR [ADDRESS]  make the account of the backup in DIR again, under ADDRESS instead of its own when
                               given. It must not exist yet
@@ -114,6 +116,8 @@ const usage = `misiv-server [--config FILE] COMMAND
                               gone there since. Not any more once the account gets mail here.
                               --in-place (before ADDRESS, with MISIV_MAIL_STORE=maildir): leave the mail where it is,
                               and keep DIR up to date as the maildir of the account from now on
+  import:mbox ADDRESS PATH    add the mail of the mbox file PATH to the folder with its name, or of every mbox in the
+                              folder PATH (also of Thunderbird). Again: everything again
   import:sieve ADDRESS DIR    copy the Sieve scripts in DIR (NAME.sieve) into the account of ADDRESS, and make the one
                               active that .dovecot.sieve in DIR or the folder above it points to
   version
@@ -155,7 +159,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1}, "store:move": {0, 0}, "account:backup": {2, 2}, "domain:backup": {2, 2}, "account:restore": {1, 2}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
+		"stats": {0, 1}, "store:move": {0, 0}, "account:backup": {2, 4}, "import:mbox": {2, 2}, "domain:backup": {2, 2}, "account:restore": {1, 2}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -270,7 +274,14 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		return showStats(ctx, s.Store, domain, out)
 	case "account:backup":
-		return backupAccount(ctx, s, args[0], args[1], out)
+		format := ""
+		if args[0] == "--format" && len(args) == 4 {
+			format, args = args[1], args[2:]
+		}
+		if len(args) != 2 {
+			return fmt.Errorf("account:backup [--format maildir|mbox] ADDRESS DIR\n\n%s", usage)
+		}
+		return backupAccount(ctx, s, format, args[0], args[1], out)
 	case "domain:backup":
 		return backupDomain(ctx, s, args[0], args[1], out)
 	case "account:restore":
@@ -305,6 +316,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return err
 		}
 		return importMaildir(ctx, s.Store, spooler, args[0], args[1], inPlace, out)
+	case "import:mbox":
+		spooler, err := blob.NewSpooler(filepath.Join(c.DataDir, "spool"))
+		if err != nil {
+			return err
+		}
+		return importMbox(ctx, s, spooler, args[0], args[1], out)
 	case "import:accounts":
 		return importAccounts(ctx, s.Store, args[0], out)
 	case "import:aliases":
