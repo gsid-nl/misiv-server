@@ -60,8 +60,8 @@ them (table `blob_locations`).
 
 A segment starts with a header (`MISIVSEG`, the version of the format, the ID of the segment and
 of its account), then records one after the other. A segment that is sealed ends with a footer: the
-list of its records, and a checksum. A sealed segment never changes again; the only thing done to
-it later is punching holes where records were removed (see below).
+list of its records, and a checksum. A sealed segment never changes again, except that records
+are marked as removed and get a hole punched in them (see below).
 
 A record has a header of 52 bytes and then its data:
 
@@ -70,7 +70,8 @@ A record has a header of 52 bytes and then its data:
 | 4 | `MSR1` |
 | 1 | kind: message, upload |
 | 1 | compression: none, zstd, zstd in frames |
-| 2 | 0 |
+| 1 | flags: removed |
+| 1 | 0 |
 | 4 | length of the data |
 | 4 | length of the bytes before compression |
 | 4 | CRC-32C of the data and then the header, with this field 0 |
@@ -79,7 +80,7 @@ A record has a header of 52 bytes and then its data:
 The data is the message compressed with zstd, without a dictionary (one made from mail gained
 1.6% and cost 600 MB of memory). When compressing does not make it smaller, such as for a message
 that is mostly a JPEG, the bytes are kept as they are. A message of more than 1 MiB is compressed
-in frames of 1 MiB each, after a table with the length of every frame, so that reading a part of
+in frames of 1 MiB each, followed by a table with the length of every frame, so that reading a part of
 it (IMAP `BODY[]<start.length>`) only unpacks the frames it needs. A frame that does not get
 smaller is kept as it is; the table says which.
 
@@ -112,8 +113,9 @@ was just compacted: the place is read again once.
 A blob that no message or upload of the account uses any more is removed from `blob_locations`, as
 `RemoveUnusedBlobs` does for files now, and its bytes are counted as dead in its segment.
 
-- A record of 256 KiB or more gets a hole punched in it at once (`fallocate` with
-  `FALLOC_FL_PUNCH_HOLE`): its space is free without writing anything else.
+- A record of 256 KiB or more is marked as removed in its header, and gets a hole punched in its
+  data at once (`fallocate` with `FALLOC_FL_PUNCH_HOLE`): its space is free without writing
+  anything else. The header stays, so that the records after it can still be found.
 - A sealed segment of which 40% or more is dead is compacted: its live records are written to a
   new segment, that one is synced, the places move in one transaction, and the old segment is
   removed.
