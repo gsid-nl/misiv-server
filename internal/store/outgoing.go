@@ -118,7 +118,12 @@ func (s *Store) addOutgoingFrom(ctx context.Context, o NewOutgoing, queued bool)
 	if err != nil {
 		return 0, nil, err
 	}
-	incoming.early, incoming.placed = !queued, queued && s.adopts()
+	incoming.early = !queued
+	if queued {
+		if err := s.placeQueued(blob.ForAccount(ctx, o.Account), incoming); err != nil {
+			return 0, nil, err
+		}
+	}
 	if err := s.number(ctx, &o); err != nil {
 		return 0, nil, err
 	}

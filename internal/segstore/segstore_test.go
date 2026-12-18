@@ -287,3 +287,90 @@ func TestAtTheSameTime(t *testing.T) {
 		}
 	}
 }
+
+// PutDeferred writes without a sync, and SyncDeferred syncs. After the machine stopped before the
+// sync, a blob that the database knows without its bytes is written again when it comes again
+// from the queue folder.
+func TestPutDeferred(t *testing.T) {
+	f := newFixture(t)
+	putDeferred := func(data []byte) blob.ID {
+		t.Helper()
+		spool := f.spooler.New(int64(len(data)))
+		spool.Write(data)
+		if err := spool.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.PutDeferred(blob.ForAccount(f.ctx, 5), spool); err != nil {
+			t.Fatal(err)
+		}
+		return blob.ID(sha256.Sum256(data))
+	}
+	first, second := noise(3000, 1), noise(5000, 2)
+	a, b := putDeferred(first), putDeferred(second)
+	active := f.active[5]
+	if active.synced >= active.written.Load() {
+		t.Fatal("synced before SyncDeferred")
+	}
+	if err := f.SyncDeferred(); err != nil {
+		t.Fatal(err)
+	}
+	if active.synced != active.written.Load() {
+		t.Fatalf("synced up to %d of %d", active.synced, active.written.Load())
+	}
+	if !bytes.Equal(f.read(a), first) || !bytes.Equal(f.read(b), second) {
+		t.Fatal("not what was written")
+	}
+	var old uint64
+	var at, length int64
+	f.db.QueryRowContext(f.ctx, "SELECT segment_id, position, length FROM blob_locations WHERE hash = ?", a[:]).Scan(&old, &at, &length)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// What reached the disk: a byte of a is wrong, and b is not there at all.
+	path := f.path(5, old)
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte{0xff}, at+segment.RecordHeaderSize+100); err != nil {
+		t.Fatal(err)
+	}
+	var bAt int64
+	f.db.QueryRowContext(f.ctx, "SELECT position FROM blob_locations WHERE hash = ?", b[:]).Scan(&bAt)
+	if err := file.Truncate(bAt + 10); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+
+	again, err := New(f.db, f.dir, "test", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Store = again
+	if putDeferred(first) != a || putDeferred(second) != b {
+		t.Fatal("other blobs")
+	}
+	if err := f.SyncDeferred(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(f.read(a), first) || !bytes.Equal(f.read(b), second) {
+		t.Fatal("not written again")
+	}
+	if n := f.count("SELECT COUNT(*) FROM blob_locations WHERE segment_id = ?", old); n != 0 {
+		t.Errorf("%d blobs still have their place in the segment that lost them", n)
+	}
+	if n := f.count("SELECT dead FROM segments WHERE id = ?", old); n < int(length) {
+		t.Errorf("%d dead bytes in the segment that lost them", n)
+	}
+	// A whole one stays where it is.
+	var now uint64
+	f.db.QueryRowContext(f.ctx, "SELECT segment_id FROM blob_locations WHERE hash = ?", a[:]).Scan(&now)
+	putDeferred(first)
+	if n := f.count("SELECT COUNT(*) FROM blob_locations WHERE hash = ? AND segment_id = ?", a[:], now); n != 1 {
+		t.Error("a whole record was written again")
+	}
+	if n := f.count("SELECT COUNT(*) FROM segments WHERE account_id = 5"); n != 2 {
+		t.Errorf("%d segments", n)
+	}
+}

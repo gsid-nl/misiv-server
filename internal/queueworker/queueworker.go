@@ -192,7 +192,8 @@ func (w *Worker) giveUp(name string, err error, tries int) bool {
 	return true
 }
 
-// take takes a message into the database. adopted tells that its file is a blob now.
+// take takes a message into the database. adopted tells that its file is a blob now, or that
+// its bytes are in the blob store without a sync: SyncAdopted comes before the file goes.
 func (w *Worker) take(ctx context.Context, name string, check bool) (adopted bool, err error) {
 	e, f, err := w.Dir.Read(name)
 	if errors.Is(err, queuedir.ErrDone) {
@@ -212,11 +213,14 @@ func (w *Worker) take(ctx context.Context, name string, check bool) (adopted boo
 			w.Log.Warn("a queue file that is not whole is removed", "name", name)
 			return false, nil
 		}
-		// A blob store that cannot adopt it gets its bytes with the message.
+		// A blob store that cannot adopt it gets its bytes with the message: one that defers
+		// needs SyncAdopted too before the file goes.
 		switch err := w.Store.Adopt(w.Dir.Path(name), e.Ref.ID); {
 		case err == nil:
 			adopted = true
-		case !errors.Is(err, store.ErrNoAdopt):
+		case errors.Is(err, store.ErrNoAdopt):
+			adopted = w.Store.Defers()
+		default:
 			return false, err
 		}
 		content = blob.FileSpool(f, e.Ref)

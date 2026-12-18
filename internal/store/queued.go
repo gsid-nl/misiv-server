@@ -147,13 +147,43 @@ func (s *Store) adoptFile(name string, m *incoming) error {
 	return nil
 }
 
-// SyncAdopted makes what Adopt did safe, see blob.Disk.SyncAdopted.
-func (s *Store) SyncAdopted() error {
-	a, ok := s.blobs.(Adopter)
-	if !ok {
-		return ErrNoAdopt
+// Defers tells whether the blob store writes the bytes of a queue file with its message without
+// waiting for the disk, see blob.Deferrer: SyncAdopted makes them safe, before the file goes.
+func (s *Store) Defers() bool {
+	_, ok := s.blobs.(blob.Deferrer)
+	return ok && !s.adopts()
+}
+
+// placeQueued gives the blob of a message from the queue folder its place before the transaction
+// that adds the message, where the queue file keeps its bytes safe until SyncAdopted: the blob
+// store adopted the file, or writes the bytes without waiting for the disk. Otherwise they go to
+// the blob store with the message, as those of any other.
+func (s *Store) placeQueued(ctx context.Context, m *incoming) error {
+	if s.adopts() {
+		m.placed = true
+		return nil
 	}
-	return a.SyncAdopted()
+	d, ok := s.blobs.(blob.Deferrer)
+	if !ok || m.content == nil {
+		return nil
+	}
+	if err := d.PutDeferred(ctx, m.content); err != nil {
+		return fmt.Errorf("blob %s: %w", m.ref.ID, err)
+	}
+	m.placed = true
+	return nil
+}
+
+// SyncAdopted makes what Adopt did safe, see blob.Disk.SyncAdopted, or what placeQueued wrote,
+// see blob.Deferrer.
+func (s *Store) SyncAdopted() error {
+	if a, ok := s.blobs.(Adopter); ok {
+		return a.SyncAdopted()
+	}
+	if d, ok := s.blobs.(blob.Deferrer); ok {
+		return d.SyncDeferred()
+	}
+	return ErrNoAdopt
 }
 
 // Durable tells how long after a commit the database has it on its disk at the latest: 0 when

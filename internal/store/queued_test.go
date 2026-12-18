@@ -50,9 +50,13 @@ func TestOutgoingID(t *testing.T) {
 	}
 }
 
-// adopt puts text in a file, as the queue folder does, and makes it a blob.
+// adopt puts text in a file, as the queue folder does, and makes it a blob. A blob store that
+// defers gets the bytes with the message instead.
 func (f *fixture) adopt(text string) {
 	f.t.Helper()
+	if !f.adopts() {
+		return
+	}
 	ref, err := f.spool(text).Ref()
 	if err != nil {
 		f.t.Fatal(err)
@@ -62,6 +66,16 @@ func (f *fixture) adopt(text string) {
 		f.t.Fatal(err)
 	}
 	if err := f.Adopt(path, ref.ID); err != nil {
+		f.t.Fatal(err)
+	}
+	f.readable(text)
+}
+
+// readable checks that the blob of text has it, after SyncAdopted.
+func (f *fixture) readable(text string) {
+	f.t.Helper()
+	ref, err := f.spool(text).Ref()
+	if err != nil {
 		f.t.Fatal(err)
 	}
 	if err := f.SyncAdopted(); err != nil {
@@ -80,8 +94,8 @@ func (f *fixture) adopt(text string) {
 // A message from the queue folder is a blob already, and was judged before.
 func TestQueued(t *testing.T) {
 	f := newFixture(t)
-	if !f.adopts() {
-		t.Skip("the blob store does not take files as they are")
+	if !f.adopts() && !f.Defers() {
+		t.Skip("the blob store does not take files as they are, and does not defer")
 	}
 	text := "Subject: queued\r\n\r\nhello\r\n"
 	f.adopt(text)
@@ -90,6 +104,7 @@ func TestQueued(t *testing.T) {
 	if err != nil || arrival.Junk[f.account] != 0.9 {
 		t.Fatalf("got %+v, %v", arrival, err)
 	}
+	f.readable(text)
 	// The server stopped before the file was removed: it is not delivered twice.
 	if _, err := f.DeliverQueued(f.ctx, "in-1", Route{Accounts: []uint64{f.account}}, RoleInbox, f.spool(text), f.clock, nil, junk); !errors.Is(err, ErrExists) {
 		t.Errorf("taken in twice: %v", err)
@@ -110,6 +125,7 @@ func TestQueued(t *testing.T) {
 	if got, due, err := f.AddOutgoingQueued(f.ctx, NewOutgoing{ID: id, Content: f.spool(text), Recipients: to("a@example.org")}); err != nil || got != id || len(due) != 1 {
 		t.Fatalf("got %d and %v, %v", got, due, err)
 	}
+	f.readable(text)
 	if n := f.count("SELECT COUNT(*) FROM pending_blobs"); n != 0 {
 		t.Errorf("%d blobs in the database", n)
 	}

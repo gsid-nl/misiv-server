@@ -96,6 +96,17 @@ type Store interface {
 	Check(ctx context.Context) error
 }
 
+// Deferrer is a Store that can write a blob without waiting for the disk, for bytes that are safe
+// elsewhere until SyncDeferred returns: in a file of the queue folder.
+type Deferrer interface {
+	// PutDeferred stores what is in the spool as Put does, without the sync. A blob that is there
+	// already is read, and written again when its bytes are not whole: when the machine stopped
+	// before a sync, the database can know a blob whose bytes did not reach the disk.
+	PutDeferred(ctx context.Context, content *Spool) error
+	// SyncDeferred makes what PutDeferred wrote before safe.
+	SyncDeferred() error
+}
+
 // Placer is a Store that can give a blob its place before its bytes are safe. The database can
 // commit the message then while they go to the disk, and the server answers when both are done:
 // one wait for the disk instead of two.

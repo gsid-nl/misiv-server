@@ -106,6 +106,13 @@ another syncs waits for that sync, and then often finds that it covered its reco
 is enough for many records (group commit). A small message goes to the database first, as it does
 with files, and is moved in batches: one sync per account for the whole batch.
 
+A message from the queue folder is safe in its queue file already, so its record is written without
+a sync, and its place goes to the database before the message does. The role queue syncs all
+segments that have such records once per batch, before it removes their queue files, as it does
+for the files it adopts. When the machine stops before that sync, the database can know a place
+whose bytes never reached the disk; the queue file is still there and is taken in again, and then
+the record is read, and written again when it is not whole.
+
 When the server stops halfway, its active segment is cut back to the size the database has when it
 is opened again: what came after it is not known to anyone, and the queue or the database still
 has it.
@@ -306,6 +313,8 @@ measurement on a real server.
    `MISIV_MAIL_STORE` chooses segments or files, files by default.
 3. The role queue writes into segments; the queue folder stays as it is. This came with step 2:
    the role queue sends the bytes with the message to a store that does not take queue files.
+   Measured on srv02 this was slower than files (a sync and a transaction per message), so the
+   records of queue files are written without a sync now, and synced once per batch.
 4. Maildir in place: `MISIV_MAIL_STORE=maildir`, `import:maildir --in-place`.
 5. Removing: dead bytes, holes, compaction, the check.
 6. Moving the mail there is to segments, from files or from maildirs: a task in the background,

@@ -275,8 +275,8 @@ type placed struct {
 	at      segment.Location
 }
 
-// add writes blobs in the segment of an account and waits until they are safe.
-func (s *Store) add(ctx context.Context, account uint64, blobs []blob.Blob, content func(i int) (int64, io.Reader)) ([]placed, error) {
+// add writes blobs in the segment of an account, and with sync waits until they are safe.
+func (s *Store) add(ctx context.Context, account uint64, blobs []blob.Blob, content func(i int) (int64, io.Reader), sync bool) ([]placed, error) {
 	a, err := s.writer(ctx, account)
 	if err != nil {
 		return nil, err
@@ -306,7 +306,7 @@ func (s *Store) add(ctx context.Context, account uint64, blobs []blob.Blob, cont
 		return nil, err
 	}
 	// Sealed ones are synced already, so only the last one can need it.
-	if len(list) > 0 {
+	if sync && len(list) > 0 {
 		if err := a.syncTo(list[len(list)-1].at.End()); err != nil {
 			return nil, err
 		}
@@ -384,11 +384,124 @@ func (s *Store) Put(ctx context.Context, content *blob.Spool) error {
 	}
 	list, err := s.add(ctx, blob.AccountOf(ctx), []blob.Blob{{ID: ref.ID}}, func(int) (int64, io.Reader) {
 		return ref.Size, content.Reader()
-	})
+	}, true)
 	if err != nil {
 		return err
 	}
 	return s.record(ctx, list)
+}
+
+// PutDeferred is Put without the sync, for bytes that are safe in the queue folder until
+// SyncDeferred returns, see blob.Deferrer. A blob that has a place already is read to see that its
+// record is whole, and written again when it is not.
+func (s *Store) PutDeferred(ctx context.Context, content *blob.Spool) error {
+	ref, err := content.Ref()
+	if err != nil {
+		return err
+	}
+	broken := false
+	switch whole, err := s.whole(ctx, ref.ID); {
+	case errors.Is(err, blob.ErrNotFound):
+	case err != nil:
+		return err
+	case whole:
+		return nil
+	default:
+		broken = true
+	}
+	list, err := s.add(ctx, blob.AccountOf(ctx), []blob.Blob{{ID: ref.ID}}, func(int) (int64, io.Reader) {
+		return ref.Size, content.Reader()
+	}, false)
+	if err != nil {
+		return err
+	}
+	if broken {
+		return s.replace(ctx, list[0])
+	}
+	return s.record(ctx, list)
+}
+
+// whole tells whether the record of a blob is there with all of its bytes, or gives
+// blob.ErrNotFound when the blob has no place.
+func (s *Store) whole(ctx context.Context, id blob.ID) (bool, error) {
+	seg, offset, err := s.Record(ctx, id)
+	if errors.Is(err, blob.ErrNotFound) || ctx.Err() != nil {
+		return false, err
+	}
+	if err == nil {
+		var h segment.Header
+		h, err = seg.Check(offset)
+		seg.Close()
+		if err == nil && h.ID != id {
+			err = fmt.Errorf("%w: the record at %d is of blob %s", segment.ErrCorrupt, offset, h.ID)
+		}
+	}
+	if err != nil {
+		s.log.Warn("the record of a blob is not whole, and is written again", "blob", id, "error", err)
+		return false, nil
+	}
+	return true, nil
+}
+
+// replace gives a blob the place of a new record, instead of the one whose record was not whole:
+// that one is dead.
+func (s *Store) replace(ctx context.Context, p placed) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var old uint64
+	var length int64
+	err = tx.QueryRowContext(ctx, "SELECT segment_id, length FROM blob_locations WHERE hash = ? FOR UPDATE", p.id[:]).Scan(&old, &length)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Removed meanwhile; then this is its place, as any new one.
+		tx.Rollback()
+		return s.record(ctx, []placed{p})
+	}
+	if err != nil {
+		return err
+	}
+	// The segments in order, as record does.
+	for _, id := range slices.Compact(slices.Sorted(slices.Values([]uint64{old, p.segment}))) {
+		var dead, end int64
+		if id == old {
+			dead = length
+		}
+		if id == p.segment {
+			end = p.at.End()
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE segments SET dead = dead + ?, size = GREATEST(size, ?) WHERE id = ?", dead, end, id); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE blob_locations SET segment_id = ?, position = ?, length = ?, size = ? WHERE hash = ?",
+		p.segment, p.at.Offset, p.at.Length, p.size, p.id[:]); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SyncDeferred makes what PutDeferred wrote safe: one sync for each segment that has records that
+// are not, all at the same time.
+func (s *Store) SyncDeferred() error {
+	s.mu.Lock()
+	list := slices.Collect(maps.Values(s.active))
+	s.mu.Unlock()
+	var mu sync.Mutex
+	var errs []error
+	var wg sync.WaitGroup
+	for _, a := range list {
+		wg.Go(func() {
+			if err := a.syncTo(a.written.Load()); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("segment %d: %w", a.id, err))
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // PutAll stores many small blobs, each in a segment of an account that has it.
@@ -428,7 +541,7 @@ func (s *Store) PutAll(ctx context.Context, blobs []blob.Blob) error {
 		wg.Go(func() {
 			done, err := s.add(ctx, account, list, func(i int) (int64, io.Reader) {
 				return int64(len(list[i].Data)), bytes.NewReader(list[i].Data)
-			})
+			}, true)
 			mu.Lock()
 			defer mu.Unlock()
 			all = append(all, done...)
@@ -688,7 +801,8 @@ func (s *Store) Check(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
 
-// Close closes the segments this server writes in, without sealing them.
+// Close closes the segments this server writes in, without sealing them. What PutDeferred wrote
+// is synced first.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -696,6 +810,12 @@ func (s *Store) Close() error {
 	for account, a := range s.active {
 		a.mu.Lock()
 		if a.w != nil && !a.sealed {
+			a.syncMu.Lock()
+			if a.synced < a.written.Load() {
+				errs = append(errs, a.w.Sync())
+			}
+			a.synced = a.written.Load()
+			a.syncMu.Unlock()
 			errs = append(errs, a.w.Close())
 		}
 		a.sealed = true
