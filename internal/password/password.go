@@ -78,7 +78,7 @@ func Outdated(hash string) bool {
 }
 
 // Imported gives the hash that this package keeps for a password of another mail server, as
-// Dovecot has it: {BLF-CRYPT}, {SHA512-CRYPT}, {SHA256-CRYPT}, {MD5-CRYPT}, {CRYPT} or
+// Dovecot has it: {BLF-CRYPT}, {SHA512-CRYPT}, {SHA256-CRYPT}, {MD5-CRYPT}, {DES-CRYPT}, {CRYPT} or
 // {ARGON2ID} with the hash, or the hash of crypt(3) without a scheme. A password in plain text,
 // {PLAIN} or {CLEARTEXT}, gets an Argon2id hash.
 func Imported(text string) (string, error) {
@@ -96,9 +96,13 @@ func Imported(text string) (string, error) {
 			return "", ErrFormat
 		}
 		return Hash(hash), nil
-	case "BLF-CRYPT", "SHA512-CRYPT", "SHA256-CRYPT", "MD5-CRYPT", "CRYPT", "ARGON2ID":
+	case "BLF-CRYPT", "SHA512-CRYPT", "SHA256-CRYPT", "MD5-CRYPT", "DES-CRYPT", "CRYPT", "ARGON2ID":
 	default:
 		return "", fmt.Errorf("%w: %s", ErrFormat, scheme)
+	}
+	if hash == text && isDES(hash) {
+		// Just as well a password of 13 letters that was put here by mistake.
+		return "", fmt.Errorf("%w: a hash of DES needs {CRYPT} in front of it", ErrFormat)
 	}
 	// Whether it is one: no password is right then.
 	if _, err := Verify(hash, ""); err != nil {

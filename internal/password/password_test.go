@@ -63,3 +63,39 @@ func TestImported(t *testing.T) {
 		}
 	}
 }
+
+// Hashes of DES, made with crypt(3) of glibc.
+func TestDES(t *testing.T) {
+	for _, test := range []struct {
+		hash, password string
+		others         []string
+	}{
+		{"abOkmxXhjDb.Y", "geheim", []string{"", "geheim!", "Geheim", "gehein"}},
+		{"zZO7u0HfQST3A", "", []string{" ", "a"}},
+		{"9xRwyvSt2Mgps", "Zoë€1!", []string{"Zoe€1!", "Zoë"}},
+		{"eherqRDgxKh8I", "12345678", []string{"1234567", "12345679"}},
+		// Only the first eight characters count.
+		{"./DA5yokVJ1R2", "correct horse", []string{"correct", "correct-horse"}},
+		{"./DA5yokVJ1R2", "correct house", nil},
+	} {
+		for _, scheme := range []string{"{CRYPT}", "{DES-CRYPT}"} {
+			hash, err := Imported(scheme + test.hash)
+			if err != nil || hash != test.hash || !Outdated(hash) {
+				t.Errorf("%s%s: %q, %v", scheme, test.hash, hash, err)
+			}
+		}
+		if ok, err := Verify(test.hash, test.password); !ok || err != nil {
+			t.Errorf("%s with %q: %v, %v", test.hash, test.password, ok, err)
+		}
+		for _, other := range test.others {
+			if ok, err := Verify(test.hash, other); ok || err != nil {
+				t.Errorf("%s with %q: %v, %v", test.hash, other, ok, err)
+			}
+		}
+	}
+	for _, bad := range []string{"{CRYPT}abOkmxXhjDb.", "{CRYPT}abOkmxXhjDb.YY", "{CRYPT}abOkmxXhjDb-Y", "abOkmxXhjDb.Y"} {
+		if hash, err := Imported(bad); !errors.Is(err, ErrFormat) {
+			t.Errorf("%q: %q, %v", bad, hash, err)
+		}
+	}
+}

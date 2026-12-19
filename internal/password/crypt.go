@@ -14,7 +14,7 @@ import (
 )
 
 // The hashes of crypt(3) that other mail servers keep, such as Dovecot and ISPConfig: SHA-512
-// ($6$), SHA-256 ($5$) and MD5 ($1$). Misiv only checks them, and makes an Argon2id hash
+// ($6$), SHA-256 ($5$) and MD5 ($1$), and DES (des.go). Misiv only checks them, and makes an Argon2id hash
 // of the password when it was right.
 
 const itoa64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -205,6 +205,9 @@ var cryptLength = map[string]int{"$6$": 86, "$5$": 43, "$1$": 22}
 
 // verifyCrypt tells whether the password is the one of a hash of crypt(3).
 func verifyCrypt(hash, password string) (bool, error) {
+	if isDES(hash) {
+		return verifyDES(hash, password), nil
+	}
 	sum := hash[strings.LastIndexByte(hash, '$')+1:]
 	if len(hash) < 3 || len(sum) != cryptLength[hash[:3]] || strings.Trim(sum, itoa64) != "" {
 		return false, ErrFormat

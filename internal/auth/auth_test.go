@@ -139,6 +139,26 @@ func TestUpgrade(t *testing.T) {
 	if again, err := a.Login(ctx, from, "ada@example.com", "Hello world!"); err != nil || again.PasswordHash() != hash {
 		t.Errorf("again: %+v, %v", again, err)
 	}
+
+	// A hash of DES does not look further than the first eight characters, the new one does.
+	old, err = password.Imported("{CRYPT}./DA5yokVJ1R2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "grace", Domain: "example.com"}, PasswordHash: old}); err != nil {
+		t.Fatal(err)
+	}
+	for _, login := range []struct {
+		password string
+		want     error
+	}{{"correct-horse", ErrWrong}, {"correct horse", nil}, {"correct house", ErrWrong}, {"correct horse", nil}} {
+		if _, err := a.Login(ctx, from, "grace@example.com", login.password); !errors.Is(err, login.want) {
+			t.Errorf("grace with %q: %v, want %v", login.password, err, login.want)
+		}
+	}
+	if c, err := s.Login(ctx, "grace", "example.com"); err != nil || password.Outdated(c.PasswordHash) {
+		t.Errorf("the hash of grace is %q, %v", c.PasswordHash, err)
+	}
 }
 
 func counted() map[string]int64 {

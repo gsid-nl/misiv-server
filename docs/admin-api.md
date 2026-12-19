@@ -133,7 +133,9 @@ This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `
   moves with its password: as Dovecot writes it, such as `{BLF-CRYPT}$2y$05$...`, with
   `{SHA512-CRYPT}`, `{SHA256-CRYPT}`, `{MD5-CRYPT}`, `{CRYPT}` or `{ARGON2ID}`, or a hash of
   `crypt(3)` without the part in braces (`$6$...`, `$5$...`, `$1$...`, `$2y$...`). The first time
-  somebody logs in with it, the server makes an Argon2id hash of the password.
+  somebody logs in with it, the server makes an Argon2id hash of the password. The old hash of 13
+  characters, of DES, needs `{CRYPT}` or `{DES-CRYPT}` in front of it. It only looks at the first
+  eight characters of a password; after the first login all of them count.
 - `quotaBytes` is `null` for no limit. A full account gets no new mail. `usedBytes` is how much it
   has. When it is 80% full, and again at 95%, the server puts a message in its Inbox that says so;
   once it is emptier, it can be told again.

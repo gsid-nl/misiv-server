@@ -36,6 +36,11 @@ is used as it is: bcrypt (`{BLF-CRYPT}`), SHA-512, SHA-256 and MD5 of crypt(3) (
 in braces. The first time somebody logs in, Misiv makes its own hash of the password. The domains
 are made as well.
 
+Very old accounts can have a hash of 13 characters, of DES, which needs `{CRYPT}` or `{DES-CRYPT}`
+in front of it. It only looks at the first eight characters of a password. From the first login on,
+all characters of the password that was given then count: who has another program with a typing
+error after the eighth, which the old server never noticed, has to correct it there.
+
 With accounts in a database, a query makes the file. For PostfixAdmin, with the maildirs in
 `/var/vmail`:
 
