@@ -4,7 +4,6 @@
 package submission
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -458,8 +457,12 @@ func TestLarge(t *testing.T) {
 	body := strings.Repeat("a line of text\r\n", 40_000)
 	c.send("ada@example.com", "Bcc: eve@example.net\r\n"+hello+body, "250", "bob@example.org")
 	content := f.content(f.deliveries(1)[0])
-	if !strings.HasSuffix(content, hello+body) || bytes.Contains([]byte(content), []byte("Bcc")) {
-		t.Errorf("%d bytes: %.500q", len(content), content)
+	if !strings.HasSuffix(content, hello+body) {
+		t.Errorf("%d bytes, and not what was sent: %.2000q", len(content), content)
+	}
+	// With the colon and the @: the letters Bcc alone are in one of about 500 signatures.
+	if strings.Contains(content, "Bcc:") || strings.Contains(content, "eve@example.net") {
+		t.Errorf("the private field goes out: %.2000q", content)
 	}
 	f.checkSignatures(content)
 }
