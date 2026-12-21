@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/blocked"
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/group"
@@ -69,8 +70,9 @@ func nameOf(ctx context.Context, dns mailauth.Resolver, ip netip.Addr) string {
 	return "unknown"
 }
 
-// blocked gives the answer for a server that is on a list of which the mail is refused.
-func (s *session) blocked() error {
+// blocked gives the answer for a server that is on a list of which the mail is refused, for a
+// recipient.
+func (s *session) blocked(to string) error {
 	s.sender.looking.Wait()
 	for _, l := range s.sender.listings {
 		if l.Refuse {
@@ -78,10 +80,41 @@ func (s *session) blocked() error {
 			if l.Reason != "" {
 				text += ": " + l.Reason
 			}
+			s.noteBlocked("refused blocklist "+l.List, stats.DomainOf(to))
 			return smtpserver.Reply(550, 5, 7, 1, text)
 		}
 	}
 	return nil
+}
+
+// noteBlocked notes mail that is refused or goes to Junk as spam (package blocked), once per
+// message for each reason and domain.
+func (s *session) noteBlocked(reason string, domains ...string) {
+	var fresh []string
+	for _, d := range domains {
+		k := reason + " " + strings.ToLower(d)
+		if s.noted == nil {
+			s.noted = map[string]bool{}
+		}
+		if !s.noted[k] {
+			s.noted[k] = true
+			fresh = append(fresh, d)
+		}
+	}
+	if len(fresh) > 0 {
+		blocked.Note(s.ip, s.from, reason, fresh...)
+	}
+}
+
+// junkReason gives the reason of a message in Junk for package blocked: dmarc, blocklist and the
+// list, filter or attachment.
+func junkReason(why string) string {
+	kind, rest, _ := strings.Cut(why, " ")
+	if kind == "blocklist" {
+		list, _, _ := strings.Cut(rest, " ")
+		return "blocklist " + list
+	}
+	return strings.ToLower(kind)
 }
 
 // judge finds out whether a message is spam for everybody, and says why in s.junk. Or it gives

@@ -5,7 +5,12 @@ package admin
 
 import (
 	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
 const (
@@ -231,4 +236,79 @@ func (h *handler) accountClients(r *http.Request) (answer, error) {
 			c.First.Format(time.DateOnly), c.Last.Format(time.DateOnly), c.Logins}
 	}
 	return answer{http.StatusOK, map[string]any{"address": a.String(), "from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "clients": out}}, nil
+}
+
+// mostBlocked is how many servers and sender domains an answer about blocked mail has at most.
+const mostBlocked = 100
+
+// blocked tells what mail was refused or went to Junk as spam over a number of days: per reason,
+// per day, and the servers and sender domains that it came from most. It can be only that for a
+// domain here, of a server (ip) or of a sender domain (sender).
+func (h *handler) blocked(r *http.Request) (answer, error) {
+	from, to, err := daysOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	q := r.URL.Query()
+	f := store.BlockedFilter{From: from, To: to}
+	if text := q.Get("domain"); text != "" {
+		if f.ToDomain, err = parseDomain(text); err != nil {
+			return answer{}, err
+		}
+		if _, err := h.Store.Domain(r.Context(), f.ToDomain); err != nil {
+			return answer{}, err
+		}
+	}
+	if text := q.Get("ip"); text != "" {
+		ip, err := netip.ParseAddr(text)
+		if err != nil {
+			return answer{}, invalid("ip is an IP address, such as 192.0.2.1")
+		}
+		f.IP = ip.Unmap().String()
+	}
+	if text := q.Get("sender"); text != "" {
+		if f.FromDomain, err = parseDomain(text); err != nil {
+			return answer{}, err
+		}
+	}
+	type count struct {
+		Value   string   `json:"value"`
+		Count   int64    `json:"count"`
+		Reasons []string `json:"reasons"`
+	}
+	out := map[string]any{"from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "domain": optional(f.ToDomain), "ip": optional(f.IP),
+		"sender": optional(f.FromDomain)}
+	var total int64
+	for _, g := range []struct {
+		name, by string
+		limit    int
+	}{{"reasons", "reason", 0}, {"servers", "ip", mostBlocked}, {"senders", "from_domain", mostBlocked}, {"domains", "to_domain", mostBlocked}} {
+		list, err := h.Store.BlockedCounts(r.Context(), f, g.by, g.limit)
+		if err != nil {
+			return answer{}, err
+		}
+		counts := make([]count, len(list))
+		for i, c := range list {
+			counts[i] = count{c.Value, c.Count, c.Reasons}
+			if g.by == "reason" {
+				total += c.Count
+			}
+		}
+		out[g.name] = counts
+	}
+	days, err := h.Store.BlockedDays(r.Context(), f)
+	if err != nil {
+		return answer{}, err
+	}
+	type day struct {
+		Day    string           `json:"day"`
+		Counts map[string]int64 `json:"counts"`
+	}
+	list := make([]day, 0, len(days))
+	for d, counts := range days {
+		list = append(list, day{d, counts})
+	}
+	slices.SortFunc(list, func(a, b day) int { return strings.Compare(a.Day, b.Day) })
+	out["total"], out["days"] = total, list
+	return answer{http.StatusOK, out}, nil
 }

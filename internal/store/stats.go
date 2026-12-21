@@ -193,8 +193,8 @@ func (s *Store) StatDomains(ctx context.Context, from, to time.Time) ([]StatDoma
 	return list, err
 }
 
-// RemoveOldStats removes the minutes of over 14 days ago, and the days and the clients of them
-// of over 400 days ago.
+// RemoveOldStats removes the minutes of over 14 days ago, the days and the clients of them of over
+// 400 days ago, and the blocked mail of over 90 days ago.
 func (s *Store) RemoveOldStats(ctx context.Context) error {
 	now := s.now()
 	for _, remove := range []struct {
@@ -204,6 +204,7 @@ func (s *Store) RemoveOldStats(ctx context.Context) error {
 		{"DELETE FROM stat_minutes WHERE minute < ? LIMIT 10000", now.Add(-keepStatMinutes).UTC()},
 		{"DELETE FROM stat_days WHERE day < ? LIMIT 10000", now.Add(-keepStatDays).UTC().Format(time.DateOnly)},
 		{"DELETE FROM client_days WHERE day < ? LIMIT 10000", now.Add(-keepStatDays).UTC().Format(time.DateOnly)},
+		{"DELETE FROM blocked_days WHERE day < ? LIMIT 10000", now.Add(-keepBlocked).UTC().Format(time.DateOnly)},
 	} {
 		for {
 			result, err := s.exec(ctx, remove.query, remove.until)

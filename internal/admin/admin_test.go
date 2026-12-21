@@ -619,6 +619,32 @@ func TestClients(t *testing.T) {
 	)
 }
 
+func TestBlocked(t *testing.T) {
+	f := newFixture(t)
+	f.steps(step{"POST /v1/domains", `{"name": "example.com"}`, `201`})
+	day := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	if err := f.store.AddBlocked(t.Context(), day, []store.Blocked{
+		{ToDomain: "example.com", Reason: "refused blocklist zen.spamhaus.org", IP: "192.0.2.1", FromDomain: "spam.example", Count: 3},
+		{ToDomain: "example.com", Reason: "junk filter", IP: "2001:db8::1", FromDomain: "bank.example", Count: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.steps(
+		step{"GET /v1/blocked?from=2026-12-15&to=2026-12-16", "", `200 {"from": "2026-12-15", "to": "2026-12-16", "domain": null, "ip": null, "sender": null,
+			"total": 4,
+			"reasons": [{"value": "refused blocklist zen.spamhaus.org", "count": 3}, {"value": "junk filter", "count": 1}],
+			"servers": [{"value": "192.0.2.1", "count": 3, "reasons": ["refused blocklist zen.spamhaus.org"]}, {"value": "2001:db8::1", "count": 1}],
+			"senders": [{"value": "spam.example", "count": 3}, {"value": "bank.example", "count": 1, "reasons": ["junk filter"]}],
+			"domains": [{"value": "example.com", "count": 4, "reasons": ["junk filter", "refused blocklist zen.spamhaus.org"]}],
+			"days": [{"day": "2026-12-15", "counts": {"refused blocklist zen.spamhaus.org": 3, "junk filter": 1}}]}`},
+		step{"GET /v1/blocked?from=2026-12-15&to=2026-12-15&sender=Bank.Example", "", `200 {"sender": "bank.example", "total": 1, "servers": [{"value": "2001:db8::1"}]}`},
+		step{"GET /v1/blocked?from=2026-12-15&to=2026-12-15&ip=::ffff:192.0.2.1&domain=example.com", "", `200 {"ip": "192.0.2.1", "total": 3}`},
+		step{"GET /v1/blocked?ip=nonsense", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/blocked?domain=example.org", "", `404 {"error": "not_found"}`},
+		step{"GET /v1/blocked?from=2026-12-16&to=2026-12-16", "", `200 {"total": 0, "reasons": [], "days": []}`},
+	)
+}
+
 func TestDirectory(t *testing.T) {
 	has := store.DirectoryHas{Domains: true, Aliases: true, Password: true, Quota: true}
 	f := newFixtureWith(t, &has)

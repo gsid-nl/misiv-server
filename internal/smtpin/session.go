@@ -80,11 +80,13 @@ type session struct {
 	// refusedFor is why the message is refused when it can harm a computer, for the statistics:
 	// virus or attachment.
 	refusedFor string
+	// noted is what package blocked has of this message already: reason and domain.
+	noted map[string]bool
 }
 
 func (s *session) Reset() {
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
-	s.junk, s.verdict, s.junkHere, s.spam, s.allowed, s.refusedFor = nil, "", nil, false, false, ""
+	s.junk, s.verdict, s.junkHere, s.spam, s.allowed, s.refusedFor, s.noted = nil, "", nil, false, false, "", nil
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -96,9 +98,12 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	ctx, cancel := context.WithTimeout(s.ctx, handleTimeout)
 	defer cancel()
 	var route store.Route
-	err := s.blocked()
+	err := s.blocked(to)
 	if err == nil {
 		route, err = s.find(ctx, to)
+	}
+	if err == errBlockedSender {
+		s.noteBlocked("refused policy", stats.DomainOf(to))
 	}
 	if err == nil {
 		s.recipients = append(s.recipients, recipient{address: to, route: route})
@@ -230,10 +235,19 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 		return id, nil
 	case errors.As(err, &answer):
 		log.Info("message refused", "reason", answer.Text)
+		reason := s.reasonOf(answer)
 		if answer.Code >= 500 {
-			stats.Because(stats.InRefused, s.reasonOf(answer), domains...)
+			stats.Because(stats.InRefused, reason, domains...)
 		} else {
-			stats.Because(stats.InDeferred, s.reasonOf(answer), domains...)
+			stats.Because(stats.InDeferred, reason, domains...)
+		}
+		switch {
+		case !slices.Contains([]string{"spam", "dmarc", "virus", "attachment"}, reason):
+		case answer.Code >= 500:
+			s.noteBlocked("refused "+reason, domains...)
+		case reason == "spam":
+			// A deferral for DMARC is DNS that did not answer, not spam.
+			s.noteBlocked("deferred spam", domains...)
 		}
 		return "", answer
 	}
@@ -284,6 +298,7 @@ func (s *session) countReceived(size int64, domains []string) {
 	for _, why := range s.junk {
 		reason, _, _ := strings.Cut(why, " ")
 		stats.Because(stats.InSpam, strings.ToLower(reason), domains...)
+		s.noteBlocked("junk "+junkReason(why), domains...)
 	}
 	for _, f := range s.forwarded {
 		from, _, _ := strings.Cut(f, " to ")

@@ -5,6 +5,7 @@ package smtpin
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/bayes"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/blocked"
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/message"
@@ -35,7 +37,28 @@ func TestBlocklist(t *testing.T) {
 	c := f.connect()
 	c.do("MAIL FROM:<ada@example.org>", "250")
 	c.do("RCPT TO:<ada@example.com>", "550 5.7.1 127.0.0.1 is on the blocklist bl.example: https://bl.example/127.0.0.1")
+	c.do("RCPT TO:<grace@example.com>", "550 5.7.1")
 	c.do("DATA", "554 5.5.1")
+	// Once for the message, and once more for the next one.
+	c.do("RSET", "250")
+	c.do("MAIL FROM:<>", "250")
+	c.do("RCPT TO:<ada@example.com>", "550 5.7.1")
+	if got := noted("bl.example"); got != "example.com refused blocklist bl.example 127.0.0.1 example.org 1; example.com refused blocklist bl.example 127.0.0.1  1" {
+		t.Errorf("noted %q", got)
+	}
+}
+
+// noted gives what package blocked has, of the reasons with text in them.
+func noted(text string) string {
+	var got []string
+	for _, b := range blocked.Take() {
+		if strings.Contains(b.Reason, text) {
+			got = append(got, fmt.Sprintf("%s %s %s %s %d", b.ToDomain, b.Reason, b.IP, b.FromDomain, b.Count))
+		}
+	}
+	slices.Sort(got)
+	slices.Reverse(got)
+	return strings.Join(got, "; ")
 }
 
 func TestJunkBlocklist(t *testing.T) {
@@ -109,6 +132,9 @@ func TestDomainBlocklist(t *testing.T) {
 	<-f.stopped
 	if want := `junk="[blocklist dbl.example has bad.example]"`; !strings.Contains(log.String(), want) {
 		t.Errorf("the log does not say %s", want)
+	}
+	if got := noted("dbl.example"); got != "example.com junk blocklist dbl.example 127.0.0.1 example.org 3" {
+		t.Errorf("noted %q", got)
 	}
 }
 

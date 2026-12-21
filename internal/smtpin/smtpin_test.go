@@ -22,6 +22,7 @@ import (
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/blocked"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
@@ -293,6 +294,7 @@ func TestRefuseMessage(t *testing.T) {
 
 func TestDMARC(t *testing.T) {
 	f := newFixture(t, nil)
+	blocked.Take()
 	c := f.connect()
 	f.dns["example.org"] = []string{"v=spf1 -all"}
 	for _, test := range []struct{ policy, spf, want string }{
@@ -310,6 +312,10 @@ func TestDMARC(t *testing.T) {
 	expectCounted(t, map[string]int64{
 		"in.refused.dmarc/example.com": 1, "in.deferred.dmarc": 1, "in.spam.dmarc/example.com": 1, "in.spam": 1, "in.ham": 0, "in.dmarc.fail": 2,
 	})
+	// A deferral is DNS that does not answer, not spam.
+	if got := noted("dmarc"); got != "example.com refused dmarc 127.0.0.1 example.org 1; example.com junk dmarc 127.0.0.1 example.org 1" {
+		t.Errorf("noted %q", got)
+	}
 }
 
 // This machine, such as monit on 127.0.0.1: neither DMARC nor the spam filter is in its way, but

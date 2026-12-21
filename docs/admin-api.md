@@ -447,6 +447,45 @@ on the same machine is `tls` when the proxy says `X-Forwarded-Proto: https`, wit
 
 The one used last comes first.
 
+## Blocked mail
+
+The server keeps the mail that it refused, or put in Junk for everybody, as spam: per day, for which
+domain here, why, from which server (its IP address) and from which sender domain (of the envelope
+sender, empty for a bounce). That is to find mail that should have come in, and blocklists that are
+too strict. It stays for 90 days. A message counts once for each reason and each domain here of its
+recipients; a recipient that is not of a domain here makes the domain empty.
+
+| Reason | |
+|---|---|
+| `refused blocklist LIST` | the server is on a list of `MISIV_BLOCKLISTS` |
+| `refused policy` | a [spam policy](#spam-policies) of the recipient blocks the sender |
+| `refused dmarc` | the domain in From asks to refuse it |
+| `refused spam`, `deferred spam` | the spam filter refused it, or asked to try again later |
+| `refused virus`, `refused attachment` | ClamAV found a virus, or an attachment can harm a computer |
+| `junk dmarc` | the domain in From asks to quarantine it |
+| `junk blocklist LIST` | the server is on a list of `MISIV_JUNK_BLOCKLISTS`, or a domain in the message on one of `MISIV_DOMAIN_BLOCKLISTS` |
+| `junk filter`, `junk attachment` | the spam filter, or a zip with a password |
+
+| | |
+|---|---|
+| `GET /v1/blocked` | the last 30 days |
+| `GET /v1/blocked?from=2026-12-01&to=2026-12-31` | of those days, at most 400 (but 90 are kept) |
+| `GET /v1/blocked?domain=example.com` | only for a domain here |
+| `GET /v1/blocked?sender=bank.example` | only from a sender domain |
+| `GET /v1/blocked?ip=192.0.2.1` | only from a server |
+
+```json
+{"from": "2026-12-01", "to": "2026-12-31", "domain": null, "ip": null, "sender": null, "total": 5210,
+ "reasons": [{"value": "refused blocklist zen.spamhaus.org", "count": 3900, "reasons": ["refused blocklist zen.spamhaus.org"]}],
+ "servers": [{"value": "192.0.2.1", "count": 310, "reasons": ["refused blocklist zen.spamhaus.org"]}],
+ "senders": [{"value": "spam.example", "count": 280, "reasons": ["junk filter", "refused blocklist zen.spamhaus.org"]}],
+ "domains": [{"value": "example.com", "count": 4100, "reasons": ["junk filter", "refused blocklist zen.spamhaus.org"]}],
+ "days": [{"day": "2026-12-30", "counts": {"refused blocklist zen.spamhaus.org": 120, "junk filter": 31}}]}
+```
+
+The most come first; `servers`, `senders` and `domains` have at most 100. `reasons` of a server,
+sender or domain are why its mail was blocked.
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.
