@@ -104,6 +104,10 @@ func (c *Conn) Helo() string { return c.helo }
 // TLS is the encryption, or nil.
 func (c *Conn) TLS() *tls.ConnectionState { return c.tls }
 
+// Implicit tells whether the connection was encrypted from the start (port 465), instead of after
+// STARTTLS.
+func (c *Conn) Implicit() bool { return c.server.Immediate }
+
 // HangUp closes the connection after the answer to this command.
 func (c *Conn) HangUp() { c.hangUp = true }
 
@@ -128,6 +132,9 @@ func (c *Conn) Serve(ctx context.Context) {
 	c.out = fmt.Appendf(c.out, "220 %s ESMTP Misiv\r\n", c.server.Hostname)
 	err := c.converse(ctx)
 	c.session.Reset()
+	if e, ok := c.session.(Ender); ok {
+		e.End()
+	}
 	var last *Answer
 	if errors.As(err, &last) {
 		c.refuse(last)

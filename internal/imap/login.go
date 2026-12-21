@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
+	"github.com/gsid-nl/misiv-server/internal/clients"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 )
 
@@ -67,24 +68,38 @@ func (c *conn) logout(_ context.Context, p *parser, _ string) (string, error) {
 func (c *conn) id(_ context.Context, p *parser, _ string) (string, error) {
 	p.space()
 	var client []any
+	id := map[string]string{}
 	if !p.is("NIL") {
 		p.list(func() {
 			name := p.str()
 			p.space()
 			if value := p.nstring(); len(client) < 20 {
 				client = append(client, printable(name), printable(value))
+				id[strings.ToLower(name)] = value
 			}
 		})
 	}
 	if err := p.end(); err != nil {
 		return "", err
 	}
-	if c.client = client; len(client) > 0 && c.user.Account != 0 {
+	c.client, c.idFields = client, id
+	if len(client) > 0 && c.user.Account != 0 {
 		// Before the login it goes in the line of the login.
 		c.Log.Info("a mail program", append([]any{"address", c.user.Address.String(), "ip", c.ip.String()}, client...)...)
 	}
+	if c.clientDue {
+		c.countClient()
+	}
 	c.out = append(c.out, "* ID (\"name\" \"Misiv server\" \"vendor\" \"GSID\" \"support-url\" \"https://misiv.dev\")\r\n"...)
 	return "", nil
+}
+
+// countClient counts the program that logged in, with what it said with ID.
+func (c *conn) countClient() {
+	c.clientDue = false
+	client := clients.Connection(clients.IMAP, c.ip, c.immediate, c.tls)
+	clients.FromID(&client, c.idFields)
+	clients.Seen(c.user.Account, client)
 }
 
 // beginTLS says yes to STARTTLS. The encryption begins after that answer.
@@ -177,6 +192,9 @@ func (c *conn) logIn(ctx context.Context, username, password string) (string, er
 	c.user, c.checked = user, time.Now()
 	c.unwatch = c.Hub.Watch(user.Account, c.wake)
 	stats.Count(stats.Logins+".imap", user.Address.Domain)
+	if c.clientDue = true; c.idFields != nil {
+		c.countClient()
+	}
 	c.Log.Info("logged in", append([]any{"address", user.Address.String(), "ip", c.ip.String(), "tls", c.encrypted}, c.client...)...)
 	return "[CAPABILITY " + c.capabilities() + "] Welcome", nil
 }

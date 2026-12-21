@@ -111,9 +111,11 @@ func New(o Options) http.Handler {
 		"POST /v1/queue/failed/{name}/retry": h.retryFailed,
 		"DELETE /v1/queue/failed/{name}":     h.removeFailed,
 
-		"GET /v1/stats":         h.statDays,
-		"GET /v1/stats/minutes": h.statMinutes,
-		"GET /v1/stats/domains": h.statDomains,
+		"GET /v1/stats":                      h.statDays,
+		"GET /v1/stats/minutes":              h.statMinutes,
+		"GET /v1/stats/domains":              h.statDomains,
+		"GET /v1/clients":                    h.clients,
+		"GET /v1/accounts/{address}/clients": h.accountClients,
 
 		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,
 		"PUT /v1/openpgp/{address}":    h.setOpenPGPKey,

@@ -400,6 +400,53 @@ domain of the sender, or of the address that forwards it.
 | `queue.failed` | messages that the server could not take in, see [Failed](#failed) |
 | `learned.spam`, `learned.ham` | messages that people put in Junk or took out of it, from which their filter learns |
 
+## Mail programs
+
+The server keeps which mail programs each account logs in with, per day: the program and its
+version, the system it runs on, the protocol, the encryption and whether it came over IPv4 or IPv6.
+No IP address is kept. They stay for 400 days, as the statistics do, and go with the account.
+
+A program says what it is with `ID` in IMAP, with `User-Agent` in JMAP (when it starts and asks for
+the session), and with `User-Agent` or `X-Mailer` in the first message it sends on port 465 or
+587. A login that sends nothing, one over IMAP without `ID` (such as Outlook), and every one over
+ManageSieve have an empty `program`. Names that programs give themselves are made readable:
+`com.apple.email.maild` is Apple Mail, `Outlook-iOS/2.0` is Outlook for iOS, and a browser is named
+by what it is, not by `Mozilla/5.0`.
+
+| | |
+|---|---|
+| `GET /v1/clients` | the last 30 days, for all domains |
+| `GET /v1/clients?from=2026-12-01&to=2026-12-31&domain=example.com` | of those days, of the accounts of one domain |
+| `GET /v1/accounts/ada@example.com/clients` | the programs of one account in the last 30 days, or `from` and `to` |
+
+```json
+{"from": "2026-12-01", "to": "2026-12-31", "domain": null, "accounts": 212, "logins": 48210,
+ "programs": [{"program": "Apple Mail", "accounts": 96, "logins": 30110}, {"program": "", "accounts": 71, "logins": 9020}],
+ "versions": [{"program": "Apple Mail", "version": "3901.200.71.2.2", "accounts": 60, "logins": 20400}],
+ "systems": [{"os": "iOS", "accounts": 90, "logins": 28800}],
+ "systemVersions": [{"os": "iOS", "osVersion": "27.2.1", "accounts": 52, "logins": 15000}],
+ "protocols": [{"protocol": "imap", "accounts": 200, "logins": 45000}],
+ "security": [{"protocol": "imap", "security": "tls", "accounts": 198, "logins": 44800}],
+ "tlsVersions": [{"tlsVersion": "1.3", "accounts": 180, "logins": 40100}],
+ "ipVersions": [{"ipVersion": "4", "accounts": 170, "logins": 39000}]}
+```
+
+`accounts` is how many accounts logged in with it in that time, and `logins` how often. An account
+that used two programs counts for both, so the accounts of a list add up to more than the total.
+The most accounts come first. `protocol` is `imap`, `jmap`, `submission` or `managesieve`;
+`security` is `tls` (encrypted from the start), `starttls` or `none`. JMAP behind a reverse proxy
+on the same machine is `tls` when the proxy says `X-Forwarded-Proto: https`, without a
+`tlsVersion`, which the proxy does not pass on. An empty value is not known.
+
+```json
+{"address": "ada@example.com", "from": "2026-12-01", "to": "2026-12-31", "clients": [
+  {"protocol": "imap", "program": "Thunderbird", "version": "128.5.0", "os": "Linux", "osVersion": "",
+   "security": "tls", "tlsVersion": "1.3", "ipVersion": 6, "firstDay": "2026-12-02", "lastDay": "2026-12-31", "logins": 310}
+ ]}
+```
+
+The one used last comes first.
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.

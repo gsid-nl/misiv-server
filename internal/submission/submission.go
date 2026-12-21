@@ -10,12 +10,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/clients"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
@@ -94,6 +96,38 @@ type session struct {
 
 	// message is the one that is coming in.
 	message outbox.Message
+	// clientDue: somebody logged in, and the program is counted (package clients) with what the
+	// first message says it is, or when the connection ends without one.
+	clientDue bool
+}
+
+// End counts the program of a login that sent nothing.
+func (s *session) End() {
+	if s.clientDue {
+		s.countClient("")
+	}
+}
+
+// countClient counts the program that logged in, with the User-Agent or X-Mailer of its message.
+func (s *session) countClient(agent string) {
+	s.clientDue = false
+	client := clients.Connection(clients.Submission, s.conn.IP(), s.conn.Implicit(), s.conn.TLS())
+	clients.FromUserAgent(&client, agent)
+	clients.Seen(s.user.Account, client)
+}
+
+// programOf gives what a message says about the program that wrote it.
+func programOf(r io.Reader) string {
+	h, _, err := message.ReadHeader(r)
+	if err != nil {
+		return ""
+	}
+	for _, name := range []string{"User-Agent", "X-Mailer"} {
+		if fields := h.All(name); len(fields) > 0 {
+			return fields[0].Value()
+		}
+	}
+	return ""
 }
 
 func (s *session) Reset() { s.message = outbox.Message{} }
@@ -107,7 +141,7 @@ func (s *session) Login(username, password string) error {
 	case err == nil && !user.MaySend():
 		return errNoSending
 	case err == nil:
-		s.user, s.checked = user, time.Now()
+		s.user, s.checked, s.clientDue = user, time.Now(), true
 		stats.Count(stats.Logins+".submission", user.Address.Domain)
 		s.log.Info("logged in", "address", user.Address.String(), "tls", s.conn.TLS() != nil)
 		return nil
@@ -211,6 +245,9 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 		return "", s.answer(err, log...)
 	}
 	m.Content, m.Spool = spool.Reader(), spool
+	if s.clientDue {
+		s.countClient(programOf(spool.Reader()))
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, handleTimeout)
 	defer cancel()
 	sent, err := s.Outbox.Send(ctx, m)

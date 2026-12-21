@@ -585,6 +585,40 @@ func TestStats(t *testing.T) {
 	)
 }
 
+func TestClients(t *testing.T) {
+	f := newFixture(t)
+	f.steps(step{"POST /v1/domains", `{"name": "example.com"}`, `201`}, step{"POST /v1/accounts", `{"address": "ada@example.com"}`, `201`})
+	ada, err := f.store.FindAccount(t.Context(), address.Address{Local: "ada", Domain: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	thunderbird := store.Client{Protocol: "imap", Program: "Thunderbird", Version: "128.5.0", OS: "Linux", Security: "tls", TLSVersion: "1.3", IPVersion: 6}
+	if err := f.store.AddClients(t.Context(), day, []store.ClientLogins{{Account: ada, Client: thunderbird, Logins: 3},
+		{Account: ada, Client: store.Client{Protocol: "submission", Security: "starttls", TLSVersion: "1.2", IPVersion: 4}, Logins: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	f.steps(
+		step{"GET /v1/clients?from=2026-12-15&to=2026-12-15", "", `200 {"from": "2026-12-15", "to": "2026-12-15", "domain": null, "accounts": 1, "logins": 4,
+			"programs": [{"program": "Thunderbird", "accounts": 1, "logins": 3}, {"program": "", "accounts": 1, "logins": 1}],
+			"versions": [{"program": "Thunderbird", "version": "128.5.0", "accounts": 1, "logins": 3}, {"program": "", "version": "", "accounts": 1, "logins": 1}],
+			"systems": [{"os": "Linux", "accounts": 1, "logins": 3}, {"os": "", "accounts": 1, "logins": 1}],
+			"systemVersions": [{"os": "Linux", "osVersion": ""}, {"os": "", "osVersion": ""}],
+			"protocols": [{"protocol": "imap", "logins": 3}, {"protocol": "submission", "logins": 1}],
+			"security": [{"protocol": "imap", "security": "tls"}, {"protocol": "submission", "security": "starttls"}],
+			"tlsVersions": [{"tlsVersion": "1.3"}, {"tlsVersion": "1.2"}],
+			"ipVersions": [{"ipVersion": "6"}, {"ipVersion": "4"}]}`},
+		step{"GET /v1/clients?from=2026-12-15&to=2026-12-15&domain=example.com", "", `200 {"domain": "example.com", "accounts": 1}`},
+		step{"GET /v1/clients?from=2026-12-16&to=2026-12-16", "", `200 {"accounts": 0, "logins": 0, "programs": []}`},
+		step{"GET /v1/clients?domain=example.org", "", `404 {"error": "not_found"}`},
+		step{"GET /v1/accounts/ada@example.com/clients?from=2026-12-01&to=2026-12-31", "", `200 {"address": "ada@example.com", "clients": [
+			{"protocol": "imap", "program": "Thunderbird", "version": "128.5.0", "os": "Linux", "osVersion": "", "security": "tls", "tlsVersion": "1.3",
+			 "ipVersion": 6, "firstDay": "2026-12-15", "lastDay": "2026-12-15", "logins": 3},
+			{"protocol": "submission", "program": "", "logins": 1}]}`},
+		step{"GET /v1/accounts/nobody@example.com/clients", "", `404 {"error": "not_found"}`},
+	)
+}
+
 func TestDirectory(t *testing.T) {
 	has := store.DirectoryHas{Domains: true, Aliases: true, Password: true, Quota: true}
 	f := newFixtureWith(t, &has)

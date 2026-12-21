@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
+	"github.com/gsid-nl/misiv-server/internal/clients"
 	"github.com/gsid-nl/misiv-server/internal/netserver"
 	"github.com/gsid-nl/misiv-server/internal/sieve"
 	"github.com/gsid-nl/misiv-server/internal/stats"
@@ -71,9 +72,11 @@ type conn struct {
 	in        *bufio.Reader
 	out       *bufio.Writer
 	encrypted bool
-	user      auth.User
-	failures  int
-	stop      chan struct{}
+	// tls is the encryption, or nil.
+	tls      *tls.ConnectionState
+	user     auth.User
+	failures int
+	stop     chan struct{}
 }
 
 // reply is the end of the answer to a command: OK, NO or BYE, with a code and a text.
@@ -560,7 +563,8 @@ func (c *conn) startTLS(ctx context.Context) error {
 		return io.EOF
 	}
 	c.raw.SetDeadline(time.Time{})
-	c.conn, c.encrypted = conn, true
+	state := conn.ConnectionState()
+	c.conn, c.encrypted, c.tls = conn, true, &state
 	c.in, c.out = bufio.NewReaderSize(conn, 16<<10), bufio.NewWriter(conn)
 	c.capabilities()
 	return nil
@@ -629,6 +633,8 @@ func (c *conn) authenticate(ctx context.Context, args []word) error {
 	}
 	c.user = user
 	stats.Count(stats.Logins+".managesieve", user.Address.Domain)
+	// ManageSieve has no way for a program to say what it is.
+	clients.Seen(user.Account, clients.Connection(clients.ManageSieve, c.ip, false, c.tls))
 	c.Log.Info("logged in", "address", user.Address.String(), "ip", c.ip.String(), "tls", c.encrypted)
 	return &reply{kind: "OK", text: "Welcome"}
 }

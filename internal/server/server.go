@@ -31,6 +31,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/clamd"
+	"github.com/gsid-nl/misiv-server/internal/clients"
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/delivery"
@@ -715,6 +716,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	}
 	group.Go(func() error { return s.Store.WatchOthers(ctx, watchOthers, nudge) })
 	group.Go(func() error { stats.Run(ctx, s.Store, log); return nil })
+	group.Go(func() error { clients.Run(ctx, s.Store, log); return nil })
 	group.Go(func() error { s.Store.ForgetSynced(ctx); return nil })
 	if s.issuer != nil {
 		group.Go(func() error { return s.issuer.Run(ctx) })
@@ -735,6 +737,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	// What the last minute brought.
 	written, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	stats.Write(written, s.Store, log)
+	clients.Write(written, s.Store, log)
 	cancel()
 	log.Info("stopped")
 	return err

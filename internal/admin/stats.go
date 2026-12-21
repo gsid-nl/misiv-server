@@ -129,3 +129,106 @@ func (h *handler) statDomains(r *http.Request) (answer, error) {
 	}
 	return answer{http.StatusOK, map[string]any{"from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "domains": domains}}, nil
 }
+
+// clientGroups are the ways the clients are counted in an answer: a name in the answer, and the
+// columns (store.ClientColumns).
+var clientGroups = []struct {
+	name    string
+	columns []string
+}{
+	{"programs", []string{"program"}},
+	{"versions", []string{"program", "version"}},
+	{"systems", []string{"os"}},
+	{"systemVersions", []string{"os", "os_version"}},
+	{"protocols", []string{"protocol"}},
+	{"security", []string{"protocol", "security"}},
+	{"tlsVersions", []string{"tls_version"}},
+	{"ipVersions", []string{"ip_version"}},
+}
+
+// clientFields are the names of the columns in an answer.
+var clientFields = map[string]string{
+	"protocol": "protocol", "program": "program", "version": "version", "os": "os", "os_version": "osVersion",
+	"security": "security", "tls_version": "tlsVersion", "ip_version": "ipVersion",
+}
+
+// clients counts the accounts that logged in with each program, version, system, protocol and
+// encryption, and their logins, over a number of days, for all domains or for one.
+func (h *handler) clients(r *http.Request) (answer, error) {
+	from, to, err := daysOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	domain := ""
+	if text := r.URL.Query().Get("domain"); text != "" {
+		if domain, err = parseDomain(text); err != nil {
+			return answer{}, err
+		}
+		if _, err := h.Store.Domain(r.Context(), domain); err != nil {
+			return answer{}, err
+		}
+	}
+	totals, err := h.Store.ClientCounts(r.Context(), domain, from, to)
+	if err != nil {
+		return answer{}, err
+	}
+	out := map[string]any{"from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "domain": optional(domain), "accounts": 0, "logins": 0}
+	if len(totals) == 1 {
+		out["accounts"], out["logins"] = totals[0].Accounts, totals[0].Logins
+	}
+	for _, g := range clientGroups {
+		list, err := h.Store.ClientCounts(r.Context(), domain, from, to, g.columns...)
+		if err != nil {
+			return answer{}, err
+		}
+		rows := make([]map[string]any, len(list))
+		for i, c := range list {
+			row := map[string]any{"accounts": c.Accounts, "logins": c.Logins}
+			for j, column := range g.columns {
+				row[clientFields[column]] = c.Values[j]
+			}
+			rows[i] = row
+		}
+		out[g.name] = rows
+	}
+	return answer{http.StatusOK, out}, nil
+}
+
+// accountClients gives the programs that an account logged in with over a number of days.
+func (h *handler) accountClients(r *http.Request) (answer, error) {
+	a, err := parseAddress(r.PathValue("address"))
+	if err != nil {
+		return answer{}, err
+	}
+	from, to, err := daysOf(r)
+	if err != nil {
+		return answer{}, err
+	}
+	account, err := h.Store.FindAccount(r.Context(), a)
+	if err != nil {
+		return answer{}, err
+	}
+	list, err := h.Store.AccountClients(r.Context(), account, from, to)
+	if err != nil {
+		return answer{}, err
+	}
+	type client struct {
+		Protocol   string `json:"protocol"`
+		Program    string `json:"program"`
+		Version    string `json:"version"`
+		OS         string `json:"os"`
+		OSVersion  string `json:"osVersion"`
+		Security   string `json:"security"`
+		TLSVersion string `json:"tlsVersion"`
+		IPVersion  int    `json:"ipVersion"`
+		FirstDay   string `json:"firstDay"`
+		LastDay    string `json:"lastDay"`
+		Logins     int64  `json:"logins"`
+	}
+	out := make([]client, len(list))
+	for i, c := range list {
+		out[i] = client{c.Protocol, c.Program, c.Version, c.OS, c.OSVersion, c.Security, c.TLSVersion, c.IPVersion,
+			c.First.Format(time.DateOnly), c.Last.Format(time.DateOnly), c.Logins}
+	}
+	return answer{http.StatusOK, map[string]any{"address": a.String(), "from": from.Format(time.DateOnly), "to": to.Format(time.DateOnly), "clients": out}}, nil
+}

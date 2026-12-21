@@ -14,6 +14,7 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/clients"
 	"github.com/gsid-nl/misiv-server/internal/password"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -280,6 +282,27 @@ func TestLoginLogged(t *testing.T) {
 	c.expect("LOGIN ada@example.com secret", "OK [CAPABILITY")
 	c.expect(`ID ("name" "K-9 Mail")`, `* ID ("name" "Misiv server" "vendor" "GSID" "support-url" "https://misiv.dev")`, "OK")
 	c.expect("LOGOUT", "* BYE Until next time", "OK")
+	// ID can come after CAPABILITY, but without it the program is counted at another command:
+	// Late is not. Other tests count programs without a name at the same time, so those are
+	// left out.
+	c = f.dial()
+	c.expect("LOGIN ada@example.com secret", "OK [CAPABILITY")
+	c.ok("CAPABILITY")
+	c.expect(`ID ("name" "After CAPABILITY")`, `* ID ("name" "Misiv server" "vendor" "GSID" "support-url" "https://misiv.dev")`, "OK")
+	c = f.dial()
+	c.expect("LOGIN ada@example.com secret", "OK [CAPABILITY")
+	c.expect("NOOP", "OK")
+	c.expect(`ID ("name" "Late")`, `* ID ("name" "Misiv server" "vendor" "GSID" "support-url" "https://misiv.dev")`, "OK")
+	var counted []string
+	for _, l := range clients.Take() {
+		if l.Protocol == clients.IMAP && l.Program != "" {
+			counted = append(counted, fmt.Sprintf("%s %s %s %d", l.Program, l.Version, l.Security, l.Logins))
+		}
+	}
+	slices.Sort(counted)
+	if want := []string{"After CAPABILITY  tls 1", "K-9 Mail  tls 1", "Thunderbird 140.1 tls 1"}; !slices.Equal(counted, want) {
+		t.Errorf("counted %q, expected %q", counted, want)
+	}
 	for _, want := range []string{
 		`msg="logged in" address=ada@example.com ip=127.0.0.1 tls=true name=Thunderbird version=140.1`,
 		`msg="logged in" address=ada@example.com ip=127.0.0.1 tls=true` + "\n",

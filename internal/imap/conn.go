@@ -73,8 +73,14 @@ type conn struct {
 	conn      net.Conn
 	encrypted bool
 	ip        netip.Addr
-	// client is what the mail program said it is with ID, for the log.
-	client []any
+	// client is what the mail program said it is with ID, for the log, and idFields the same with the
+	// names in lower case. clientDue: the program has logged in, and is counted (package clients)
+	// when it said what it is, or did something else.
+	client    []any
+	idFields  map[string]string
+	clientDue bool
+	// tls is the encryption, or nil.
+	tls *tls.ConnectionState
 
 	in  netserver.Input
 	out []byte
@@ -198,7 +204,8 @@ func (c *conn) encrypt(ctx context.Context) error {
 		c.Log.Info("encrypting a connection failed", "ip", c.ip.String(), "error", err)
 		return errHandshake
 	}
-	c.conn, c.encrypted = conn, true
+	state := conn.ConnectionState()
+	c.conn, c.encrypted, c.tls = conn, true, &state
 	return nil
 }
 
@@ -371,6 +378,9 @@ func (c *conn) flushIfFull() error {
 }
 
 func (c *conn) logOut() {
+	if c.clientDue {
+		c.countClient()
+	}
 	if c.unwatch != nil {
 		c.unwatch()
 		c.unwatch = nil
@@ -417,6 +427,10 @@ func (c *conn) command(ctx context.Context, line string) error {
 	if uid {
 		p.space()
 		name += " " + p.keyword()
+	}
+	if c.clientDue && name != "ID" && name != "CAPABILITY" {
+		// A program that says what it is does so right after the login.
+		c.countClient()
 	}
 	var own store.Own
 	if c.notifying != nil {

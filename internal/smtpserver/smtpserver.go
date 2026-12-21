@@ -70,6 +70,11 @@ type Session interface {
 	Reset()
 }
 
+// Ender is a session that hears when its connection ends.
+type Ender interface {
+	End()
+}
+
 // Authenticator is a session of a server for people: it takes passwords, and promises
 // reports about what becomes of a message (DSN, RFC 3461). Passwords are only taken on an
 // encrypted connection, unless the server has no encryption.

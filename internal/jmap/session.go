@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/netip"
 
 	"github.com/gsid-nl/misiv-server/internal/auth"
+	"github.com/gsid-nl/misiv-server/internal/clients"
 	"github.com/gsid-nl/misiv-server/internal/openpgp"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
@@ -144,6 +146,13 @@ func (h *Handler) serveSession(w http.ResponseWriter, r *http.Request, user auth
 		program = program[:200]
 	}
 	h.Log.Info("logged in", "address", user.Address.String(), "ip", remoteIP(r).String(), "program", program)
+	client := clients.Connection(clients.JMAP, remoteIP(r), true, r.TLS)
+	if from, _ := netip.ParseAddrPort(r.RemoteAddr); r.TLS == nil && from.Addr().IsLoopback() && r.Header.Get("X-Forwarded-Proto") == "https" {
+		// A reverse proxy on this machine did the encryption, and does not say which version.
+		client.Security = clients.TLS
+	}
+	clients.FromUserAgent(&client, r.UserAgent())
+	clients.Seen(user.Account, client)
 	session, _ := h.session(r, user)
 	body, err := json.Marshal(session)
 	if err != nil {

@@ -29,6 +29,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/certs"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/clients"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/password"
@@ -603,4 +604,28 @@ func TestNoSending(t *testing.T) {
 	c := f.connect()
 	c.do("AUTH PLAIN "+plain("", "ada@example.com", "secret ada"), "550 5.7.1 This account cannot send mail now")
 	c.do("MAIL FROM:<ada@example.com>", "530")
+}
+
+func TestClientCounted(t *testing.T) {
+	f := newFixture(t, nil)
+	clients.Take()
+	c := f.login()
+	c.send("ada@example.com", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Thunderbird/128.5.0\r\n"+hello, "250", "bob@example.org")
+	c.send("ada@example.com", "X-Mailer: Other 1.0\r\n"+hello, "250", "bob@example.org")
+	c.do("QUIT", "221")
+	// A login that sends nothing is counted when the connection ends.
+	c = f.login()
+	c.do("QUIT", "221")
+	// A connection of a test before this one can end late: count those without a program as one.
+	var got []string
+	for _, l := range clients.Take() {
+		if l.Program == "" {
+			l.Logins = 1
+		}
+		got = append(got, fmt.Sprintf("%s %s %s %s %s %d", l.Protocol, l.Program, l.Version, l.OS, l.Security, l.Logins))
+	}
+	slices.Sort(got)
+	if want := []string{"submission    tls 1", "submission Thunderbird 128.5.0 Windows tls 1"}; !slices.Equal(got, want) {
+		t.Errorf("counted %q, expected %q", got, want)
+	}
 }
