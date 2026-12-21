@@ -33,6 +33,8 @@ type Domain struct {
 	// CatchAll is the first address of the account that gets the mail for addresses that do not
 	// exist, or empty when that is refused.
 	CatchAll string
+	// FromDirectory: it comes from the directory (MISIV_DIRECTORY_URL), which says what it has.
+	FromDirectory bool
 }
 
 // Domains gives at most limit domains that come after a name, in the order of their names.
@@ -60,17 +62,18 @@ func (s *Store) HasDomain(ctx context.Context, name string) (has bool, err error
 
 func (s *Store) domains(ctx context.Context, where string, args ...any) ([]Domain, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(IF(a.is_primary, c.used_bytes, 0)), 0),
-			COALESCE((SELECT CONCAT(p.local_part, '@', n.name) FROM addresses p JOIN domains n ON n.id = p.domain_id WHERE p.account_id = d.catch_all_account_id AND p.is_primary LIMIT 1), '')
-		FROM (SELECT id, name, created_at, catch_all_account_id FROM domains WHERE `+where+`) d
+			COALESCE((SELECT CONCAT(p.local_part, '@', n.name) FROM addresses p JOIN domains n ON n.id = p.domain_id WHERE p.account_id = d.catch_all_account_id AND p.is_primary LIMIT 1), ''),
+			d.from_directory
+		FROM (SELECT id, name, created_at, catch_all_account_id, from_directory FROM domains WHERE `+where+`) d
 		LEFT JOIN addresses a ON a.domain_id = d.id LEFT JOIN accounts c ON c.id = a.account_id
-		GROUP BY d.id, d.name, d.created_at, d.catch_all_account_id ORDER BY d.name`, args...)
+		GROUP BY d.id, d.name, d.created_at, d.catch_all_account_id, d.from_directory ORDER BY d.name`, args...)
 	if err != nil {
 		return nil, err
 	}
 	var list []Domain
 	err = scanAll(rows, func() error {
 		var d Domain
-		err := rows.Scan(&d.Name, &d.CreatedAt, &d.Accounts, &d.Addresses, &d.Used, &d.CatchAll)
+		err := rows.Scan(&d.Name, &d.CreatedAt, &d.Accounts, &d.Addresses, &d.Used, &d.CatchAll, &d.FromDirectory)
 		list = append(list, d)
 		return err
 	})
@@ -135,6 +138,11 @@ type Account struct {
 	// while the account can do the rest.
 	NoReceiving, NoSending, NoReading bool
 	CreatedAt                         time.Time
+	// FromDirectory: it comes from the directory (MISIV_DIRECTORY_URL). GoneSince is when the
+	// directory no longer had it, or zero: nobody can log in and no mail comes in, and 30 days later
+	// it is removed.
+	FromDirectory bool
+	GoneSince     time.Time
 }
 
 // Accounts gives at most limit accounts with an ID above after, in that order: those that have
@@ -164,7 +172,7 @@ func (s *Store) Account(ctx context.Context, a address.Address) (Account, error)
 
 func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Account, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.id, a.local_part, d.name, c.name, c.used_bytes, COALESCE(c.quota_bytes, 0), c.password_hash IS NOT NULL, c.is_suspended,
-			c.no_receiving, c.no_sending, c.no_reading, c.created_at
+			c.no_receiving, c.no_sending, c.no_reading, c.created_at, c.from_directory, c.directory_gone_at
 		FROM accounts c JOIN addresses a ON a.account_id = c.id AND a.is_primary = 1 JOIN domains d ON d.id = a.domain_id WHERE `+where, args...)
 	if err != nil {
 		return nil, err
@@ -174,7 +182,10 @@ func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Acco
 	var ids []uint64
 	if err := scanAll(rows, func() error {
 		var a Account
-		err := rows.Scan(&a.ID, &a.Address.Local, &a.Address.Domain, &a.Name, &a.Used, &a.Quota, &a.HasPassword, &a.Suspended, &a.NoReceiving, &a.NoSending, &a.NoReading, &a.CreatedAt)
+		var gone sql.NullTime
+		err := rows.Scan(&a.ID, &a.Address.Local, &a.Address.Domain, &a.Name, &a.Used, &a.Quota, &a.HasPassword, &a.Suspended, &a.NoReceiving, &a.NoSending, &a.NoReading, &a.CreatedAt,
+			&a.FromDirectory, &gone)
+		a.GoneSince = gone.Time
 		index[a.ID] = len(list)
 		list, ids = append(list, a), append(ids, a.ID)
 		return err

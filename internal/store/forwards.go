@@ -189,6 +189,14 @@ func (s *Store) RemovedAccounts(ctx context.Context, accounts []uint64) ([]uint6
 // message, ErrNotReceiving when the account does not take mail now, and ErrLoop. When only a part of the destinations has such a problem, the others
 // get the message.
 func (s *Store) Route(ctx context.Context, a address.Address, size int64, bounce bool) (Route, error) {
+	route, err := s.route(ctx, a, size, bounce)
+	if (errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoDomain)) && s.Refresh(ctx, a) {
+		route, err = s.route(ctx, a, size, bounce)
+	}
+	return route, err
+}
+
+func (s *Store) route(ctx context.Context, a address.Address, size int64, bounce bool) (Route, error) {
 	r := router{store: s, size: size, seen: map[address.Address]bool{}}
 	err := r.add(ctx, a)
 	if bounce && errors.Is(err, ErrNotFound) {
@@ -318,13 +326,19 @@ func (f found) full(size int64) bool {
 
 // lookUp finds an address, or the one without what comes after the plus.
 func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
+	return s.look(ctx, a, true)
+}
+
+// look is lookUp. With ask, an address that would go to the catch-all is asked about in the
+// directory first: it can be new there.
+func (s *Store) look(ctx context.Context, a address.Address, ask bool) (found, error) {
 	base, _, _ := strings.Cut(a.Local, "+")
 	var domain uint64
 	var local sql.NullString
 	var forwards bool
 	var f found
 	var catchAll sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0), COALESCE(c.no_receiving, 0),
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0), COALESCE(c.no_receiving OR c.directory_gone_at IS NOT NULL, 0),
 		EXISTS (SELECT 1 FROM spam_policies p WHERE p.domain_id = d.id OR p.account_id = c.id)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
@@ -342,6 +356,9 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 		// good any more, nobody wants to have it.
 		if !catchAll.Valid || strings.HasPrefix(a.Local, srsPrefix) {
 			return found{}, ErrNotFound
+		}
+		if ask && s.Refresh(ctx, a) {
+			return s.look(ctx, a, false)
 		}
 		return s.caught(ctx, a, domain, catchAll.Int64)
 	}
@@ -376,7 +393,7 @@ func (s *Store) lookUp(ctx context.Context, a address.Address) (found, error) {
 // away, which would tell who sends spam that somebody reads it.
 func (s *Store) caught(ctx context.Context, a address.Address, domain uint64, account int64) (found, error) {
 	f := found{address: a, keep: true, domain: domain}
-	err := s.db.QueryRowContext(ctx, `SELECT id, used_bytes, quota_bytes, filters_spam, has_sieve, no_receiving,
+	err := s.db.QueryRowContext(ctx, `SELECT id, used_bytes, quota_bytes, filters_spam, has_sieve, no_receiving OR directory_gone_at IS NOT NULL,
 		EXISTS (SELECT 1 FROM spam_policies p WHERE p.domain_id = ? OR p.account_id = accounts.id)
 		FROM accounts WHERE id = ?`, domain, account).Scan(&f.account, &f.used, &f.quota, &f.filters, &f.sieve, &f.closed, &f.policy)
 	return f, notFound(err)

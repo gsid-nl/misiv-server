@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
@@ -42,6 +43,12 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWith(t, nil)
+}
+
+// newFixtureWith is newFixture for a server with a directory that has what has says.
+func newFixtureWith(t *testing.T, has *store.DirectoryHas) *fixture {
+	t.Helper()
 	database := testdb.New(t)
 	disk := testblobs.New(t, database, t.TempDir())
 	var err error
@@ -53,7 +60,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(New(Options{
-		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Folder: f.folder,
+		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Folder: f.folder, Directory: has,
 		Log: slog.New(slog.NewTextHandler(f.log, nil)),
 	}))
 	t.Cleanup(server.Close)
@@ -517,5 +524,45 @@ func TestStats(t *testing.T) {
 		step{"GET /v1/stats/minutes?from=2026-12-14T00:00:00Z&to=2026-12-15T00:02:00Z", "", `400 {"error": "invalid"}`},
 		step{"GET /v1/stats/minutes", "", `200 {"minutes": []}`},
 		step{"GET /v1/stats/domains?from=2026-12-15&to=2026-12-16", "", `200 {"domains": [{"domain": "example.com", "counts": {"in.messages": 6}}]}`},
+	)
+}
+
+func TestDirectory(t *testing.T) {
+	has := store.DirectoryHas{Domains: true, Aliases: true, Password: true, Quota: true}
+	f := newFixtureWith(t, &has)
+	parse := func(text string) address.Address {
+		a, err := address.Parse(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	if _, err := f.store.ApplyDirectory(t.Context(), store.Directory{
+		Has: has, Domains: []string{"example.com"},
+		Accounts: []store.DirectoryAccount{{Address: parse("ada@example.com")}},
+		Aliases:  []store.DirectoryAlias{{Address: parse("info@example.com"), To: []address.Address{parse("ada@example.com")}}},
+	}, true, false); err != nil {
+		t.Fatal(err)
+	}
+	f.steps(
+		step{"POST /v1/domains", `{"name": "example.org"}`, `409 {"error": "directory"}`},
+		step{"GET /v1/domains/example.com", "", `200 {"fromDirectory": true}`},
+		step{"DELETE /v1/domains/example.com", "", `409 {"error": "directory"}`},
+		step{"PATCH /v1/domains/example.com", `{"catchAll": null}`, `409 {"error": "directory"}`},
+		step{"GET /v1/accounts/ada@example.com", "", `200 {"fromDirectory": true}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"quotaBytes": 5}`, `409 {"error": "directory", "message": "the quotaBytes of ada@example.com comes from the directory (MISIV_DIRECTORY_URL): change it there"}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"password": "a long password"}`, `409 {"error": "directory"}`},
+		// The directory has no names.
+		step{"PATCH /v1/accounts/ada@example.com", `{"name": "Ada"}`, `200 {"name": "Ada"}`},
+		step{"DELETE /v1/accounts/ada@example.com", "", `409 {"error": "directory"}`},
+		step{"DELETE /v1/accounts/ada@example.com/aliases/info@example.com", "", `409 {"error": "directory"}`},
+		step{"PUT /v1/forwards/ada@example.com", `{"to": ["x@elsewhere.example"]}`, `409 {"error": "directory"}`},
+		step{"PUT /v1/forwards/info@example.com", `{"to": ["x@elsewhere.example"]}`, `409 {"error": "directory"}`},
+		// What does not come from there can be changed here.
+		step{"POST /v1/accounts", `{"address": "local@example.com"}`, `201 {"fromDirectory": false}`},
+		step{"POST /v1/accounts/local@example.com/aliases", `{"address": "extra@example.com"}`, `201`},
+		step{"DELETE /v1/accounts/local@example.com/aliases/extra@example.com", "", `204`},
+		step{"PUT /v1/forwards/local@example.com", `{"to": ["x@elsewhere.example"]}`, `200`},
+		step{"DELETE /v1/accounts/local@example.com", "", `204`},
 	)
 }

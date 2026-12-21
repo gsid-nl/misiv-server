@@ -39,7 +39,10 @@ type Options struct {
 	Queue Queue
 	// Folder is the queue folder, nil when there is none.
 	Folder *queuedir.Dir
-	Log    *slog.Logger
+	// Directory tells what comes from the directory (MISIV_DIRECTORY_URL), which is not changed
+	// here; nil when there is none.
+	Directory *store.DirectoryHas
+	Log       *slog.Logger
 }
 
 type handler struct{ Options }
@@ -134,6 +137,11 @@ type problem struct {
 }
 
 func (p *problem) Error() string { return p.text }
+
+// fromDirectory is the problem of a change of what comes from the directory.
+func fromDirectory(what string) error {
+	return &problem{http.StatusConflict, "directory", what + " comes from the directory (MISIV_DIRECTORY_URL): change it there"}
+}
 
 func invalid(format string, args ...any) error {
 	return &problem{http.StatusBadRequest, "invalid", fmt.Sprintf(format, args...)}

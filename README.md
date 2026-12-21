@@ -116,6 +116,8 @@ go run ./cmd/misiv-server serve
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_ATTACHMENTS` | `refuse` | what happens to mail with an attachment that can harm a computer: `refuse`, `junk` or `accept` |
 | `MISIV_CLAMD` | | ClamAV, which looks at every message for a virus: the socket of clamd, such as `/run/clamav/clamd.ctl`, or `127.0.0.1:3310` |
+| `MISIV_DIRECTORY_URL` | | the database of a control panel that the domains, accounts and aliases come from, as Postfix and Dovecot read them: `mysql://`, `postgres://` or `sqlite:///path`. The settings `MISIV_DIRECTORY_DOMAINS_...`, `MISIV_DIRECTORY_ACCOUNTS_...` and `MISIV_DIRECTORY_ALIASES_...` say which tables and columns have what, see [docs/directory.md](docs/directory.md) |
+| `MISIV_DIRECTORY_INTERVAL` | `1m` | how often all of that is taken over; a new address and a new password count at once |
 | `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz` |
 | `MISIV_ROLES` | `all` | the roles this process runs, separated by commas (`smtp-in`, `submission`, `jmap`, `imap`, `managesieve`, `admin`, `queue`, `delivery`, `worker`). The services of the package set it themselves. `queue` must run on every machine that runs `smtp-in`, `submission`, `jmap` or `worker`: they share the queue folder in `MISIV_DATA_DIR` |
 | `MISIV_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |

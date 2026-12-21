@@ -39,6 +39,7 @@ Every change is in the log, with the name of the key.
 | `404` `not_found` | there is no such domain, account, address or key, or the message is not in the queue |
 | `409` `exists`, `in_use`, `alias` | the name is taken; the domain still has addresses; the address is an alias and not the account |
 | `409` `cannot_send` | the server has no LessorMQ, so it does not send |
+| `409` `directory` | it comes from the database of a control panel (`MISIV_DIRECTORY_URL`, [directory.md](directory.md)): change it there |
 | `413` `too_large` | the request has more than 1 MB |
 | `500` `failed` | the server has a problem, and its log says which |
 
@@ -68,8 +69,11 @@ not `null`, and `?after=` with that value gives the ones that follow.
 | `GET /v1/domains/example.com/dns` | the DNS records it needs |
 
 ```json
-{"name": "example.com", "createdAt": "2026-12-16T12:00:00Z", "accounts": 1, "addresses": 3, "usedBytes": 52428800, "catchAll": null}
+{"name": "example.com", "createdAt": "2026-12-16T12:00:00Z", "accounts": 1, "addresses": 3, "usedBytes": 52428800, "catchAll": null,
+ "fromDirectory": false}
 ```
+
+`fromDirectory` tells that the domain comes from the database of a control panel ([directory.md](directory.md)).
 
 `accounts` are the ones with their first address in the domain, and `usedBytes` is what their mail
 takes. `addresses` are all of them, with aliases and addresses that only forward.
@@ -124,9 +128,13 @@ This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `
 ```json
 {"id": 7, "address": "ada@example.com", "aliases": ["info@example.com"], "name": "Ada Lovelace", "usedBytes": 52428800,
  "quotaBytes": 10737418240, "hasPassword": true, "suspended": false, "receiving": true, "sending": true, "reading": true,
- "createdAt": "2026-12-16T12:00:00Z"}
+ "createdAt": "2026-12-16T12:00:00Z", "fromDirectory": false, "goneSince": null}
 ```
 
+- `fromDirectory` tells that the account comes from the database of a control panel
+  ([directory.md](directory.md)): what the panel has of it cannot be changed here. `goneSince` is
+  when the panel no longer had it: nobody can log in and no mail comes in, and 30 days later it is
+  removed.
 - `password` has at least 8 characters. The server keeps only a hash of it (Argon2id). With `null`
   nobody can log in.
 - `passwordHash`, instead of `password`, is the hash that another mail server has, so an account

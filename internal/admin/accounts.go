@@ -30,13 +30,21 @@ type account struct {
 	Sending   bool      `json:"sending"`
 	Reading   bool      `json:"reading"`
 	CreatedAt time.Time `json:"createdAt"`
+	// FromDirectory: it comes from the directory (MISIV_DIRECTORY_URL). GoneSince is when the
+	// directory no longer had it: nobody can log in and no mail comes in, and 30 days later it is
+	// removed.
+	FromDirectory bool       `json:"fromDirectory"`
+	GoneSince     *time.Time `json:"goneSince"`
 }
 
 func accountFrom(a store.Account) account {
 	out := account{a.ID, a.Address.String(), texts(a.Aliases), a.Name, a.Used, nil, a.HasPassword, a.Suspended,
-		!a.NoReceiving, !a.NoSending, !a.NoReading, a.CreatedAt}
+		!a.NoReceiving, !a.NoSending, !a.NoReading, a.CreatedAt, a.FromDirectory, nil}
 	if a.Quota != 0 {
 		out.QuotaBytes = &a.Quota
+	}
+	if !a.GoneSince.IsZero() {
+		out.GoneSince = &a.GoneSince
 	}
 	return out
 }
@@ -232,6 +240,24 @@ func (h *handler) changeAccount(r *http.Request) (answer, error) {
 	if err != nil {
 		return answer{}, err
 	}
+	if has := h.Directory; has != nil && found.FromDirectory {
+		for _, f := range []struct {
+			name     string
+			set, has bool
+		}{
+			{"name", in.Name != nil, has.Name},
+			{"password", in.Password.set || in.PasswordHash != nil, has.Password},
+			{"quotaBytes", in.QuotaBytes.set, has.Quota},
+			{"suspended", in.Suspended != nil, has.Suspended},
+			{"receiving", in.Receiving != nil, has.NoReceiving},
+			{"sending", in.Sending != nil, has.NoSending},
+			{"reading", in.Reading != nil, has.NoReading},
+		} {
+			if f.set && f.has {
+				return answer{}, fromDirectory("the " + f.name + " of " + found.Address.String())
+			}
+		}
+	}
 	if err := h.Store.UpdateAccount(r.Context(), found.ID, u); err != nil {
 		return answer{}, err
 	}
@@ -242,6 +268,9 @@ func (h *handler) removeAccount(r *http.Request) (answer, error) {
 	found, err := h.byFirstAddress(r)
 	if err != nil {
 		return answer{}, err
+	}
+	if h.Directory != nil && found.FromDirectory {
+		return answer{}, fromDirectory(found.Address.String())
 	}
 	return answer{status: http.StatusNoContent}, h.Store.RemoveAccount(r.Context(), found.ID)
 }
@@ -296,7 +325,25 @@ func (h *handler) removeAlias(r *http.Request) (answer, error) {
 	if err != nil {
 		return answer{}, err
 	}
+	if err := h.addressFromDirectory(r.Context(), alias, true); err != nil {
+		return answer{}, err
+	}
 	return answer{status: http.StatusNoContent}, h.Store.RemoveAddress(r.Context(), found.ID, alias)
+}
+
+// addressFromDirectory refuses a change of an address that comes from the directory: always, or
+// only when the directory has the forwards.
+func (h *handler) addressFromDirectory(ctx context.Context, a address.Address, always bool) error {
+	if h.Directory == nil || !always && !h.Directory.Forwards && !h.Directory.Aliases {
+		return nil
+	}
+	if from, err := h.Store.AddressFromDirectory(ctx, a); err != nil || !from {
+		return err
+	}
+	if always {
+		return fromDirectory(a.String())
+	}
+	return fromDirectory("where " + a.String() + " forwards to")
 }
 
 type forwards struct {
@@ -343,6 +390,9 @@ func (h *handler) setForwards(r *http.Request) (answer, error) {
 	if err := read(r, &in); err != nil {
 		return answer{}, err
 	}
+	if err := h.addressFromDirectory(r.Context(), a, false); err != nil {
+		return answer{}, err
+	}
 	var to []address.Address
 	for _, text := range in.To {
 		one, err := address.ParseRemote(text)
@@ -360,6 +410,9 @@ func (h *handler) setForwards(r *http.Request) (answer, error) {
 func (h *handler) removeForwards(r *http.Request) (answer, error) {
 	a, err := parseAddress(r.PathValue("address"))
 	if err != nil {
+		return answer{}, err
+	}
+	if err := h.addressFromDirectory(r.Context(), a, false); err != nil {
 		return answer{}, err
 	}
 	return answer{status: http.StatusNoContent}, h.Store.RemoveForwards(r.Context(), a)

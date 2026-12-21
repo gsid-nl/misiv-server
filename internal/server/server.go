@@ -33,6 +33,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/config"
 	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/delivery"
+	"github.com/gsid-nl/misiv-server/internal/directory"
 	"github.com/gsid-nl/misiv-server/internal/filter"
 	"github.com/gsid-nl/misiv-server/internal/imap"
 	"github.com/gsid-nl/misiv-server/internal/jmap"
@@ -87,7 +88,9 @@ type Server struct {
 	// maildirs is nil unless MISIV_MAIL_STORE is maildir, segments unless it is segments.
 	maildirs *maildirsync.Sync
 	segments *segstore.Store
-	close    func() error
+	// directory is where the domains, accounts and aliases come from, or nil.
+	directory *directory.Directory
+	close     func() error
 }
 
 // A role is a part of the server that can run in a process of its own, on another server.
@@ -249,6 +252,9 @@ func startWorker(s *Server) (func(context.Context) error, error) {
 			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Hostname: s.config.Hostname, Maildirs: s.maildirs, Segments: s.upkeep(), Log: s.log})
 		})
 		group.Go(func() error { return pusher.Run(ctx) })
+		if s.directory != nil {
+			group.Go(func() error { s.directory.Run(ctx); return nil })
+		}
 		if reporter != nil {
 			group.Go(func() error { reporter.Run(ctx); return nil })
 		}
@@ -428,6 +434,10 @@ func startAdmin(s *Server) (func(context.Context) error, error) {
 		return nil, err
 	}
 	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Folder: s.folder, Log: log}
+	if s.directory != nil {
+		has := s.directory.Has()
+		options.Directory = &has
+	}
 	if s.queue != nil {
 		options.Queue = s.queue
 	}
@@ -567,11 +577,24 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	if maildirs != nil {
 		maildirs.Store = messages
 	}
+	var dir *directory.Directory
+	if c.Directory.URL != "" {
+		if dir, err = directory.Open(ctx, c.Directory, messages, log); err != nil {
+			closeAll()
+			return nil, err
+		}
+		messages.SetDirectory(dir.Refresh)
+		closeDatabase := closeAll
+		closeAll = func() error { return errors.Join(dir.Close(), closeDatabase()) }
+	}
 	return &Server{
-		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs, segments: segments,
+		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs, segments: segments, directory: dir,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
 	}, nil
 }
+
+// Directory is where the domains, accounts and aliases come from, or nil.
+func (s *Server) Directory() *directory.Directory { return s.directory }
 
 // Segments is the store of the messages with MISIV_MAIL_STORE=segments, or nil.
 func (s *Server) Segments() *segstore.Store { return s.segments }

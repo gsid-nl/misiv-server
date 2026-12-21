@@ -112,6 +112,12 @@ func New(s *store.Store, log *slog.Logger) *Authenticator {
 
 // Login checks a password. username is an address of the account.
 func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw string) (User, error) {
+	return a.login(ctx, from, username, pw, true)
+}
+
+// login is Login. With ask, a wrong password makes it ask the directory whether the account has
+// another one now, and then try once more.
+func (a *Authenticator) login(ctx context.Context, from netip.Addr, username, pw string, ask bool) (User, error) {
 	short := a.key(username, pw)
 	if user, ok := a.justNow(short); ok {
 		return user, nil
@@ -163,6 +169,9 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 			}
 			ok = ok && hash != ""
 			a.remember(k, ok)
+			if !ok && hash != "" && ask && a.store.Refresh(ctx, user.Address) {
+				return verified{again: true}, nil
+			}
 			if !ok {
 				a.failed(network)
 				stats.Count(stats.LoginsFailed, user.Address.Domain)
@@ -176,6 +185,9 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 			return User{}, err
 		}
 		v := result.(verified)
+		if v.again {
+			return a.login(ctx, from, username, pw, false)
+		}
 		if ok = v.ok; v.hash != "" {
 			user.hash = v.hash
 		}
@@ -198,6 +210,8 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 type verified struct {
 	ok   bool
 	hash string
+	// again: the directory had a change of the account, so the password is checked once more.
+	again bool
 }
 
 // upgrade gives an account that came from another mail server, with a hash of another kind, one

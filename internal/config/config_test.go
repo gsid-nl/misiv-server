@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/certs"
 )
@@ -96,6 +97,13 @@ func TestLoadRefuses(t *testing.T) {
 		"a name":          {db + "MISIV_OUTGOING_ADDRESS=192.0.2.5,mail.example.com", "\"mail.example.com\" is not an IP address"},
 		"any address":     {db + "MISIV_OUTGOING_ADDRESS=0.0.0.0", "not an IP address"},
 		"log level":       {db + "MISIV_LOG_LEVEL=loud", "not debug, info, warn or error"},
+		"directory where": {db + "MISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user", "MISIV_DIRECTORY_ACCOUNTS_TABLE is set, but MISIV_DIRECTORY_URL is not"},
+		"directory kind":  {db + "MISIV_DIRECTORY_URL=oracle://panel@db/panel", "expected mysql://, postgres:// or sqlite:///path"},
+		"no accounts":     {db + "MISIV_DIRECTORY_URL=sqlite:///var/lib/panel.db", "MISIV_DIRECTORY_ACCOUNTS_TABLE is not set"},
+		"no address":      {db + "MISIV_DIRECTORY_URL=sqlite:///var/lib/panel.db\nMISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user", "MISIV_DIRECTORY_ACCOUNTS_ADDRESS is not set"},
+		"not a table":     {db + "MISIV_DIRECTORY_URL=sqlite:///var/lib/panel.db\nMISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user; DROP\nMISIV_DIRECTORY_ACCOUNTS_ADDRESS=email", "is not the name of a table"},
+		"no destination":  {db + "MISIV_DIRECTORY_URL=sqlite:///var/lib/panel.db\nMISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user\nMISIV_DIRECTORY_ACCOUNTS_ADDRESS=email\nMISIV_DIRECTORY_ALIASES_TABLE=mail_alias\nMISIV_DIRECTORY_ALIASES_ADDRESS=source", "MISIV_DIRECTORY_ALIASES_DESTINATION is not set"},
+		"interval":        {db + "MISIV_DIRECTORY_URL=sqlite:///var/lib/panel.db\nMISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user\nMISIV_DIRECTORY_ACCOUNTS_ADDRESS=email\nMISIV_DIRECTORY_INTERVAL=1s", "not a time of at least 10s"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Load(write(t, test.file))
@@ -138,5 +146,30 @@ MISIV_SEGMENT_CACHE=50G
 		if _, ok := parseSize(value); ok {
 			t.Errorf("%q is a size", value)
 		}
+	}
+}
+
+func TestDirectory(t *testing.T) {
+	c, err := Load(write(t, `MISIV_DATABASE_URL=mysql://misiv@127.0.0.1/misiv
+MISIV_DIRECTORY_URL=mysql://vantagemail:pw@localhost/vantage_cp
+MISIV_DIRECTORY_DOMAINS_TABLE=mail_domain
+MISIV_DIRECTORY_DOMAINS_NAME=domain_name
+MISIV_DIRECTORY_DOMAINS_WHERE=active = 1
+MISIV_DIRECTORY_ACCOUNTS_TABLE=vantage_cp.mail_user
+MISIV_DIRECTORY_ACCOUNTS_ADDRESS=email
+MISIV_DIRECTORY_ACCOUNTS_QUOTA="quota_mb * 1048576"
+MISIV_DIRECTORY_ACCOUNTS_SUSPENDED=NOT active
+MISIV_DIRECTORY_ALIASES_TABLE=mail_alias
+MISIV_DIRECTORY_ALIASES_ADDRESS=source
+MISIV_DIRECTORY_ALIASES_DESTINATION=destination
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := c.Directory
+	if d.URL == "" || d.Interval != time.Minute || d.Domains != (DirectoryDomains{"mail_domain", "domain_name", "active = 1"}) ||
+		d.Accounts.Table != "vantage_cp.mail_user" || d.Accounts.Quota != "quota_mb * 1048576" || d.Accounts.Suspended != "NOT active" || d.Accounts.Password != "" ||
+		d.Aliases != (DirectoryAliases{"mail_alias", "source", "destination", ""}) {
+		t.Errorf("%+v", d)
 	}
 }

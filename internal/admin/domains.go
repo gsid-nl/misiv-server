@@ -5,6 +5,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -22,10 +23,21 @@ type domain struct {
 	UsedBytes int64     `json:"usedBytes"`
 	// CatchAll is the account that gets the mail for addresses that do not exist.
 	CatchAll *string `json:"catchAll"`
+	// FromDirectory: it comes from the directory (MISIV_DIRECTORY_URL).
+	FromDirectory bool `json:"fromDirectory"`
 }
 
 func domainFrom(d store.Domain) domain {
-	return domain{d.Name, d.CreatedAt, d.Accounts, d.Addresses, d.Used, optional(d.CatchAll)}
+	return domain{d.Name, d.CreatedAt, d.Accounts, d.Addresses, d.Used, optional(d.CatchAll), d.FromDirectory}
+}
+
+// fromDirectory tells whether a domain comes from the directory, and so is not changed here.
+func (h *handler) domainFromDirectory(ctx context.Context, name string) (bool, error) {
+	if h.Directory == nil {
+		return false, nil
+	}
+	d, err := h.Store.Domain(ctx, name)
+	return d.FromDirectory, err
 }
 
 func (h *handler) listDomains(r *http.Request) (answer, error) {
@@ -70,6 +82,9 @@ func (h *handler) addDomain(r *http.Request) (answer, error) {
 	if err != nil {
 		return answer{}, err
 	}
+	if h.Directory != nil && h.Directory.Domains {
+		return answer{}, fromDirectory("the list of domains")
+	}
 	if err := AddDomain(r.Context(), h.Store, name); err != nil {
 		return answer{}, err
 	}
@@ -97,6 +112,11 @@ func (h *handler) changeDomain(r *http.Request) (answer, error) {
 	var in struct{ CatchAll maybe[string] }
 	if err := read(r, &in); err != nil {
 		return answer{}, err
+	}
+	if in.CatchAll.set && h.Directory != nil && h.Directory.Aliases {
+		if from, err := h.domainFromDirectory(r.Context(), name); err != nil || from {
+			return answer{}, errors.Join(err, fromDirectory("the catch-all of "+name))
+		}
 	}
 	if in.CatchAll.set {
 		to := ""
@@ -132,6 +152,9 @@ func (h *handler) removeDomain(r *http.Request) (answer, error) {
 	name, err := domainOf(r)
 	if err != nil {
 		return answer{}, err
+	}
+	if from, err := h.domainFromDirectory(r.Context(), name); err != nil || from {
+		return answer{}, errors.Join(err, fromDirectory(name))
 	}
 	return answer{status: http.StatusNoContent}, h.Store.RemoveDomain(r.Context(), name)
 }

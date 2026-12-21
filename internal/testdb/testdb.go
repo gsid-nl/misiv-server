@@ -21,6 +21,22 @@ import (
 // New makes a database that is dropped when the test ends.
 func New(t testing.TB) *sql.DB {
 	t.Helper()
+	ctx := context.Background()
+	database, err := db.Open(ctx, Empty(t), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	if err := db.Migrate(ctx, database, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	return database
+}
+
+// Empty makes a database without the schema, which is dropped when the test ends, and gives its
+// URL.
+func Empty(t testing.TB) string {
+	t.Helper()
 	server := os.Getenv("MISIV_TEST_DATABASE_URL")
 	if server == "" {
 		if os.Getenv("CI") != "" {
@@ -48,13 +64,5 @@ func New(t testing.TB) *sql.DB {
 		t.Fatal(err)
 	}
 	u.Path = "/" + name
-	database, err := db.Open(ctx, u.String(), 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { database.Close() })
-	if err := db.Migrate(ctx, database, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatal(err)
-	}
-	return database
+	return u.String()
 }

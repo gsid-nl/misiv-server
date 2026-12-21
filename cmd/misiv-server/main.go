@@ -31,6 +31,7 @@
 //	misiv-server [--config FILE] import:aliases FILE        make the aliases and forwards of a table of Postfix
 //	misiv-server [--config FILE] import:maildir [--in-place] ADDRESS DIR copy the mail of a maildir into an account
 //	misiv-server [--config FILE] import:sieve ADDRESS DIR   copy the Sieve scripts of Dovecot into an account
+//	misiv-server [--config FILE] directory:sync [--force]   take over the domains, accounts and aliases of the directory now
 //	misiv-server version
 //
 // Under the name sendmail it is the command that programs on the machine send mail with.
@@ -124,6 +125,9 @@ const usage = `misiv-server [--config FILE] COMMAND
                               after it came from another mail server. The server does that in the background
   import:sieve ADDRESS DIR    copy the Sieve scripts in DIR (NAME.sieve) into the account of ADDRESS, and make the one
                               active that .dovecot.sieve in DIR or the folder above it points to
+  directory:sync [--force]    take over the domains, accounts and aliases of MISIV_DIRECTORY_URL now, as the server
+                              does every minute, and show what changed and what could not be taken over.
+                              --force: also when more than half of the accounts would go
   version
 `
 
@@ -163,7 +167,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
 		"queue:list": {0, 1}, "queue:remove": {1, 1}, "queue:retry": {1, 1},
-		"stats": {0, 1}, "store:move": {0, 0}, "account:backup": {2, 4}, "import:mbox": {2, 2}, "domain:backup": {2, 2}, "account:restore": {1, 2}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2}, "spam:learn": {1, 1},
+		"stats": {0, 1}, "store:move": {0, 0}, "account:backup": {2, 4}, "import:mbox": {2, 2}, "domain:backup": {2, 2}, "account:restore": {1, 2}, "import:accounts": {1, 1}, "import:aliases": {1, 1}, "import:maildir": {2, 3}, "import:sieve": {2, 2}, "spam:learn": {1, 1}, "directory:sync": {0, 1},
 	}[command]
 	if !known || len(args) < count[0] || len(args) > count[1] {
 		return fmt.Errorf("unknown command or wrong number of arguments\n\n%s", usage)
@@ -332,6 +336,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return importAliases(ctx, s.Store, args[0], out)
 	case "import:sieve":
 		return importSieve(ctx, s.Store, args[0], args[1], out)
+	case "directory:sync":
+		force := len(args) == 1 && args[0] == "--force"
+		if len(args) == 1 && !force {
+			return fmt.Errorf("directory:sync [--force]\n\n%s", usage)
+		}
+		return syncDirectory(ctx, s, force, out)
 	case "spam:learn":
 		a, err := address.Parse(args[0])
 		if err != nil {
@@ -489,4 +499,21 @@ func moveIntoSegments(ctx context.Context, segments *segstore.Store, out io.Writ
 	}
 	fmt.Fprintf(out, "all mail is in segments now (%s)\n", time.Since(start).Round(time.Second))
 	return nil
+}
+
+// syncDirectory takes over the directory now, and shows what it did.
+func syncDirectory(ctx context.Context, s *server.Server, force bool, out io.Writer) error {
+	d := s.Directory()
+	if d == nil {
+		return errors.New("MISIV_DIRECTORY_URL is not set: there is no directory to take over")
+	}
+	r, err := d.Sync(ctx, force)
+	for _, skipped := range r.Skipped {
+		fmt.Fprintln(out, "not taken over:", skipped)
+	}
+	fmt.Fprintf(out, "added %d, changed %d, gone %d, removed %d\n", r.Added, r.Changed, r.Gone, r.Removed)
+	if errors.Is(err, store.ErrTooManyGone) {
+		return fmt.Errorf("%w: nothing was done. If that is right, run directory:sync --force", err)
+	}
+	return err
 }

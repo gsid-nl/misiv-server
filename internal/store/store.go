@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/db"
@@ -59,6 +60,9 @@ type Store struct {
 
 	// boot is bootID, see placeBlob.
 	boot string
+
+	// refresh asks the directory about an address, or is nil; see SetDirectory.
+	refresh func(context.Context, address.Address) bool
 
 	// ids is the block of numbers for outgoing that this store has, see OutgoingID.
 	ids struct {

@@ -6,10 +6,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gsid-nl/misiv-server/internal/address"
 )
 
 // State is a point in the history of an account: after the change with this MODSEQ. When
@@ -221,9 +224,17 @@ type Credentials struct {
 
 // Login gives what it takes to log in to the account of an address.
 func (s *Store) Login(ctx context.Context, local, domain string) (Credentials, error) {
+	c, err := s.login(ctx, local, domain)
+	if errors.Is(err, ErrNotFound) && s.Refresh(ctx, address.Address{Local: local, Domain: domain}) {
+		c, err = s.login(ctx, local, domain)
+	}
+	return c, err
+}
+
+func (s *Store) login(ctx context.Context, local, domain string) (Credentials, error) {
 	var c Credentials
 	var hash sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT c.id, IF(c.is_suspended, NULL, c.password_hash), c.no_sending, c.no_reading
+	err := s.db.QueryRowContext(ctx, `SELECT c.id, IF(c.is_suspended OR c.directory_gone_at IS NOT NULL, NULL, c.password_hash), c.no_sending, c.no_reading
 		FROM domains d JOIN addresses a ON a.domain_id = d.id JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? AND a.local_part = ?`, domain, local).Scan(&c.Account, &hash, &c.NoSending, &c.NoReading)
 	c.PasswordHash = hash.String

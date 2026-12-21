@@ -11,14 +11,17 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/certs"
@@ -130,7 +133,45 @@ type Config struct {
 	Roles []string
 	// LogLevel is debug, info, warn or error.
 	LogLevel slog.Level
+	// Directory is another database that the domains, accounts and aliases come from, such as
+	// that of a control panel; its URL is empty when there is none (docs/directory.md).
+	Directory Directory
 }
+
+// Directory says where the domains, accounts and aliases are in another database: in which tables,
+// and what each column has. A field is an SQL expression for a row of its table, such as email,
+// quota_mb * 1048576 or disablesmtp = 'y'; empty is one that the table does not have. Where is a
+// condition for the rows, empty for all of them.
+type Directory struct {
+	// URL is the database: mysql://, postgres:// or sqlite:///path, best with a user that can
+	// only read.
+	URL string
+	// Interval is how often all of it is read again. An address that the server does not have,
+	// and a wrong password, make it ask at once.
+	Interval time.Duration
+	// Domains are those the server receives mail for. Without a table they are those of the
+	// accounts and aliases.
+	Domains  DirectoryDomains
+	Accounts DirectoryAccounts
+	// Aliases are addresses that send their mail to others: an account here makes it an alias of
+	// that account, otherwise it forwards. A Destination is a list, with commas, spaces or lines
+	// between the addresses. An Address of @domain is the catch-all of that domain.
+	Aliases DirectoryAliases
+}
+
+// DirectoryDomains is the table of the domains.
+type DirectoryDomains struct{ Table, Name, Where string }
+
+// DirectoryAccounts is the table of the accounts. Password is a hash as Dovecot has it, such as
+// {BLF-CRYPT}$2y$..., or of crypt(3). Quota is in bytes, 0 is no limit. Suspended, NoReceiving,
+// NoSending and NoReading are true or false, 1 or 0, y or n. Forward is a list of addresses that
+// the mail goes to as well, and Keep tells whether the account keeps a copy then.
+type DirectoryAccounts struct {
+	Table, Address, Password, Name, Quota, Suspended, NoReceiving, NoSending, NoReading, Forward, Keep, Where string
+}
+
+// DirectoryAliases is the table of the aliases.
+type DirectoryAliases struct{ Table, Address, Destination, Where string }
 
 // The settings, by the name they have in the file and in the environment.
 const (
@@ -186,7 +227,40 @@ const (
 	clamdAddr              = "MISIV_CLAMD"
 	roles                  = "MISIV_ROLES"
 	logLevel               = "MISIV_LOG_LEVEL"
+	directoryURL           = "MISIV_DIRECTORY_URL"
+	directoryInterval      = "MISIV_DIRECTORY_INTERVAL"
 )
+
+// directoryFields are the settings of the tables of the directory, by their names.
+func directoryFields(d *Directory) map[string]*string {
+	return map[string]*string{
+		"MISIV_DIRECTORY_DOMAINS_TABLE":         &d.Domains.Table,
+		"MISIV_DIRECTORY_DOMAINS_NAME":          &d.Domains.Name,
+		"MISIV_DIRECTORY_DOMAINS_WHERE":         &d.Domains.Where,
+		"MISIV_DIRECTORY_ACCOUNTS_TABLE":        &d.Accounts.Table,
+		"MISIV_DIRECTORY_ACCOUNTS_ADDRESS":      &d.Accounts.Address,
+		"MISIV_DIRECTORY_ACCOUNTS_PASSWORD":     &d.Accounts.Password,
+		"MISIV_DIRECTORY_ACCOUNTS_NAME":         &d.Accounts.Name,
+		"MISIV_DIRECTORY_ACCOUNTS_QUOTA":        &d.Accounts.Quota,
+		"MISIV_DIRECTORY_ACCOUNTS_SUSPENDED":    &d.Accounts.Suspended,
+		"MISIV_DIRECTORY_ACCOUNTS_NO_RECEIVING": &d.Accounts.NoReceiving,
+		"MISIV_DIRECTORY_ACCOUNTS_NO_SENDING":   &d.Accounts.NoSending,
+		"MISIV_DIRECTORY_ACCOUNTS_NO_READING":   &d.Accounts.NoReading,
+		"MISIV_DIRECTORY_ACCOUNTS_FORWARD":      &d.Accounts.Forward,
+		"MISIV_DIRECTORY_ACCOUNTS_KEEP":         &d.Accounts.Keep,
+		"MISIV_DIRECTORY_ACCOUNTS_WHERE":        &d.Accounts.Where,
+		"MISIV_DIRECTORY_ALIASES_TABLE":         &d.Aliases.Table,
+		"MISIV_DIRECTORY_ALIASES_ADDRESS":       &d.Aliases.Address,
+		"MISIV_DIRECTORY_ALIASES_DESTINATION":   &d.Aliases.Destination,
+		"MISIV_DIRECTORY_ALIASES_WHERE":         &d.Aliases.Where,
+	}
+}
+
+func init() {
+	for name := range directoryFields(&Directory{}) {
+		defaults[name] = ""
+	}
+}
 
 var defaults = map[string]string{
 	databaseURL:            "",
@@ -241,6 +315,8 @@ var defaults = map[string]string{
 	clamdAddr:              "",
 	roles:                  "all",
 	logLevel:               "info",
+	directoryURL:           "",
+	directoryInterval:      "1m",
 }
 
 // Load reads the file at path, or DefaultFile when path is empty and that file exists,
@@ -448,6 +524,9 @@ func parse(values map[string]string) (Config, error) {
 			return c, fmt.Errorf("%s: %w", name, err)
 		}
 	}
+	if c.Directory, err = parseDirectory(values); err != nil {
+		return c, err
+	}
 	if list := strings.TrimSpace(values[roles]); list != "all" {
 		for _, role := range strings.Split(list, ",") {
 			role = strings.TrimSpace(role)
@@ -460,6 +539,63 @@ func parse(values map[string]string) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// table is the name of a table, maybe with that of its database or schema in front.
+var table = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$`)
+
+// parseDirectory reads the settings of the directory, and checks that they belong together.
+func parseDirectory(values map[string]string) (Directory, error) {
+	d := Directory{URL: values[directoryURL]}
+	fields := directoryFields(&d)
+	for name, field := range fields {
+		*field = strings.TrimSpace(values[name])
+	}
+	if d.URL == "" {
+		for _, name := range slices.Sorted(maps.Keys(fields)) {
+			if *fields[name] != "" {
+				return d, fmt.Errorf("%s is set, but %s is not: the database it is in", name, directoryURL)
+			}
+		}
+		return d, nil
+	}
+	u, err := url.Parse(d.URL)
+	if err != nil {
+		return d, fmt.Errorf("%s: not a valid URL (percent-encode the password)", directoryURL)
+	}
+	switch u.Scheme {
+	case "mysql", "mariadb", "postgres", "postgresql", "sqlite":
+	default:
+		return d, fmt.Errorf("%s: expected mysql://, postgres:// or sqlite:///path", directoryURL)
+	}
+	if d.Interval, err = time.ParseDuration(values[directoryInterval]); err != nil || d.Interval < 10*time.Second {
+		return d, fmt.Errorf("%s: %q is not a time of at least 10s, such as 1m", directoryInterval, values[directoryInterval])
+	}
+	for _, t := range []struct {
+		prefix, table string
+		needs         []string
+		has           bool
+	}{
+		{"MISIV_DIRECTORY_DOMAINS_", d.Domains.Table, []string{"NAME"}, d.Domains != DirectoryDomains{}},
+		{"MISIV_DIRECTORY_ACCOUNTS_", d.Accounts.Table, []string{"ADDRESS"}, true},
+		{"MISIV_DIRECTORY_ALIASES_", d.Aliases.Table, []string{"ADDRESS", "DESTINATION"}, d.Aliases != DirectoryAliases{}},
+	} {
+		if !t.has {
+			continue
+		}
+		if t.table == "" {
+			return d, fmt.Errorf("%sTABLE is not set", t.prefix)
+		}
+		if !table.MatchString(t.table) {
+			return d, fmt.Errorf("%sTABLE: %q is not the name of a table", t.prefix, t.table)
+		}
+		for _, field := range t.needs {
+			if *fields[t.prefix+field] == "" {
+				return d, fmt.Errorf("%s%s is not set: the column of %s", t.prefix, field, t.table)
+			}
+		}
+	}
+	return d, nil
 }
 
 // directory reads where to get certificates: letsencrypt, or the directory of another authority.
