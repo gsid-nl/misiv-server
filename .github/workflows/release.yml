@@ -1,5 +1,5 @@
 # A release for every version tag, such as 0.1.0 or 0.2.0-beta.1: the Debian packages, once all
-# tests pass.
+# tests passed for the commit on main.
 name: release
 
 on:
@@ -10,8 +10,27 @@ permissions:
   contents: read
 
 jobs:
+  # The tests ran already for this commit when it came on main (ci.yml): wait for that run
+  # instead of running them all again, which took six of the nine minutes of a release.
   ci:
-    uses: ./.github/workflows/ci.yml
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          run=""
+          for _ in $(seq 1 18); do
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$SHA" --event push --json databaseId --jq '.[0].databaseId // empty')
+            [[ -n $run ]] && break
+            sleep 10
+          done
+          [[ -n $run ]] || { echo "::error::ci.yml did not run for $SHA: push the commit to main before its tag"; exit 1; }
+          echo "ci.yml run $run for $SHA"
+          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 >/dev/null
 
   packages:
     needs: ci
