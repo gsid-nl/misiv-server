@@ -77,6 +77,8 @@ An account that is no longer in the panel stops at once: nobody can log in and m
 refused. Its mail stays for 30 days; when the account is back within that time, everything is still
 there. After that the account and its mail are removed. Use `..._SUSPENDED` for a mailbox that is
 switched off in the panel, not `..._WHERE`: a row that `WHERE` leaves out is an account that is gone.
+The same holds for a domain: its accounts go with it, so leave a domain that is switched off in the
+list, and switch its accounts off instead, as below for Vantage CP.
 
 When the database cannot be read, or gives an error, nothing changes. When more than half of the
 accounts (and more than 5) would go at once, nothing changes either: that is more likely a mistake
@@ -96,14 +98,13 @@ not have. The server logs the latter once a day.
 MISIV_DIRECTORY_URL=mysql://misiv:PASSWORD@localhost/vantage_cp?socket=/run/mysqld/mysqld.sock
 MISIV_DIRECTORY_DOMAINS_TABLE=mail_domain
 MISIV_DIRECTORY_DOMAINS_NAME=domain_name
-MISIV_DIRECTORY_DOMAINS_WHERE=active = 1
 MISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user
 MISIV_DIRECTORY_ACCOUNTS_ADDRESS=email
 MISIV_DIRECTORY_ACCOUNTS_PASSWORD=password
 MISIV_DIRECTORY_ACCOUNTS_NAME=name
 MISIV_DIRECTORY_ACCOUNTS_QUOTA=quota_mb * 1048576
-MISIV_DIRECTORY_ACCOUNTS_SUSPENDED=NOT active
-MISIV_DIRECTORY_ACCOUNTS_NO_RECEIVING=disable_deliver OR NOT active
+MISIV_DIRECTORY_ACCOUNTS_SUSPENDED=NOT active OR mail_domain_id NOT IN (SELECT id FROM mail_domain WHERE active = 1)
+MISIV_DIRECTORY_ACCOUNTS_NO_RECEIVING=disable_deliver OR NOT active OR mail_domain_id NOT IN (SELECT id FROM mail_domain WHERE active = 1)
 MISIV_DIRECTORY_ACCOUNTS_NO_SENDING=disable_smtp
 MISIV_DIRECTORY_ACCOUNTS_NO_READING=disable_imap
 MISIV_DIRECTORY_ACCOUNTS_FORWARD=forward_to
@@ -111,7 +112,7 @@ MISIV_DIRECTORY_ACCOUNTS_KEEP=forward_keep_copy
 MISIV_DIRECTORY_ALIASES_TABLE=mail_alias
 MISIV_DIRECTORY_ALIASES_ADDRESS=source
 MISIV_DIRECTORY_ALIASES_DESTINATION=destination
-MISIV_DIRECTORY_ALIASES_WHERE=active = 1
+MISIV_DIRECTORY_ALIASES_WHERE=active = 1 AND mail_domain_id IN (SELECT id FROM mail_domain WHERE active = 1)
 ```
 
 ## ISPConfig 3.2
@@ -123,13 +124,12 @@ columns of your version: older ones lack `disabledeliver`.
 MISIV_DIRECTORY_URL=mysql://misiv:PASSWORD@localhost/dbispconfig?socket=/run/mysqld/mysqld.sock
 MISIV_DIRECTORY_DOMAINS_TABLE=mail_domain
 MISIV_DIRECTORY_DOMAINS_NAME=domain
-MISIV_DIRECTORY_DOMAINS_WHERE=active = 'y'
 MISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user
 MISIV_DIRECTORY_ACCOUNTS_ADDRESS=email
 MISIV_DIRECTORY_ACCOUNTS_PASSWORD=IF(password = '', '', CONCAT('{CRYPT}', password))
 MISIV_DIRECTORY_ACCOUNTS_NAME=name
 MISIV_DIRECTORY_ACCOUNTS_QUOTA=quota
-MISIV_DIRECTORY_ACCOUNTS_NO_RECEIVING=postfix = 'n'
+MISIV_DIRECTORY_ACCOUNTS_NO_RECEIVING=postfix = 'n' OR SUBSTRING_INDEX(email, '@', -1) IN (SELECT domain FROM mail_domain WHERE active = 'n')
 MISIV_DIRECTORY_ACCOUNTS_NO_SENDING=disablesmtp = 'y'
 MISIV_DIRECTORY_ACCOUNTS_NO_READING=disableimap = 'y'
 MISIV_DIRECTORY_ACCOUNTS_FORWARD=cc
