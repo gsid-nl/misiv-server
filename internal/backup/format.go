@@ -36,24 +36,27 @@ var ErrFormat = errors.New("backup: not a backup in a format this server knows")
 
 // Account is account.json.
 type Account struct {
-	Format       string        `json:"format"`
-	Version      int           `json:"version"`
-	WrittenAt    time.Time     `json:"writtenAt"`
-	WrittenBy    string        `json:"writtenBy,omitempty"`
-	Name         string        `json:"name,omitempty"`
-	Addresses    []Address     `json:"addresses"`
-	PasswordHash *string       `json:"passwordHash"`
-	QuotaBytes   *int64        `json:"quotaBytes"`
-	Suspended    bool          `json:"suspended,omitempty"`
-	NoReceiving  bool          `json:"noReceiving,omitempty"`
-	NoSending    bool          `json:"noSending,omitempty"`
-	NoReading    bool          `json:"noReading,omitempty"`
-	Mailboxes    []Mailbox     `json:"mailboxes"`
-	SieveScripts []SieveScript `json:"sieveScripts,omitempty"`
-	Identities   []Identity    `json:"identities,omitempty"`
-	Vacation     *Vacation     `json:"vacation,omitempty"`
-	Forwards     []Forward     `json:"forwards,omitempty"`
-	OpenPGPKeys  []OpenPGPKey  `json:"openpgpKeys,omitempty"`
+	Format       string    `json:"format"`
+	Version      int       `json:"version"`
+	WrittenAt    time.Time `json:"writtenAt"`
+	WrittenBy    string    `json:"writtenBy,omitempty"`
+	Name         string    `json:"name,omitempty"`
+	Addresses    []Address `json:"addresses"`
+	PasswordHash *string   `json:"passwordHash"`
+	QuotaBytes   *int64    `json:"quotaBytes"`
+	Suspended    bool      `json:"suspended,omitempty"`
+	NoReceiving  bool      `json:"noReceiving,omitempty"`
+	NoSending    bool      `json:"noSending,omitempty"`
+	NoReading    bool      `json:"noReading,omitempty"`
+	// SendsAs and RecipientsPerHour are as in store.Account; nil is what the server says.
+	SendsAs           []string      `json:"sendsAs,omitempty"`
+	RecipientsPerHour *int          `json:"recipientsPerHour,omitempty"`
+	Mailboxes         []Mailbox     `json:"mailboxes"`
+	SieveScripts      []SieveScript `json:"sieveScripts,omitempty"`
+	Identities        []Identity    `json:"identities,omitempty"`
+	Vacation          *Vacation     `json:"vacation,omitempty"`
+	Forwards          []Forward     `json:"forwards,omitempty"`
+	OpenPGPKeys       []OpenPGPKey  `json:"openpgpKeys,omitempty"`
 }
 
 // Address is an address of the account.

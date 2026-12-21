@@ -103,7 +103,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_TLS_DIR` | | certificates for other names, such as `mail.example.com` for every domain of a hosting company: a directory with a folder for each certificate, anywhere under it, with `fullchain.pem` and `privkey.pem` (as certbot keeps them in `/etc/letsencrypt/live`). A client gets the one for the name it asks for (SNI), by the names in the certificates, also `*.example.com`; for another name, or none, it gets the certificate of `MISIV_TLS_CERTIFICATE` or `MISIV_ACME`, or else the one in this directory for `MISIV_HOSTNAME`. New and renewed certificates are read within a minute. The user of the server must be able to read the keys |
 | `MISIV_LESSORMQ_URL`, `MISIV_LESSORMQ_KEY` | | the LessorMQ server for outgoing mail, and the secret of a tenant there. Without them this server only receives mail |
 | `MISIV_SENDMAIL_ACCOUNT` | | the account for the mail of the machine itself: it gets the mail for `root` and the other users, and programs that use the command `sendmail` send in its name. `sendmail` is this program under that name, as the package installs it; they meet at `/run/misiv-server/sendmail.sock`. Without this setting they cannot send |
-| `MISIV_RECIPIENTS_PER_HOUR` | `1000` | how many recipients one account can send to in an hour, for when somebody steals a password; `0` is no limit |
+| `MISIV_RECIPIENTS_PER_HOUR` | `1000` | how many recipients one account can send to in an hour, for when somebody steals a password; `0` is no limit. An account can have its own (`account:limit`, or `recipientsPerHour` in the administration API) |
 | `MISIV_RELAY` | | a server that all outgoing mail goes through: `smtp://user:password@host:587`, or `smtps://`. Empty: straight to the servers of the recipients |
 | `MISIV_OUTGOING_ADDRESS` | | the address of this machine that mail for others comes from, for a machine with more than one: the name that DNS has for it must be that of the server. An IPv4 and an IPv6 address can both be there, with a comma between them; without one of a kind nothing goes over that. Empty: the system decides |
 | `MISIV_DELIVERIES_AT_ONCE` | `500` | how many deliveries are in hand at one time |
@@ -292,6 +292,16 @@ gets much spam, so it stays in the mailbox of that account and is never forwarde
 
 ```sh
 go run ./cmd/misiv-server domain:catch-all example.com ada@example.com
+```
+
+An account sends as its own addresses. A login of a program that sends for others, such as the
+websites of a hosting company, can send as every address of the domains it is given, or of every
+domain (`*`), with a limit of its own per hour. What it sends as others to a mailbox here, the spam
+filter of that mailbox looks at:
+
+```sh
+go run ./cmd/misiv-server account:send-as relay@example.com example.org,example.net
+go run ./cmd/misiv-server account:limit relay@example.com 5000
 ```
 
 A server that gets forwarded mail gets the message as it came in, so the signature of its sender stays good, with

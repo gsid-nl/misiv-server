@@ -124,8 +124,9 @@ func Restore(ctx context.Context, o RestoreOptions, dir string, as address.Addre
 	done.Account = account
 	r := &restorer{RestoreOptions: o, account: account, packs: p, open: map[uint64]*segment.Segment{}}
 	defer r.close()
-	if about.Suspended || about.NoReceiving || about.NoSending || about.NoReading {
-		u := store.AccountUpdate{Suspended: &about.Suspended, NoReceiving: &about.NoReceiving, NoSending: &about.NoSending, NoReading: &about.NoReading}
+	if about.Suspended || about.NoReceiving || about.NoSending || about.NoReading || len(about.SendsAs) > 0 || about.RecipientsPerHour != nil {
+		u := store.AccountUpdate{Suspended: &about.Suspended, NoReceiving: &about.NoReceiving, NoSending: &about.NoSending, NoReading: &about.NoReading,
+			SendsAs: &about.SendsAs, RecipientsPerHour: about.RecipientsPerHour}
 		if err := o.Store.UpdateAccount(ctx, account, u); err != nil {
 			return done, err
 		}

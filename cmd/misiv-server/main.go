@@ -12,6 +12,8 @@
 //	misiv-server [--config FILE] account:add ADDRESS [NAME] make an account; asks for the password
 //	misiv-server [--config FILE] account:password ADDRESS   give an account another password; asks for it
 //	misiv-server [--config FILE] account:remove ADDRESS     remove an account with all its mail
+//	misiv-server [--config FILE] account:send-as ADDRESS DOMAINS|*|none  let an account send as every address of domains
+//	misiv-server [--config FILE] account:limit ADDRESS N|default  how many recipients an account can send to in an hour
 //	misiv-server [--config FILE] address:add ACCOUNT ALIAS  add an address to the account of another
 //	misiv-server [--config FILE] address:remove ALIAS       take an address from its account
 //	misiv-server [--config FILE] forward:add ADDRESS TO     send the mail for an address on to another
@@ -51,6 +53,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -83,6 +86,12 @@ const usage = `misiv-server [--config FILE] COMMAND
   account:add ADDRESS [NAME]  make an account; asks for its password
   account:password ADDRESS    give the account another password; asks for it
   account:remove ADDRESS      remove the account with ALL its mail; this cannot be undone
+  account:send-as ADDRESS DOMAINS|*|none  let the account send as every address of the domains, separated by
+                              commas, besides its own: a login of a program that sends for others, such as the
+                              websites of a hosting company. * is every domain, none only its own (the default).
+                              What it sends as others to mailboxes here, the spam filter looks at
+  account:limit ADDRESS N|default  the account can send to N recipients in an hour, 0 for no limit, instead of
+                              MISIV_RECIPIENTS_PER_HOUR (default)
   address:add ACCOUNT ALIAS   add the address ALIAS to the account with the address ACCOUNT
   address:remove ALIAS        take the address ALIAS from the account that has it
   forward:add ADDRESS TO      send the mail for ADDRESS, which can be a new one, on to the address TO
@@ -162,7 +171,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	count, known := map[string][2]int{
 		"serve": {0, 0}, "migrate": {0, 0}, "version": {0, 0}, "help": {0, 0},
 		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:catch-all": {2, 2}, "domain:remove": {1, 1},
-		"account:add": {1, 2}, "account:password": {1, 1}, "account:remove": {1, 1}, "address:add": {2, 2}, "address:remove": {1, 1},
+		"account:add": {1, 2}, "account:password": {1, 1}, "account:remove": {1, 1}, "account:send-as": {2, 2}, "account:limit": {2, 2}, "address:add": {2, 2}, "address:remove": {1, 1},
 		"key:add": {1, 1}, "key:remove": {1, 1}, "key:list": {0, 0},
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
 		"forward:add": {2, 2}, "forward:remove": {2, 2}, "forward:keep": {2, 2}, "forward:list": {0, 1},
@@ -225,6 +234,10 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return changePassword(ctx, s.Store, args[0], in, out)
 	case "account:remove":
 		return removeAccount(ctx, s.Store, args[0])
+	case "account:send-as":
+		return setSendsAs(ctx, s.Store, args[0], args[1])
+	case "account:limit":
+		return setLimit(ctx, s.Store, args[0], args[1])
 	case "address:remove":
 		return removeAddress(ctx, s.Store, args[0])
 	case "key:add":
@@ -407,6 +420,34 @@ func removeAccount(ctx context.Context, s *store.Store, addr string) error {
 		return errors.Join(err, fmt.Errorf("%s is an alias of the account %s: use address:remove, or that address", addr, a.Address))
 	}
 	return s.RemoveAccount(ctx, a.ID)
+}
+
+func setSendsAs(ctx context.Context, s *store.Store, addr, list string) error {
+	a, err := findAccount(ctx, s, addr)
+	if err != nil {
+		return err
+	}
+	var domains []string
+	if list != "none" {
+		if domains, err = admin.SendsAs(strings.Split(list, ",")); err != nil {
+			return err
+		}
+	}
+	return s.UpdateAccount(ctx, a.ID, store.AccountUpdate{SendsAs: &domains})
+}
+
+func setLimit(ctx context.Context, s *store.Store, addr, text string) error {
+	a, err := findAccount(ctx, s, addr)
+	if err != nil {
+		return err
+	}
+	n := store.DefaultLimit
+	if text != "default" {
+		if n, err = strconv.Atoi(text); err != nil || n < 0 {
+			return fmt.Errorf("%q is not a number of recipients, or default", text)
+		}
+	}
+	return s.UpdateAccount(ctx, a.ID, store.AccountUpdate{RecipientsPerHour: &n})
 }
 
 func removeAddress(ctx context.Context, s *store.Store, alias string) error {

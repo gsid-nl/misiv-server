@@ -76,7 +76,7 @@ type Options struct {
 	Folder queuedir.Putter
 	Log    *slog.Logger
 	// RecipientsPerHour is how many an account may send to: who stole a password sends as
-	// much as it can. 0 is no limit.
+	// much as it can. 0 is no limit. An account can have a limit of its own (store.Account).
 	RecipientsPerHour int
 }
 
@@ -89,9 +89,9 @@ type Outbox struct {
 	mu   sync.Mutex
 	keys map[string]keys
 	sent map[uint64]*sent
-	// allowed are addresses that were one of an account a moment ago: the same one is in the
+	// allowed are addresses that an account could send as a moment ago: the same one is in the
 	// envelope and in From, and a program often sends more than one message.
-	allowed map[sender]time.Time
+	allowed map[sender]allowance
 	// elsewhere are domains that are not of this server.
 	elsewhere map[string]time.Time
 }
@@ -101,20 +101,27 @@ type sender struct {
 	address address.Address
 }
 
+type allowance struct {
+	until time.Time
+	// own: it is one of the addresses of the account, not one in a domain it sends as.
+	own bool
+}
+
 type keys struct {
 	list  []arc.Key
 	until time.Time
 }
 
-// sent is how many recipients an account had in the last hour.
+// sent is how many recipients an account had in the last hour, and how many it can have: 0 is
+// no limit.
 type sent struct {
-	count int
-	until time.Time
+	count, limit int
+	until        time.Time
 }
 
 // New makes an Outbox. Close it when nobody sends any more.
 func New(o Options) *Outbox {
-	b := &Outbox{Options: o, now: time.Now, keys: map[string]keys{}, sent: map[uint64]*sent{}, allowed: map[sender]time.Time{}, elsewhere: map[string]time.Time{}}
+	b := &Outbox{Options: o, now: time.Now, keys: map[string]keys{}, sent: map[uint64]*sent{}, allowed: map[sender]allowance{}, elsewhere: map[string]time.Time{}}
 	b.publisher.start(o.Queue, o.Direct, o.Log)
 	return b
 }
@@ -156,34 +163,49 @@ type Sent struct {
 	SendAt    time.Time
 }
 
-// MaySendAs tells whether an address is one of the account: those it gets mail for, so also
-// ada+shop@example.com. If not, it is ErrSender.
+// MaySendAs tells whether the account may send as an address: one of its own, those it gets
+// mail for, so also ada+shop@example.com, or any in a domain that it sends as (store.SendsAs).
+// If not, it is ErrSender.
 func (b *Outbox) MaySendAs(ctx context.Context, account uint64, addr string) error {
+	_, err := b.mayUse(ctx, account, addr)
+	return err
+}
+
+// mayUse is MaySendAs, and tells whether the address is one of the account's own.
+func (b *Outbox) mayUse(ctx context.Context, account uint64, addr string) (own bool, err error) {
 	a, err := address.Parse(addr)
 	if err != nil {
-		return ErrSender
+		return false, ErrSender
 	}
 	now := b.now()
 	b.mu.Lock()
-	known := now.Before(b.allowed[sender{account, a}])
+	known := b.allowed[sender{account, a}]
 	b.mu.Unlock()
-	if known {
-		return nil
+	if now.Before(known.until) {
+		return known.own, nil
 	}
 	owner, err := b.Store.Owner(ctx, a)
-	if errors.Is(err, store.ErrNotFound) || err == nil && owner != account {
-		return ErrSender
-	}
-	if err != nil {
-		return err
+	switch {
+	case err == nil && owner == account:
+		own = true
+	case err == nil, errors.Is(err, store.ErrNotFound):
+		yes, err := b.Store.SendsAs(ctx, account, a.Domain)
+		if err != nil {
+			return false, err
+		}
+		if !yes {
+			return false, ErrSender
+		}
+	default:
+		return false, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.allowed) >= 10_000 {
 		clear(b.allowed)
 	}
-	b.allowed[sender{account, a}] = now.Add(allowedFor)
-	return nil
+	b.allowed[sender{account, a}] = allowance{now.Add(allowedFor), own}
+	return own, nil
 }
 
 // Recipient reads the address of a recipient. One that does not exist here is ErrNoUser:
@@ -229,7 +251,7 @@ func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	if err != nil {
 		return Sent{}, err
 	}
-	author, err := b.checkSender(ctx, m, header)
+	author, relayed, err := b.checkSender(ctx, m, header)
 	if err != nil {
 		return Sent{}, err
 	}
@@ -242,6 +264,9 @@ func (b *Outbox) Send(ctx context.Context, m Message) (Sent, error) {
 	}
 	if m.HeaderOnly {
 		outgoing.Flags |= store.HeaderOnly
+	}
+	if relayed {
+		outgoing.Flags |= store.Relayed
 	}
 	body := func() io.Reader { return io.NewSectionReader(m.Content, bodyStart, 1<<62) }
 
@@ -384,26 +409,28 @@ func size(m Message) int64 {
 	return m.Blob.Size
 }
 
-// checkSender gives the address in From, when the account may use it and the sender.
-func (b *Outbox) checkSender(ctx context.Context, m Message, header message.Header) (address.Address, error) {
+// checkSender gives the address in From, when the account may use it and the sender, and tells
+// whether one of them is not its own but in a domain it sends as.
+func (b *Outbox) checkSender(ctx context.Context, m Message, header message.Header) (author address.Address, relayed bool, err error) {
 	from, err := header.Author()
 	if err != nil {
-		return address.Address{}, err
+		return address.Address{}, false, err
 	}
-	author, err := address.Parse(from)
+	if author, err = address.Parse(from); err != nil {
+		return author, false, message.ErrAuthor
+	}
+	own, err := b.mayUse(ctx, m.Account, from)
 	if err != nil {
-		return author, message.ErrAuthor
-	}
-	if err := b.MaySendAs(ctx, m.Account, from); err != nil {
 		if errors.Is(err, ErrSender) {
 			err = ErrFrom
 		}
-		return author, err
+		return author, false, err
 	}
 	if m.Sender == "" || m.Sender == from {
-		return author, nil
+		return author, !own, nil
 	}
-	return author, b.MaySendAs(ctx, m.Account, m.Sender)
+	ownSender, err := b.mayUse(ctx, m.Account, m.Sender)
+	return author, !own || !ownSender, err
 }
 
 // private tells whether a field is only for who sends the message, or is not for them to
@@ -459,10 +486,14 @@ func (b *Outbox) domainKeys(ctx context.Context, domain string) ([]arc.Key, erro
 		return known.list, nil
 	}
 	list, err := b.Store.DKIMKeys(ctx, domain)
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		// Not a domain of this server, as with an account that sends as others: their own
+		// server has the keys.
+		list = nil
+	case err != nil:
 		return nil, err
-	}
-	if len(list) == 0 {
+	case len(list) == 0:
 		b.Log.Warn("mail goes out without a DKIM signature, so others can take it for spam: misiv-server domain:dns makes the keys", "domain", domain)
 	}
 	b.mu.Lock()
@@ -473,29 +504,35 @@ func (b *Outbox) domainKeys(ctx context.Context, domain string) ([]arc.Key, erro
 
 // count refuses a message when it has more recipients than the account has left.
 func (b *Outbox) count(ctx context.Context, account uint64, recipients int) error {
-	if b.RecipientsPerHour == 0 {
-		return nil
-	}
 	now := b.now()
 	b.mu.Lock()
 	s := b.sent[account]
 	fresh := s != nil && now.Before(s.until)
 	b.mu.Unlock()
 	if !fresh {
-		n, err := b.Store.SentSince(ctx, account, now.Add(-time.Hour))
+		limit, own, err := b.Store.RecipientsPerHour(ctx, account)
 		if err != nil {
 			return err
+		}
+		if !own {
+			limit = b.RecipientsPerHour
+		}
+		n := 0
+		if limit > 0 {
+			if n, err = b.Store.SentSince(ctx, account, now.Add(-time.Hour)); err != nil {
+				return err
+			}
 		}
 		b.mu.Lock()
 		if len(b.sent) >= 10_000 {
 			clear(b.sent)
 		}
-		b.sent[account] = &sent{n, now.Add(countFor)}
+		b.sent[account] = &sent{n, limit, now.Add(countFor)}
 		b.mu.Unlock()
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if s := b.sent[account]; s != nil && s.count+recipients > b.RecipientsPerHour {
+	if s := b.sent[account]; s != nil && s.limit > 0 && s.count+recipients > s.limit {
 		return ErrTooMany
 	}
 	return nil

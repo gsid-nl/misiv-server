@@ -123,12 +123,12 @@ A new account needs only an address:
 ```
 
 This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `quotaBytes`, `suspended`,
-`receiving`, `sending` and `reading`:
+`receiving`, `sending`, `reading`, `sendsAs` and `recipientsPerHour`:
 
 ```json
 {"id": 7, "address": "ada@example.com", "aliases": ["info@example.com"], "name": "Ada Lovelace", "usedBytes": 52428800,
  "quotaBytes": 10737418240, "hasPassword": true, "suspended": false, "receiving": true, "sending": true, "reading": true,
- "createdAt": "2026-12-16T12:00:00Z", "fromDirectory": false, "goneSince": null}
+ "createdAt": "2026-12-16T12:00:00Z", "fromDirectory": false, "goneSince": null, "sendsAs": [], "recipientsPerHour": null}
 ```
 
 - `fromDirectory` tells that the account comes from the database of a control panel
@@ -155,6 +155,15 @@ This is what comes back, and `PATCH` takes `name`, `password`, `passwordHash`, `
   ManageSieve. Who is connected is out within a few minutes.
 - `suspended` keeps people out without losing their password: nobody can log in or send, and mail
   still comes in. What is in [the queue](#the-queue) still goes out. Who is connected is out within a few minutes. The same goes for a new password.
+- `sendsAs` are domains whose every address the account can send as, besides its own: for a login
+  of a program that sends for others, such as the websites of a hosting company. `["*"]` is every
+  domain, `[]` only its own (the default). Mail goes out with the DKIM signature of the domain in
+  From when that is a domain of this server, and without one otherwise. What it sends as others to
+  a mailbox on this server, the spam filter of that mailbox looks at, as at mail from outside.
+  A `PATCH` gives the whole list.
+- `recipientsPerHour` is how many recipients the account can send to in an hour, `0` for no limit,
+  instead of `MISIV_RECIPIENTS_PER_HOUR` for everybody (`null`, the default). A message that would
+  go over it is refused (`450 4.7.1`), and can go again later.
 - `id` is the number the log has for the account.
 - An alias that is taken away gets no mail any more, unless it forwards: then it only forwards from
   then on. Remove its forwards as well to be rid of it.

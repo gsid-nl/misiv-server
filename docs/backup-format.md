@@ -50,6 +50,8 @@ its primary address (`ada@example.com/`), with a backup of that account.
   "noReceiving": false,
   "noSending": false,
   "noReading": false,
+  "sendsAs": ["example.org"],
+  "recipientsPerHour": 5000,
   "mailboxes": [
     {"id": 1, "name": "INBOX", "role": "inbox", "uidValidity": 1734500000, "uidNext": 1520, "subscribed": true},
     {"id": 2, "name": "Projects", "uidValidity": 1734500001, "uidNext": 12, "subscribed": true},
@@ -77,6 +79,8 @@ its primary address (`ada@example.com/`), with a backup of that account.
 - `quotaBytes` is null for no limit.
 - `noReceiving`, `noSending` and `noReading` are what the account cannot do now, as `receiving`,
   `sending` and `reading` of [the administration API](admin-api.md#accounts) say the other way round.
+- `sendsAs` and `recipientsPerHour` are as in [the administration API](admin-api.md#accounts), and
+  left out when the account has what the server says.
 - `mailboxes` have an `id` that is only used in this backup, a `parent` (the `id` of the mailbox
   they are in, or left out at the top), a `name` (one level, in UTF-8), a `role` (`inbox`,
   `drafts`, `sent`, `junk`, `trash`, `archive` or left out), and the `uidValidity` and `uidNext`

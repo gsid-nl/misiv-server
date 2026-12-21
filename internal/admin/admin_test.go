@@ -339,6 +339,16 @@ func TestAccounts(t *testing.T) {
 		step{"PATCH /v1/accounts/ada@example.com", `{"sending": false, "reading": true}`, `200 {"receiving": false, "sending": false, "reading": true}`},
 		step{"PATCH /v1/accounts/ada@example.com", `{"receiving": true, "sending": true}`, `200 {"receiving": true, "sending": true, "reading": true}`},
 		step{"PATCH /v1/accounts/ada@example.com", `{"password": "short"}`, `400`},
+		// A login of a program that sends for others.
+		step{"GET /v1/accounts/ada@example.com", ``, `200 {"sendsAs": [], "recipientsPerHour": null}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"sendsAs": ["Shop.example", "xn--bcher-kva.example", "shop.example"], "recipientsPerHour": 1000}`,
+			`200 {"sendsAs": ["shop.example", "xn--bcher-kva.example"], "recipientsPerHour": 1000}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"sendsAs": ["*"], "recipientsPerHour": 0}`, `200 {"sendsAs": ["*"], "recipientsPerHour": 0}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"name": "Ada"}`, `200 {"sendsAs": ["*"], "recipientsPerHour": 0}`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"sendsAs": ["localhost"]}`, `400`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"sendsAs": ["*.example"]}`, `400`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"recipientsPerHour": -1}`, `400`},
+		step{"PATCH /v1/accounts/ada@example.com", `{"sendsAs": [], "recipientsPerHour": null}`, `200 {"sendsAs": [], "recipientsPerHour": null}`},
 	)
 	login("correct horse", true)
 	f.steps(step{"PATCH /v1/accounts/ada@example.com", `{"password": "battery staple"}`, `200 {"hasPassword": true}`})

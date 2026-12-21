@@ -37,6 +37,9 @@ const (
 	// AnyEncryption: the message goes whatever the domain asks of the encryption, because it is a
 	// report that this fails.
 	AnyEncryption
+	// Relayed: the account sent it as an address that is not one of its own (SendsAs), as a
+	// program does that sends for others. Who gets it here has it judged by the spam filter.
+	Relayed
 )
 
 // Notify says what the sender wants to hear about a recipient (RFC 3461).

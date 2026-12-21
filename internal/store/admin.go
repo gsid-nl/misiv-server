@@ -143,6 +143,12 @@ type Account struct {
 	// it is removed.
 	FromDirectory bool
 	GoneSince     time.Time
+	// SendsAs are the domains it can send every address of, besides its own addresses; AnyDomain
+	// is all of them.
+	SendsAs []string
+	// RecipientsPerHour is how many it can send to in an hour, 0 for no limit; nil is what the
+	// server says (MISIV_RECIPIENTS_PER_HOUR).
+	RecipientsPerHour *int
 }
 
 // Accounts gives at most limit accounts with an ID above after, in that order: those that have
@@ -172,7 +178,7 @@ func (s *Store) Account(ctx context.Context, a address.Address) (Account, error)
 
 func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Account, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.id, a.local_part, d.name, c.name, c.used_bytes, COALESCE(c.quota_bytes, 0), c.password_hash IS NOT NULL, c.is_suspended,
-			c.no_receiving, c.no_sending, c.no_reading, c.created_at, c.from_directory, c.directory_gone_at
+			c.no_receiving, c.no_sending, c.no_reading, c.created_at, c.from_directory, c.directory_gone_at, c.recipients_per_hour
 		FROM accounts c JOIN addresses a ON a.account_id = c.id AND a.is_primary = 1 JOIN domains d ON d.id = a.domain_id WHERE `+where, args...)
 	if err != nil {
 		return nil, err
@@ -183,9 +189,13 @@ func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Acco
 	if err := scanAll(rows, func() error {
 		var a Account
 		var gone sql.NullTime
+		var limit sql.NullInt64
 		err := rows.Scan(&a.ID, &a.Address.Local, &a.Address.Domain, &a.Name, &a.Used, &a.Quota, &a.HasPassword, &a.Suspended, &a.NoReceiving, &a.NoSending, &a.NoReading, &a.CreatedAt,
-			&a.FromDirectory, &gone)
+			&a.FromDirectory, &gone, &limit)
 		a.GoneSince = gone.Time
+		if limit.Valid {
+			a.RecipientsPerHour = new(int(limit.Int64))
+		}
 		index[a.ID] = len(list)
 		list, ids = append(list, a), append(ids, a.ID)
 		return err
@@ -208,6 +218,20 @@ func (s *Store) accounts(ctx context.Context, where string, args ...any) ([]Acco
 		}); err != nil {
 			return nil, err
 		}
+		rows, err = s.db.QueryContext(ctx, "SELECT account_id, domain FROM send_as WHERE account_id IN ("+marks(len(part), "?")+") ORDER BY domain", values(part)...)
+		if err != nil {
+			return nil, err
+		}
+		if err := scanAll(rows, func() error {
+			var id uint64
+			var domain string
+			err := rows.Scan(&id, &domain)
+			account := &list[index[id]]
+			account.SendsAs = append(account.SendsAs, domain)
+			return err
+		}); err != nil {
+			return nil, err
+		}
 	}
 	return list, nil
 }
@@ -221,7 +245,16 @@ type AccountUpdate struct {
 	Quota                             *int64
 	Suspended                         *bool
 	NoReceiving, NoSending, NoReading *bool
+	// SendsAs takes the place of the domains it can send as: AnyDomain, or domains as
+	// address.Domain gives them.
+	SendsAs *[]string
+	// RecipientsPerHour is how many it can send to in an hour, 0 for no limit, or DefaultLimit
+	// for what the server says.
+	RecipientsPerHour *int
 }
+
+// DefaultLimit is the RecipientsPerHour of an account that has what the server says.
+const DefaultLimit = -1
 
 // UpdateAccount changes an account. Who is logged in with the old password, or to an account
 // that is suspended now, is out within minutes.
@@ -248,9 +281,32 @@ func (s *Store) UpdateAccount(ctx context.Context, account uint64, u AccountUpda
 			add(column, *value)
 		}
 	}
+	if n := u.RecipientsPerHour; n != nil {
+		if *n < DefaultLimit || *n > maxLimit {
+			return fmt.Errorf("%d recipients per hour: %w", *n, ErrInvalid)
+		}
+		add("recipients_per_hour", sql.NullInt64{Int64: int64(*n), Valid: *n != DefaultLimit})
+	}
+	var domains []string
+	if u.SendsAs != nil {
+		for _, d := range *u.SendsAs {
+			if name, err := address.Domain(d); d != AnyDomain && (err != nil || name != d) {
+				return fmt.Errorf("domain %q: %w", d, ErrInvalid)
+			}
+		}
+		domains = slices.Compact(slices.Sorted(slices.Values(*u.SendsAs)))
+	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := lockAccount(ctx, tx, account); err != nil || len(set) == 0 {
+		if err := lockAccount(ctx, tx, account); err != nil {
 			return err
+		}
+		if u.SendsAs != nil {
+			if err := setSendsAs(ctx, tx, account, domains); err != nil {
+				return err
+			}
+		}
+		if len(set) == 0 {
+			return nil
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE accounts SET "+strings.Join(set, ", ")+" WHERE id = ?", append(args, account)...); err != nil {
 			return err

@@ -441,6 +441,71 @@ func TestLimit(t *testing.T) {
 	c.send("ada@example.com", hello, "450 4.7.1", "a@example.org")
 }
 
+// A program that sends for others, such as the websites of a hosting company, sends as every
+// address of the domains of its account, with a limit of its own. What is not its own goes with a
+// mark, so that the spam filter looks at it here, and with the signature of its domain when that is
+// one of this server.
+func TestSendsAs(t *testing.T) {
+	f := newFixture(t, func(o *outbox.Options) { o.RecipientsPerHour = 1 })
+	ctx := t.Context()
+	shop := "From: Shop <shop@example.net>\r\nSubject: your order\r\n\r\nThanks\r\n"
+	c := f.login()
+	c.do("MAIL FROM:<shop@example.net>", "550 5.7.1 The sender")
+
+	domains, limit := []string{"example.net"}, 3
+	if err := f.store.UpdateAccount(ctx, f.ada, store.AccountUpdate{SendsAs: &domains, RecipientsPerHour: &limit}); err != nil {
+		t.Fatal(err)
+	}
+	// Two is more than the server allows, and less than the account.
+	c.send("shop@example.net", shop, "250", "a@example.org", "b@example.org")
+	d := f.deliveries(1)[0]
+	if d.Flags != store.Relayed || d.Sender != "shop@example.net" || strings.Contains(f.content(d), "DKIM-Signature") {
+		t.Errorf("got %+v: %q", d, f.content(d))
+	}
+	c.send("shop@example.net", shop, "450 4.7.1", "a@example.org", "b@example.org")
+	c.send("ada@example.com", "From: grace@example.com\r\n\r\nhello\r\n", "550 5.7.1 The address in From", "a@example.org")
+	// Its own is no relay.
+	c.send("ada@example.com", hello, "250", "a@example.org")
+	if d := f.deliveries(1)[0]; d.Flags != 0 {
+		t.Errorf("own address: %+v", d)
+	}
+
+	// Every domain, also of this server, without a limit.
+	grace, err := f.store.FindAccount(ctx, address.Address{Local: "grace", Domain: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, none := []string{store.AnyDomain}, 0
+	if err := f.store.UpdateAccount(ctx, grace, store.AccountUpdate{SendsAs: &all, RecipientsPerHour: &none}); err != nil {
+		t.Fatal(err)
+	}
+	c = f.connect()
+	c.do("AUTH PLAIN "+plain("", "grace@example.com", "secret grace"), "235 2.0.0")
+	c.send("grace@example.com", hello, "250", "a@example.org", "b@example.org", "c@example.org")
+	d = f.deliveries(1)[0]
+	if d.Flags != store.Relayed || d.Account != grace {
+		t.Errorf("got %+v", d)
+	}
+	f.checkSignatures(f.content(d))
+	got, err := f.store.Account(ctx, address.Address{Local: "grace", Domain: "example.com"})
+	if err != nil || !slices.Equal(got.SendsAs, all) || got.RecipientsPerHour == nil || *got.RecipientsPerHour != 0 {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	// Back to what the server says.
+	back, nothing := store.DefaultLimit, []string{}
+	if err := f.store.UpdateAccount(ctx, grace, store.AccountUpdate{SendsAs: &nothing, RecipientsPerHour: &back}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.store.Account(ctx, address.Address{Local: "grace", Domain: "example.com"}); err != nil || got.SendsAs != nil || got.RecipientsPerHour != nil {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	for _, wrong := range [][]string{{"Example.net"}, {"localhost"}, {"*.example.net"}} {
+		if err := f.store.UpdateAccount(ctx, f.ada, store.AccountUpdate{SendsAs: &wrong}); !errors.Is(err, store.ErrInvalid) {
+			t.Errorf("%q: %v", wrong, err)
+		}
+	}
+}
+
 // Without the queue a message is still safe, and its delivery is found in the database.
 func TestQueueFails(t *testing.T) {
 	f := newFixture(t, nil)

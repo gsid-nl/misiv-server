@@ -118,8 +118,9 @@ func (d *deliverer) deliverTo(route store.Route, w *item, notify store.Notify) e
 	if err != nil {
 		return err
 	}
-	// Somebody who logged in here sent it, or it is a report of this server: that is no spam.
-	route.Trusted = true
+	// Somebody who logged in here sent it as themselves, or it is a report of this server: that
+	// is no spam. What a program sent as others (store.Relayed) the spam filter looks at.
+	route.Trusted = w.Flags&store.Relayed == 0
 	now := time.Now()
 	redirects, err := d.sieve(&route, w, spool, now, notify)
 	if err != nil {

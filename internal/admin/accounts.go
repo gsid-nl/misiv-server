@@ -35,11 +35,19 @@ type account struct {
 	// removed.
 	FromDirectory bool       `json:"fromDirectory"`
 	GoneSince     *time.Time `json:"goneSince"`
+	// SendsAs are the domains it can send every address of, besides its own: * is all of them.
+	SendsAs []string `json:"sendsAs"`
+	// RecipientsPerHour is how many it can send to in an hour, 0 for no limit, or null for what
+	// the server says.
+	RecipientsPerHour *int `json:"recipientsPerHour"`
 }
 
 func accountFrom(a store.Account) account {
 	out := account{a.ID, a.Address.String(), texts(a.Aliases), a.Name, a.Used, nil, a.HasPassword, a.Suspended,
-		!a.NoReceiving, !a.NoSending, !a.NoReading, a.CreatedAt, a.FromDirectory, nil}
+		!a.NoReceiving, !a.NoSending, !a.NoReading, a.CreatedAt, a.FromDirectory, nil, a.SendsAs, a.RecipientsPerHour}
+	if out.SendsAs == nil {
+		out.SendsAs = []string{}
+	}
 	if a.Quota != 0 {
 		out.QuotaBytes = &a.Quota
 	}
@@ -151,6 +159,40 @@ func checkName(name string) error {
 	return nil
 }
 
+// SendsAs reads the domains an account can send every address of: * for all of them.
+func SendsAs(list []string) ([]string, error) {
+	if len(list) > maxSendsAs {
+		return nil, invalid("sendsAs has more than %d domains", maxSendsAs)
+	}
+	out := make([]string, 0, len(list))
+	for _, text := range list {
+		if text == store.AnyDomain {
+			out = append(out, text)
+			continue
+		}
+		name, err := parseDomain(text)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, nil
+}
+
+// maxSendsAs is the most domains in sendsAs; * is all of them.
+const maxSendsAs = 10_000
+
+// recipientsPerHour gives the number that the store has for a limit: null is what the server says.
+func recipientsPerHour(n *int) (int, error) {
+	if n == nil {
+		return store.DefaultLimit, nil
+	}
+	if *n < 0 || *n > 1_000_000_000 {
+		return 0, invalid("recipientsPerHour is from 0 (no limit) to 1000000000, or null for what the server says")
+	}
+	return *n, nil
+}
+
 // quota gives the number that the store has for a quota: 0 is no limit there, and here that is
 // null, so that nobody takes 0 for nothing at all.
 func quota(bytes *int64) (int64, error) {
@@ -212,11 +254,28 @@ func (h *handler) changeAccount(r *http.Request) (answer, error) {
 		Receiving    *bool
 		Sending      *bool
 		Reading      *bool
+		SendsAs      *[]string
+		// RecipientsPerHour is null for what the server says.
+		RecipientsPerHour maybe[int]
 	}
 	if err := read(r, &in); err != nil {
 		return answer{}, err
 	}
 	u := store.AccountUpdate{Name: in.Name, Suspended: in.Suspended, NoReceiving: not(in.Receiving), NoSending: not(in.Sending), NoReading: not(in.Reading)}
+	if in.SendsAs != nil {
+		domains, err := SendsAs(*in.SendsAs)
+		if err != nil {
+			return answer{}, err
+		}
+		u.SendsAs = &domains
+	}
+	if in.RecipientsPerHour.set {
+		n, err := recipientsPerHour(in.RecipientsPerHour.value)
+		if err != nil {
+			return answer{}, err
+		}
+		u.RecipientsPerHour = &n
+	}
 	if in.Name != nil {
 		if err := checkName(*in.Name); err != nil {
 			return answer{}, err

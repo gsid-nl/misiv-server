@@ -159,6 +159,10 @@ func TestBackupAndRestore(t *testing.T) {
 	if err := from.store.SetVacation(ctx, account, store.Vacation{Enabled: true, Subject: &subject}); err != nil {
 		t.Fatal(err)
 	}
+	domains, limit := []string{"example.org"}, 5000
+	if err := from.store.UpdateAccount(ctx, account, store.AccountUpdate{SendsAs: &domains, RecipientsPerHour: &limit}); err != nil {
+		t.Fatal(err)
+	}
 	keep := true
 	if err := from.store.SetForwards(ctx, info, []address.Address{{Local: "ada", Domain: "elsewhere.example"}}, &keep); err != nil {
 		t.Fatal(err)
@@ -210,7 +214,8 @@ func TestBackupAndRestore(t *testing.T) {
 	if !slices.Equal(want, got) {
 		t.Errorf("restored:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if a, err := to.store.Account(ctx, info); err != nil || a.ID != restored || a.Quota != 1<<30 || a.Name != "Ada" {
+	if a, err := to.store.Account(ctx, info); err != nil || a.ID != restored || a.Quota != 1<<30 || a.Name != "Ada" || !slices.Equal(a.SendsAs, domains) ||
+		a.RecipientsPerHour == nil || *a.RecipientsPerHour != limit {
 		t.Errorf("account: %+v, %v", a, err)
 	}
 	if f, err := to.store.Forwarding(ctx, info); err != nil || len(f.To) != 1 || !f.Keep {
