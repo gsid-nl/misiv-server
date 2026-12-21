@@ -52,11 +52,10 @@ aliases, mail and Sieve scripts: see [docs/migrate.md](docs/migrate.md).
 ## Development
 
 Misiv server needs Go 1.26 and MariaDB (10.11 or newer) or MySQL (8.4). To run the tests, with
-a database in Docker that is thrown away afterwards:
+a database in Docker (see [CONTRIBUTING.md](CONTRIBUTING.md)):
 
 ```sh
-eval "$(scripts/test-db.sh)"
-go test -race ./...
+scripts/check.sh
 ```
 
 To run the server, give it a database and a directory, in the environment or in

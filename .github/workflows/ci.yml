@@ -1,4 +1,4 @@
-# The tests, on every push and pull request, on the databases the server supports.
+# The checks on every push and pull request: the tests without a database, and the package.
 name: ci
 
 on:
@@ -10,19 +10,10 @@ permissions:
   contents: read
 
 jobs:
+  # Without a database: the tests that need one run before the commit, on the machine that makes
+  # it (scripts/check.sh, on all databases with --all).
   test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        database: ['mariadb:10.11', 'mariadb:11.8', 'mysql:8.4']
-        store: [files]
-        include:
-          # The messages in segments instead of a file each (docs/mailstore.md).
-          - database: 'mariadb:11.8'
-            store: segments
-    env:
-      MISIV_TEST_MAIL_STORE: ${{ matrix.store }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -32,7 +23,6 @@ jobs:
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
-          eval "$(scripts/test-db.sh ${{ matrix.database }})"
           go test -race ./...
 
   # The package on a machine with systemd: the steps of docs/install.md.

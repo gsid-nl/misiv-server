@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Every test, with a database, before a commit with Go in it (scripts/check.sh). On with:
+#   git config core.hooksPath scripts/hooks
+set -euo pipefail
+if git diff --cached --name-only --diff-filter=ACMR | grep -qE '\.go$|^go\.(mod|sum)$|^internal/db/migrations/'; then
+  exec "$(git rev-parse --show-toplevel)/scripts/check.sh"
+fi

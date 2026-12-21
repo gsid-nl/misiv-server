@@ -27,12 +27,14 @@ your name is there.
 You need Go 1.26 and Docker, for the databases:
 
 ```sh
-eval "$(scripts/test-db.sh mariadb:11.8)"   # or mariadb:10.11, mysql:8.4
-go vet ./... && go test -race ./...
+git config core.hooksPath scripts/hooks   # once: every commit with Go in it runs scripts/check.sh
+scripts/check.sh                          # gofmt, go vet and every test, on MariaDB 11.8
+scripts/check.sh --all                    # also MariaDB 10.11, MySQL 8.4 and the mail in segments
 ```
 
-- All tests pass on those three databases; a pull request runs them all. Without a database, the tests
-  that need one are skipped.
+- All tests pass on those three databases. The tests with a database run on the machine that makes
+  the change, before the commit: CI only runs those without one (they skip the others), and the
+  package. Run `--all` before a release.
 - A change comes with a test that fails without it.
 - Code is formatted with `gofmt`, and each Go file starts with the two lines about the copyright and
   the license that the others have.
