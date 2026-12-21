@@ -142,7 +142,7 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 		}
 		result, err, _ := a.verify.Do(string(k[:]), func() (any, error) {
 			if ok, known := a.answer(k); known {
-				return ok, nil
+				return verified{ok: ok}, nil
 			}
 			// Others can be waiting for this too, so it does not stop when one leaves.
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
@@ -151,7 +151,7 @@ func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw
 			case a.slots <- struct{}{}:
 				defer func() { <-a.slots }()
 			case <-ctx.Done():
-				return false, ctx.Err()
+				return verified{}, ctx.Err()
 			}
 			compare := hash
 			if hash == "" {
