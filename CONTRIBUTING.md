@@ -33,8 +33,9 @@ scripts/check.sh --all                    # also MariaDB 10.11, MySQL 8.4 and th
 ```
 
 - All tests pass on those three databases. The tests with a database run on the machine that makes
-  the change, before the commit: CI only runs those without one (they skip the others), and the
-  package. Run `--all` before a release.
+  the change, before the commit. CI runs for a pull request: the tests without a database (they
+  skip the others) and the package. A version tag only builds, tests and publishes the package.
+  Run `--all` before a release.
 - A change comes with a test that fails without it.
 - Code is formatted with `gofmt`, and each Go file starts with the two lines about the copyright and
   the license that the others have.

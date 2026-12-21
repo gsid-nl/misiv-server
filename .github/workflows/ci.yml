@@ -1,10 +1,11 @@
-# The checks on every push and pull request: the tests without a database, and the package.
+# The checks of a pull request: the tests without a database, and the package. Not for a push to
+# main: every commit was checked before it was made (scripts/check.sh, run by the hook
+# scripts/hooks/pre-commit), and a release tests its package itself (release.yml).
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
