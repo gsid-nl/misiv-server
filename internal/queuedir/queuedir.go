@@ -426,6 +426,10 @@ func (d *Dir) Watch(ctx context.Context, found func(name string, check bool)) er
 	buf := make([]byte, 64<<10)
 	for {
 		events.SetReadDeadline(time.Now().Add(rescan))
+		// Done before the deadline was set, its deadline of now is gone: stop at once.
+		if ctx.Err() != nil {
+			return nil
+		}
 		n, err := events.Read(buf)
 		if ctx.Err() != nil {
 			return nil
