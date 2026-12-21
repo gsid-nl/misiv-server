@@ -178,6 +178,60 @@ func TestDirectory(t *testing.T) {
 	}
 }
 
+// TestDirectoryAliasOfAlias has a catch-all and an alias to an alias of an account, as Vantage CP
+// has: they are all mail of the account after the first round.
+func TestDirectoryAliasOfAlias(t *testing.T) {
+	f := newFixture(t)
+	d := Directory{
+		Has:      DirectoryHas{Domains: true, Aliases: true, Password: true},
+		Domains:  []string{"example.org"},
+		Accounts: []DirectoryAccount{{Address: f.address("inbox@example.org"), Password: secret}},
+		Aliases: []DirectoryAlias{
+			{Address: address.Address{Domain: "example.org"}, To: f.addresses("invoices@example.org")},
+			{Address: f.address("bills@example.org"), To: f.addresses("invoices@example.org")},
+			{Address: f.address("invoices@example.org"), To: f.addresses("inbox@example.org")},
+		},
+	}
+	f.apply(d, true)
+	inbox, err := f.Account(f.ctx, f.address("inbox@example.org"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"invoices@example.org", "bills@example.org", "nobody@example.org"} {
+		if r, err := f.routeTo(addr); err != nil || !slices.Equal(r.Accounts, []uint64{inbox.ID}) || len(r.Forwards) != 0 {
+			t.Errorf("%s: %+v, %v", addr, r, err)
+		}
+	}
+	if r := f.apply(d, true); r.Any() {
+		t.Errorf("again: %+v", r)
+	}
+
+	// The alias goes to another account now, and what goes through it follows in the same round.
+	d.Accounts = append(d.Accounts, DirectoryAccount{Address: f.address("books@example.org"), Password: secret})
+	d.Aliases[2].To = f.addresses("books@example.org")
+	f.apply(d, true)
+	books, err := f.Account(f.ctx, f.address("books@example.org"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"invoices@example.org", "bills@example.org", "nobody@example.org"} {
+		if r, err := f.routeTo(addr); err != nil || !slices.Equal(r.Accounts, []uint64{books.ID}) {
+			t.Errorf("%s after the move: %+v, %v", addr, r, err)
+		}
+	}
+	if r := f.apply(d, true); r.Any() {
+		t.Errorf("again after the move: %+v", r)
+	}
+
+	// Two aliases that go to each other go to no account, and the round ends.
+	d.Aliases = append(d.Aliases,
+		DirectoryAlias{Address: f.address("ping@example.org"), To: f.addresses("pong@example.org")},
+		DirectoryAlias{Address: f.address("pong@example.org"), To: f.addresses("ping@example.org")})
+	if _, err := f.ApplyDirectory(f.ctx, d, true, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDirectoryConflicts(t *testing.T) {
 	f := newFixture(t)
 	if err := f.AddAddress(f.ctx, f.account, f.address("info@example.com")); err != nil {

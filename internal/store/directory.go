@@ -620,13 +620,25 @@ func sameList(x, y []address.Address) bool {
 	return len(x) == len(y) && !slices.ContainsFunc(x, func(a address.Address) bool { return !slices.Contains(y, a) })
 }
 
-// accountOf gives the account that an address belongs to here, or 0.
+// accountOf gives the account that an address belongs to here, or 0. An alias of the directory
+// goes by what the directory has for it now, also when that is another alias: a catch-all to an
+// alias of an account, as Vantage CP has, is complete in one round.
 func (a *applier) accountOf(addr address.Address) uint64 {
-	if id := a.added[addr]; id != 0 {
-		return id
-	}
-	if la := a.have.addresses[addr]; la != nil {
-		return la.account
+	for range 10 {
+		if to, ok := a.want.aliases[addr]; ok {
+			if len(to) != 1 {
+				return 0
+			}
+			addr = to[0]
+			continue
+		}
+		if id := a.added[addr]; id != 0 {
+			return id
+		}
+		if la := a.have.addresses[addr]; la != nil {
+			return la.account
+		}
+		return 0
 	}
 	return 0
 }
