@@ -1,5 +1,6 @@
 # A release for every version tag, such as 0.1.0 or 0.2.0-beta.1: the Debian packages, once all
-# tests passed for the commit on main.
+# tests passed for the commit on main. The tests do not run again, and the packages are built while
+# they finish.
 name: release
 
 on:
@@ -32,19 +33,16 @@ jobs:
           echo "ci.yml run $run for $SHA"
           gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 >/dev/null
 
-  packages:
-    needs: ci
+  # The packages carry the version, so they are made here, while the tests of ci.yml finish.
+  build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Build and publish
+      - name: Build
         env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -52,8 +50,33 @@ jobs:
           for arch in amd64 arm64; do ARCH=$arch scripts/build-deb.sh; done
           cd dist
           sha256sum *.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+          retention-days: 1
+
+  packages:
+    needs: [ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
           kind=(); [[ $VERSION != *-* ]] || kind=(--prerelease)
-          gh release create "$VERSION" --verify-tag --title "Misiv server $VERSION" --generate-notes "${kind[@]}" *.deb SHA256SUMS
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Misiv server $VERSION" --generate-notes "${kind[@]}" *.deb SHA256SUMS
 
   apt:
     needs: packages
