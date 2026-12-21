@@ -158,6 +158,20 @@ func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler,
 		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name(), err)
 		}
+		if inPlace {
+			// Where the folder is, which can be another directory than its name gives, such as
+			// with a space at the end of a name: the server renames it then.
+			rel, err := filepath.Rel(dir, f.Dir)
+			if err != nil {
+				return err
+			}
+			if rel == "." {
+				rel = ""
+			}
+			if err := s.SetMaildirFolder(ctx, account, mailbox, rel, false); err != nil {
+				return err
+			}
+		}
 		mailboxes[strings.Join(f.Path, "/")] = mailbox
 		if err := im.folder(ctx, f, mailbox, uidvalidity, uidnext); err != nil {
 			return fmt.Errorf("%s: %w", f.Name(), err)

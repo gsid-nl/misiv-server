@@ -200,12 +200,14 @@ func TestImportMaildirInPlace(t *testing.T) {
 	// Dovecot did not see this one yet, and this one has CRLF already.
 	writeFile(t, filepath.Join(root, "new", "1700000004.M4P4.host"), "Subject: four\n\nhello\n")
 	writeFile(t, filepath.Join(root, ".Old", "cur", "1400000001.M1P1.host:2,F"), "Subject: old\r\n\r\nhello\r\n")
+	// Dovecot takes a space at the end of a name, Misiv does not.
+	writeFile(t, filepath.Join(root, ".Ali ", "cur", "1400000002.M2P2.host:2,S"), "Subject: ali\r\n\r\nhello\r\n")
 
 	var out bytes.Buffer
 	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, true, &out); err != nil {
 		t.Fatal(err, out.String())
 	}
-	if !strings.Contains(out.String(), "INBOX: 2 added") || !strings.Contains(out.String(), "Old: 1 added") {
+	if !strings.Contains(out.String(), "INBOX: 2 added") || !strings.Contains(out.String(), "Old: 1 added") || !strings.Contains(out.String(), "Ali: 1 added") {
 		t.Errorf("said: %s", out.String())
 	}
 	if list, err := s.MaildirAccounts(ctx, 0, 10); err != nil || len(list) != 1 || list[0].Path != root {
@@ -258,7 +260,8 @@ func TestImportMaildirInPlace(t *testing.T) {
 		}
 		return err
 	})
-	if !slices.Equal(files, []string{".Old/cur/1400000001.M1P1.host:2,F", "cur/1700000003.M3P3.host,S=40:2,S", "cur/1700000004.M4P4.host:2,"}) {
+	// The folder with the space has the directory of its name now.
+	if !slices.Equal(files, []string{".Ali/cur/1400000002.M2P2.host:2,S", ".Old/cur/1400000001.M1P1.host:2,F", "cur/1700000003.M3P3.host,S=40:2,S", "cur/1700000004.M4P4.host:2,"}) {
 		t.Errorf("files after the first sync: %q", files)
 	}
 	if list, _ := s.MaildirAccounts(ctx, 0, 10); len(list) != 0 {

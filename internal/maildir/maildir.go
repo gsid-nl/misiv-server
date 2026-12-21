@@ -24,7 +24,8 @@ import (
 // Folder is a mailbox in a maildir.
 type Folder struct {
 	// Path has the names from the top level: ["INBOX"] for the maildir itself, ["Archive",
-	// "2023"] for .Archive.2023.
+	// "2023"] for .Archive.2023. Without spaces at the start and end of a name, which Dovecot
+	// allows and Misiv does not: Dir is where the folder is.
 	Path []string
 	// Dir has cur/ and new/.
 	Dir string
@@ -64,15 +65,22 @@ func Folders(root string) ([]Folder, error) {
 		if err != nil {
 			return nil, fmt.Errorf("folder %s: %w", entry.Name(), err)
 		}
-		folders = append(folders, Folder{Path: path, Dir: dir})
+		// The subscriptions have the names as they are.
+		subscribed := subscriptions == nil || subscriptions[strings.Join(path, ".")] || subscriptions[strings.Join(path, "/")]
+		for i, part := range path {
+			if path[i] = strings.TrimSpace(part); path[i] == "" {
+				return nil, fmt.Errorf("folder %s: a name of only spaces", entry.Name())
+			}
+		}
+		folders = append(folders, Folder{Path: path, Dir: dir, Subscribed: subscribed})
 	}
+	// The inbox is always there.
+	folders[0].Subscribed = true
 	for i := range folders {
 		f := &folders[i]
 		if f.UIDValidity, f.UIDNext, err = readUIDHeader(f.Dir); err != nil {
 			return nil, fmt.Errorf("folder %s: %w", f.Name(), err)
 		}
-		// The inbox is always there; without the file every folder is shown.
-		f.Subscribed = subscriptions == nil || i == 0 || subscriptions[strings.Join(f.Path, ".")] || subscriptions[f.Name()]
 	}
 	slices.SortStableFunc(folders, func(a, b Folder) int {
 		if n := len(a.Path) - len(b.Path); n != 0 {
