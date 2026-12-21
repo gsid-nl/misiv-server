@@ -43,11 +43,7 @@ func (h *handler) removeDomainSpam(r *http.Request) (answer, error) {
 
 // spamAccount gives the account of the address in the path of a request.
 func (h *handler) spamAccount(r *http.Request) (uint64, error) {
-	a, err := parseAddress(r.PathValue("address"))
-	if err != nil {
-		return 0, err
-	}
-	return h.Store.FindAccount(r.Context(), a)
+	return h.mailbox(r)
 }
 
 func (h *handler) showAccountSpam(r *http.Request) (answer, error) {

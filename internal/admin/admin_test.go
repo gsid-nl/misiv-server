@@ -475,6 +475,13 @@ func TestSpamPolicies(t *testing.T) {
 
 func TestVacationAndSieve(t *testing.T) {
 	f := newFixture(t)
+	f.store.SetDirectory(func(ctx context.Context, a address.Address) bool {
+		if a.String() != "new@example.com" {
+			return false
+		}
+		_, err := f.store.AddAccount(ctx, store.NewAccount{Address: a})
+		return err == nil
+	})
 	f.steps(
 		step{"POST /v1/domains", `{"name": "example.com"}`, `201`},
 		step{"POST /v1/accounts", `{"address": "ada@example.com", "aliases": ["info@example.com"]}`, `201`},
@@ -483,6 +490,8 @@ func TestVacationAndSieve(t *testing.T) {
 			`200 {"enabled": true, "fromDate": "2026-12-23T23:00:00Z", "toDate": "2027-01-02T00:00:00Z", "subject": "Away", "textBody": "Back in January.", "htmlBody": null}`},
 		step{"PUT /v1/accounts/ada@example.com/vacation", `{"enabled": true, "fromDate": "2027-01-02T00:00:00Z", "toDate": "2026-12-24T00:00:00Z"}`, `400 {"error": "invalid"}`},
 		step{"PUT /v1/accounts/eve@example.com/vacation", `{"enabled": true}`, `404`},
+		// An account that the directory has made a moment ago.
+		step{"GET /v1/accounts/new@example.com/vacation", ``, `200 {"enabled": false}`},
 		step{"DELETE /v1/accounts/ada@example.com/vacation", ``, `204`},
 		step{"GET /v1/accounts/ada@example.com/vacation", ``, `200 {"enabled": false, "subject": null}`},
 

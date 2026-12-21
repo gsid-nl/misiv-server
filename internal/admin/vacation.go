@@ -38,13 +38,18 @@ func timeOf(t *time.Time) time.Time {
 	return *t
 }
 
-// mailbox gives the account of the address in the path of a request.
+// mailbox gives the account of the address in the path of a request. One that is not here yet is
+// asked about in the directory, as a control panel can have made it a moment ago.
 func (h *handler) mailbox(r *http.Request) (uint64, error) {
 	a, err := parseAddress(r.PathValue("address"))
 	if err != nil {
 		return 0, err
 	}
-	return h.Store.FindAccount(r.Context(), a)
+	account, err := h.Store.FindAccount(r.Context(), a)
+	if errors.Is(err, store.ErrNotFound) && h.Store.Refresh(r.Context(), a) {
+		account, err = h.Store.FindAccount(r.Context(), a)
+	}
+	return account, err
 }
 
 func (h *handler) showVacation(r *http.Request) (answer, error) {
