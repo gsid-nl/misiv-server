@@ -209,13 +209,9 @@ func (d *Directory) read(ctx context.Context, one *address.Address) (store.Direc
 			wanted = append(wanted, base+"@"+one.Domain)
 		}
 	}
-	if dir.Has.Domains {
+	domains := func(names []string) error {
 		c := d.config.Domains
-		var names []string
-		if one != nil {
-			names = []string{one.Domain}
-		}
-		err := d.query(ctx, c.Table, c.Where, c.Name, names, []string{c.Name}, func(row []any) error {
+		return d.query(ctx, c.Table, c.Where, c.Name, names, []string{c.Name}, func(row []any) error {
 			name, err := address.Domain(text(row[0]))
 			if err != nil {
 				skipped = append(skipped, fmt.Errorf("domain %q: %w", text(row[0]), err))
@@ -224,7 +220,13 @@ func (d *Directory) read(ctx context.Context, one *address.Address) (store.Direc
 			dir.Domains = append(dir.Domains, name)
 			return nil
 		})
-		if err != nil {
+	}
+	if dir.Has.Domains {
+		var names []string
+		if one != nil {
+			names = []string{one.Domain}
+		}
+		if err := domains(names); err != nil {
 			return dir, nil, err
 		}
 		if one != nil && len(dir.Domains) == 0 {
@@ -269,14 +271,21 @@ func (d *Directory) read(ctx context.Context, one *address.Address) (store.Direc
 	if err != nil || one == nil {
 		return dir, skipped, err
 	}
-	// The accounts that the aliases go to, so that an alias of one becomes an alias of that.
-	var to []string
+	// The accounts that the aliases go to, so that an alias of one becomes an alias of that, with
+	// their domains when those are others.
+	var to, other []string
 	for _, alias := range dir.Aliases {
 		if len(alias.To) == 1 && !slices.Contains(wanted, alias.To[0].String()) && !slices.Contains(to, alias.To[0].String()) {
 			to = append(to, alias.To[0].String())
+			if domain := alias.To[0].Domain; !slices.Contains(dir.Domains, domain) && !slices.Contains(other, domain) {
+				other = append(other, domain)
+			}
 		}
 	}
-	if len(to) > 0 {
+	if len(other) > 0 && dir.Has.Domains {
+		err = domains(other)
+	}
+	if len(to) > 0 && err == nil {
 		err = accounts(to)
 	}
 	return dir, skipped, err

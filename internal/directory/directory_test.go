@@ -4,6 +4,7 @@
 package directory
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -133,7 +134,8 @@ bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE), ('@alias
 		},
 		Aliases: config.DirectoryAliases{Table: p.prefix + "mail_alias", Address: "source", Destination: "destination", Where: "active"},
 	}
-	d, err := Open(ctx, c, s, slog.New(slog.DiscardHandler))
+	var logged bytes.Buffer
+	d, err := Open(ctx, c, s, slog.New(slog.NewTextHandler(&logged, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,5 +223,13 @@ bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE), ('@alias
 	}
 	if d.Refresh(ctx, parse("nobody@example.org")) {
 		t.Error("nobody changed something")
+	}
+	// An alias in another domain, of an account that the server has.
+	p.exec(t, "INSERT INTO {p}mail_domain VALUES ('other.example', TRUE)", "INSERT INTO {p}mail_alias VALUES ('help@other.example', 'ada@example.org', TRUE)")
+	if route, err := s.Route(ctx, parse("help@other.example"), 10, false); err != nil || !slices.Equal(route.Accounts, []uint64{ada.ID}) {
+		t.Errorf("help@other.example: %+v, %v", route, err)
+	}
+	if strings.Contains(logged.String(), "ada@example.org: the directory does not have its domain") {
+		t.Errorf("ada was skipped: %s", logged.String())
 	}
 }
