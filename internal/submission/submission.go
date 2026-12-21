@@ -109,6 +109,7 @@ func (s *session) Login(username, password string) error {
 	case err == nil:
 		s.user, s.checked = user, time.Now()
 		stats.Count(stats.Logins+".submission", user.Address.Domain)
+		s.log.Info("logged in", "address", user.Address.String(), "tls", s.conn.TLS() != nil)
 		return nil
 	case errors.Is(err, auth.ErrWrong):
 		err = errWrong

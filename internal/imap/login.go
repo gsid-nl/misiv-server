@@ -79,8 +79,9 @@ func (c *conn) id(_ context.Context, p *parser, _ string) (string, error) {
 	if err := p.end(); err != nil {
 		return "", err
 	}
-	if len(client) > 0 {
-		c.Log.Debug("a mail program", append([]any{"ip", c.ip.String(), "account", c.user.Account}, client...)...)
+	if c.client = client; len(client) > 0 && c.user.Account != 0 {
+		// Before the login it goes in the line of the login.
+		c.Log.Info("a mail program", append([]any{"address", c.user.Address.String(), "ip", c.ip.String()}, client...)...)
 	}
 	c.out = append(c.out, "* ID (\"name\" \"Misiv server\" \"vendor\" \"GSID\" \"support-url\" \"https://misiv.dev\")\r\n"...)
 	return "", nil
@@ -176,6 +177,7 @@ func (c *conn) logIn(ctx context.Context, username, password string) (string, er
 	c.user, c.checked = user, time.Now()
 	c.unwatch = c.Hub.Watch(user.Account, c.wake)
 	stats.Count(stats.Logins+".imap", user.Address.Domain)
+	c.Log.Info("logged in", append([]any{"address", user.Address.String(), "ip", c.ip.String(), "tls", c.encrypted}, c.client...)...)
 	return "[CAPABILITY " + c.capabilities() + "] Welcome", nil
 }
 

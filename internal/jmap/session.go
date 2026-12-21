@@ -139,6 +139,11 @@ func (h *Handler) session(r *http.Request, user auth.User) (session object, stat
 func (h *Handler) serveSession(w http.ResponseWriter, r *http.Request, user auth.User) {
 	// A client asks for this when it starts, and after that it only gives its password.
 	stats.Count(stats.Logins+".jmap", user.Address.Domain)
+	program := r.UserAgent()
+	if len(program) > 200 {
+		program = program[:200]
+	}
+	h.Log.Info("logged in", "address", user.Address.String(), "ip", remoteIP(r).String(), "program", program)
 	session, _ := h.session(r, user)
 	body, err := json.Marshal(session)
 	if err != nil {

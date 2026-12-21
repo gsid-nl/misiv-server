@@ -629,5 +629,6 @@ func (c *conn) authenticate(ctx context.Context, args []word) error {
 	}
 	c.user = user
 	stats.Count(stats.Logins+".managesieve", user.Address.Domain)
+	c.Log.Info("logged in", "address", user.Address.String(), "ip", c.ip.String(), "tls", c.encrypted)
 	return &reply{kind: "OK", text: "Welcome"}
 }

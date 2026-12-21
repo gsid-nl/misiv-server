@@ -251,6 +251,46 @@ func (c *client) expect(command string, want ...string) {
 	}
 }
 
+// lockedBuffer is a log that two servers write to at once.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Every login is in the log, with where it came from and the mail program, as Dovecot had it.
+func TestLoginLogged(t *testing.T) {
+	var logged lockedBuffer
+	f := newFixture(t, func(s *server) { s.Log = slog.New(slog.NewTextHandler(&logged, nil)) })
+	c := f.dial()
+	c.expect(`ID ("name" "Thunderbird" "version" "140.1")`, `* ID ("name" "Misiv server" "vendor" "GSID" "support-url" "https://misiv.dev")`, "OK")
+	c.expect("LOGIN ada@example.com secret", "OK [CAPABILITY")
+	c = f.dial()
+	c.expect("LOGIN ada@example.com secret", "OK [CAPABILITY")
+	c.expect(`ID ("name" "K-9 Mail")`, `* ID ("name" "Misiv server" "vendor" "GSID" "support-url" "https://misiv.dev")`, "OK")
+	c.expect("LOGOUT", "* BYE Until next time", "OK")
+	for _, want := range []string{
+		`msg="logged in" address=ada@example.com ip=127.0.0.1 tls=true name=Thunderbird version=140.1`,
+		`msg="logged in" address=ada@example.com ip=127.0.0.1 tls=true` + "\n",
+		`msg="a mail program" address=ada@example.com ip=127.0.0.1 name="K-9 Mail"`,
+	} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("not in the log: %s\n%s", want, logged.String())
+		}
+	}
+}
+
 func TestLogin(t *testing.T) {
 	f := newFixture(t, nil)
 	stats.Take()

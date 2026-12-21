@@ -73,6 +73,8 @@ type conn struct {
 	conn      net.Conn
 	encrypted bool
 	ip        netip.Addr
+	// client is what the mail program said it is with ID, for the log.
+	client []any
 
 	in  netserver.Input
 	out []byte
