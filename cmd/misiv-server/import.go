@@ -404,7 +404,7 @@ func (im *importer) messages(ctx context.Context, mailbox uint64) (map[uint32]st
 }
 
 // importLimit is how large a message can be: the other server took it in.
-const importLimit = 2 << 30
+var importLimit int64 = 2 << 30
 
 // add adds the first messages of a list, up to 64 MB of them, which it reads in the order of
 // their places on the disk. It tells how many of the list it took, and how many of those it
@@ -441,6 +441,11 @@ func (im *importer) add(ctx context.Context, mailbox uint64, list []maildir.Mess
 			if errors.Is(err, os.ErrNotExist) {
 				// Moved or removed while this ran: the next import sees where it went.
 				fmt.Fprintf(im.out, "%s is gone\n", file)
+				continue
+			}
+			if errors.Is(err, blob.ErrTooLarge) {
+				// Such as a video of 2.6 GB that no server took: the file stays where it is.
+				fmt.Fprintf(im.out, "%s: skipped: more than the %d GB a message can be\n", file, importLimit>>30)
 				continue
 			}
 			return 0, 0, nil, fmt.Errorf("%s: %w", file, err)

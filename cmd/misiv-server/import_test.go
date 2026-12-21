@@ -171,6 +171,49 @@ func TestImportMaildir(t *testing.T) {
 	}
 }
 
+// A message larger than a message can be here is left where it is, and the rest comes in.
+func TestImportMaildirTooLarge(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	database := testdb.New(t)
+	disk := testblobs.New(t, database, filepath.Join(dir, "blobs"))
+	spooler, err := blob.NewSpooler(filepath.Join(dir, "spool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := store.New(database, disk, changes.NewHub())
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	account, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "ada", Domain: "example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := importLimit
+	importLimit = 100
+	t.Cleanup(func() { importLimit = was })
+	root := filepath.Join(dir, "Maildir")
+	writeFile(t, filepath.Join(root, "dovecot-uidlist"), "3 V1700000000 N3 G3085f01b7f11094c501100008c4a11c1\n1 :1700000001.M1P1.host\n2 :1700000002.M2P2.host\n")
+	writeFile(t, filepath.Join(root, "cur", "1700000001.M1P1.host:2,S"), "Subject: small\n\nhello\n")
+	large := filepath.Join(root, "cur", "1700000002.M2P2.host:2,S")
+	writeFile(t, large, "Subject: large\n\n"+strings.Repeat("x", 200)+"\n")
+
+	var out bytes.Buffer
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, false, &out); err != nil {
+		t.Fatal(err, out.String())
+	}
+	if !strings.Contains(out.String(), large+": skipped: more than") || !strings.Contains(out.String(), "INBOX: 1 added") {
+		t.Errorf("said: %s", out.String())
+	}
+	inbox, _ := s.MailboxByRole(ctx, account, store.RoleInbox)
+	if messages, err := s.MailboxMessages(ctx, account, inbox, store.AllUIDs, false, store.FlagsOnly, 10); err != nil || len(messages) != 1 || messages[0].UID != 1 {
+		t.Errorf("inbox: %+v, %v", messages, err)
+	}
+	if _, err := os.Stat(large); err != nil {
+		t.Error(err)
+	}
+}
+
 // A maildir of Dovecot taken over in place: its files are the blobs, and it stays the maildir of
 // the account.
 func TestImportMaildirInPlace(t *testing.T) {
