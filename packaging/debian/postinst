@@ -13,6 +13,36 @@ if [ "$1" = configure ]; then
 	# No conffile of dpkg: it would ask about the passwords in it at each upgrade.
 	conf=/etc/misiv-server/misiv-server.conf
 	[ -e $conf ] || install -m 0640 -o root -g misiv-server /usr/share/misiv-server/misiv-server.conf $conf
+
+	# An upgrade adds the settings that came since to the end of the file, as examples: each block of
+	# the example of the package that names none of the settings the file has (also commented out),
+	# with every setting in it commented out. The rest of the file stays as it is.
+	if [ -n "$2" ]; then
+		added=$(awk '
+			function flush() {
+				if (names > 0 && !known) printf "%s\n", block
+				block = ""; names = 0; known = 0
+			}
+			NR == FNR {
+				if (match($0, /^#?[ ]?MISIV_[A-Z0-9_]+=/)) { name = substr($0, 1, RLENGTH - 1); sub(/^#?[ ]?/, "", name); has[name] = 1 }
+				next
+			}
+			/^[ \t]*$/ { flush(); next }
+			{
+				line = $0
+				if (match(line, /^#?MISIV_[A-Z0-9_]+=/)) {
+					name = substr(line, 1, RLENGTH - 1); sub(/^#/, "", name); names++
+					if (name in has) known = 1
+					if (line !~ /^#/) line = "#" line
+				}
+				block = block line "\n"
+			}
+			END { flush() }
+		' $conf /usr/share/misiv-server/misiv-server.conf)
+		if [ -n "$added" ]; then
+			printf '\n# Settings that came after %s, as examples (added by the upgrade).\n\n%s\n' "$2" "$added" >>$conf
+		fi
+	fi
 fi
 
 if [ -d /run/systemd/system ]; then

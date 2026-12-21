@@ -135,10 +135,15 @@ gpg --batch --auto-key-locate clear,nodefault,wkd --locate-keys ada@example.com 
 [ -n "$key" ] && [ "$(fingerprint)" = "$key" ]
 
 step "again, with the package installed over itself"
+# A setting that the file does not have comes back as an example, once, and the rest stays.
+sed -i '/ClamAV looks at/d; /MISIV_CLAMD=/d' /etc/misiv-server/misiv-server.conf
+settings=$(grep '^MISIV_' /etc/misiv-server/misiv-server.conf)
 before=$(systemctl show -p MainPID --value misiv-server misiv-queue)
 apt-get -q -y install --reinstall "$DEB" >/dev/null
 after=$(systemctl show -p MainPID --value misiv-server misiv-queue)
 [ "$(comm -12 <(sort <<<"$before") <(sort <<<"$after"))" = "" ] || { echo "the services were not restarted" >&2; exit 1; }
+[ "$(grep -c '^#MISIV_CLAMD=' /etc/misiv-server/misiv-server.conf)" = 1 ] || { echo "the example of MISIV_CLAMD did not come back once" >&2; exit 1; }
+[ "$(grep '^MISIV_' /etc/misiv-server/misiv-server.conf)" = "$settings" ] || { echo "the upgrade changed a setting" >&2; exit 1; }
 python3 mail.py second
 
 step "the files of a certificate"
