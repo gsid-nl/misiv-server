@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/textproto"
 	"path/filepath"
 	"regexp"
@@ -309,6 +310,23 @@ func TestDMARC(t *testing.T) {
 	expectCounted(t, map[string]int64{
 		"in.refused.dmarc/example.com": 1, "in.deferred.dmarc": 1, "in.spam.dmarc/example.com": 1, "in.spam": 1, "in.ham": 0, "in.dmarc.fail": 2,
 	})
+}
+
+// This machine, such as monit on 127.0.0.1: neither DMARC nor the spam filter is in its way, but
+// it sends only to addresses here.
+func TestTrusted(t *testing.T) {
+	f := newFixture(t, func(o *Options) { o.Trusted = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")} })
+	c := f.connect()
+	f.dns["example.org"] = []string{"v=spf1 -all"}
+	for _, policy := range []string{"reject", "quarantine"} {
+		f.dns["_dmarc.example.org"] = []string{"v=DMARC1; p=" + policy}
+		c.send(hello, "250", "ada@example.com")
+	}
+	if in, junk := f.messages(f.ada, store.RoleInbox), f.messages(f.ada, store.RoleJunk); len(in) != 2 || len(junk) != 0 {
+		t.Errorf("%d in the inbox, %d in junk", len(in), len(junk))
+	}
+	c.do("MAIL FROM:<ada@example.org>", "250")
+	c.do("RCPT TO:<bob@example.net>", "550")
 }
 
 // counted gives what was counted since the last time, as name/domain.

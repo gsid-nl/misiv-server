@@ -133,6 +133,9 @@ type Config struct {
 	// TrustedARCSealers are domains whose servers are believed when they forward a message
 	// and say that it passed DMARC.
 	TrustedARCSealers []string
+	// TrustedNetworks send mail on port 25 as this machine does: it is not refused for SPF,
+	// DKIM or DMARC and the spam filter does not judge it. Only for addresses here.
+	TrustedNetworks []netip.Prefix
 	// Roles are the parts of the server this process runs; empty means all of them.
 	Roles []string
 	// LogLevel is debug, info, warn or error.
@@ -224,6 +227,7 @@ const (
 	acme                   = "MISIV_ACME"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
 	trustedARCSealers      = "MISIV_TRUSTED_ARC_SEALERS"
+	trustedNetworks        = "MISIV_TRUSTED_NETWORKS"
 	blocklists             = "MISIV_BLOCKLISTS"
 	junkBlocklists         = "MISIV_JUNK_BLOCKLISTS"
 	domainBlocklists       = "MISIV_DOMAIN_BLOCKLISTS"
@@ -314,6 +318,7 @@ var defaults = map[string]string{
 	acme:                   "",
 	maxMessageMB:           "50",
 	trustedARCSealers:      "",
+	trustedNetworks:        "",
 	blocklists:             "",
 	domainBlocklists:       "",
 	junkBlocklists:         "",
@@ -465,6 +470,19 @@ func parse(values map[string]string) (Config, error) {
 	}
 	if c.DKIMSelector != "" && !selectorPattern.MatchString(c.DKIMSelector) {
 		return c, fmt.Errorf("%s: %q is not a selector", dkimSelector, c.DKIMSelector)
+	}
+	for s := range strings.SplitSeq(values[trustedNetworks], ",") {
+		if s = strings.TrimSpace(s); s == "" {
+			continue
+		}
+		network, err := netip.ParsePrefix(s)
+		if ip, aerr := netip.ParseAddr(s); aerr == nil && ip.Zone() == "" {
+			network, err = ip.Unmap().Prefix(ip.Unmap().BitLen())
+		}
+		if err != nil {
+			return c, fmt.Errorf("%s: %q is neither an IP address nor a network", trustedNetworks, s)
+		}
+		c.TrustedNetworks = append(c.TrustedNetworks, network.Masked())
 	}
 	for s := range strings.SplitSeq(values[outgoingAddress], ",") {
 		if s = strings.TrimSpace(s); s == "" {

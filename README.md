@@ -111,6 +111,7 @@ go run ./cmd/misiv-server serve
 | `MISIV_CONNECTIONS_PER_DESTINATION` | `20` | how many connections one other mail server gets at one time |
 | `MISIV_MAX_MESSAGE_MB` | `50` | the largest message that is accepted |
 | `MISIV_TRUSTED_ARC_SEALERS` | | domains of forwarders to believe, such as `google.com`, separated by commas: a message that fails DMARC because they forwarded it is accepted when they say it passed before (ARC) |
+| `MISIV_TRUSTED_NETWORKS` | | addresses and networks that send as this machine does, such as `127.0.0.1,::1` for monit or cron, separated by commas: their mail on port 25 is not refused for SPF, DKIM or DMARC, and not judged as spam. Only for addresses here: to others they send with a login |
 | `MISIV_BLOCKLISTS` | | blocklists in DNS, such as `zen.spamhaus.org`, separated by commas: mail from a server on one of them is refused |
 | `MISIV_JUNK_BLOCKLISTS` | | the same, but the mail is accepted and goes to Junk |
 | `MISIV_DOMAIN_BLOCKLISTS` | | blocklists with domains, such as `dbl.spamhaus.org` and `multi.surbl.org`: mail from a domain on one of them, or with a link to it, goes to Junk |

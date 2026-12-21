@@ -55,6 +55,8 @@ type session struct {
 	conn *smtpserver.Conn
 	ip   netip.Addr
 	log  *slog.Logger
+	// trusted: the client sends as this machine does, see Options.Trusted.
+	trusted bool
 
 	refused int
 	sender  sender
@@ -186,6 +188,9 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 		to[i] = r.address
 	}
 	log := s.log.With("id", id, "helo", s.conn.Helo(), "from", s.from, "to", to)
+	if s.trusted {
+		log = log.With("trusted", true)
+	}
 
 	result, size, err := s.receive(content, id)
 	log = log.With("size", size)
@@ -355,10 +360,12 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if err != nil {
 		return nil, size, err
 	}
-	switch result.DMARC.Action {
-	case mailauth.Reject:
+	switch {
+	case s.trusted:
+		// This machine, as Postfix has mynetworks: SPF and DKIM cannot pass for it.
+	case result.DMARC.Action == mailauth.Reject:
 		return &result, size, errDMARC
-	case mailauth.Defer:
+	case result.DMARC.Action == mailauth.Defer:
 		return &result, size, errDMARCLater
 	}
 	if err := s.checkHarm(ctx, id, incoming); err != nil {
@@ -371,8 +378,10 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	// Who takes everything from the author never gets it in Junk.
 	allowed := route.Allowed()
 	s.allowed = len(allowed) > 0
-	if err := s.judge(ctx, id, incoming, result); err != nil {
-		return &result, size, err
+	if !s.trusted {
+		if err := s.judge(ctx, id, incoming, result); err != nil {
+			return &result, size, err
+		}
 	}
 	if err := s.keepSpam(&route, allowed); err != nil {
 		return &result, size, err

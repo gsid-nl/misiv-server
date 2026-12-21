@@ -37,6 +37,7 @@ MISIV_DOMAIN_BLOCKLISTS=dbl.spamhaus.org,multi.surbl.org
 MISIV_HOSTNAME=mail.example.com
 MISIV_ACME=letsencrypt
 MISIV_OUTGOING_ADDRESS=192.0.2.5, 2001:db8::5
+MISIV_TRUSTED_NETWORKS=127.0.0.1, ::1, 10.1.2.3/8
 `)
 	t.Setenv("MISIV_LOG_LEVEL", "debug")
 	c, err := Load(path)
@@ -54,6 +55,9 @@ MISIV_OUTGOING_ADDRESS=192.0.2.5, 2001:db8::5
 	}
 	if !slices.Equal(c.Blocklists, []string{"zen.spamhaus.org"}) || c.JunkBlocklists != nil || !slices.Equal(c.DomainBlocklists, []string{"dbl.spamhaus.org", "multi.surbl.org"}) {
 		t.Errorf("blocklists: %q, %q and %q", c.Blocklists, c.JunkBlocklists, c.DomainBlocklists)
+	}
+	if want := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("10.0.0.0/8")}; !slices.Equal(c.TrustedNetworks, want) {
+		t.Errorf("trusted networks: %v", c.TrustedNetworks)
 	}
 	if !slices.Equal(c.OutgoingAddresses, []netip.Addr{netip.MustParseAddr("192.0.2.5"), netip.MustParseAddr("2001:db8::5")}) {
 		t.Errorf("outgoing addresses: %v", c.OutgoingAddresses)
@@ -98,6 +102,7 @@ func TestLoadRefuses(t *testing.T) {
 		"blocklist":       {db + "MISIV_JUNK_BLOCKLISTS=bl.example.com,no", "MISIV_JUNK_BLOCKLISTS"},
 		"a name":          {db + "MISIV_OUTGOING_ADDRESS=192.0.2.5,mail.example.com", "\"mail.example.com\" is not an IP address"},
 		"any address":     {db + "MISIV_OUTGOING_ADDRESS=0.0.0.0", "not an IP address"},
+		"trusted name":    {db + "MISIV_TRUSTED_NETWORKS=localhost", "\"localhost\" is neither an IP address nor a network"},
 		"log level":       {db + "MISIV_LOG_LEVEL=loud", "not debug, info, warn or error"},
 		"directory where": {db + "MISIV_DIRECTORY_ACCOUNTS_TABLE=mail_user", "MISIV_DIRECTORY_ACCOUNTS_TABLE is set, but MISIV_DIRECTORY_URL is not"},
 		"directory kind":  {db + "MISIV_DIRECTORY_URL=oracle://panel@db/panel", "expected mysql://, postgres:// or sqlite:///path"},

@@ -179,6 +179,7 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"), Outbox: s.outbox,
 		DNS: net.DefaultResolver, Sieve: s.sieveFilter(),
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
+		Trusted: s.config.TrustedNetworks,
 	}
 	lists := blocklist.Lists{Refuse: s.config.Blocklists, Junk: s.config.JunkBlocklists, Domains: s.config.DomainBlocklists}
 	checker := blocklist.New(net.DefaultResolver, lists, options.Log)

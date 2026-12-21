@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -69,6 +70,9 @@ type Options struct {
 	Log   *slog.Logger
 	// MaxConnections and MaxConnectionsPerIP bound the connections at one time.
 	MaxConnections, MaxConnectionsPerIP int
+	// Trusted are the networks that send as this machine does, such as monit on 127.0.0.1: their
+	// mail is not refused for SPF, DKIM or DMARC, and not judged as spam.
+	Trusted []netip.Prefix
 }
 
 // Serve receives mail until the context is done.
@@ -79,8 +83,11 @@ func Serve(ctx context.Context, listener net.Listener, o Options) error {
 	}, func(c *smtpserver.Conn) smtpserver.Session {
 		s := &session{
 			Options: &o, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP(), log: o.Log.With("ip", c.IP().String()),
+			trusted: slices.ContainsFunc(o.Trusted, func(n netip.Prefix) bool { return n.Contains(c.IP().Unmap()) }),
 		}
-		s.look()
+		if !s.trusted {
+			s.look()
+		}
 		stats.Count(stats.InConnections)
 		return s
 	})
