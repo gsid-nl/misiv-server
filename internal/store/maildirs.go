@@ -5,6 +5,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -93,6 +95,17 @@ func (s *Store) MaildirRemoved(ctx context.Context, id uint64) error {
 func (s *Store) MaildirSynced(ctx context.Context, account, modseq uint64) error {
 	_, err := s.exec(ctx, "UPDATE maildirs SET synced_modseq = GREATEST(synced_modseq, ?) WHERE account_id = ?", modseq, account)
 	return err
+}
+
+// MaildirWritten says whether the server wrote in the maildir of an account: it brought it up
+// to date once.
+func (s *Store) MaildirWritten(ctx context.Context, account uint64) (bool, error) {
+	var written bool
+	err := s.db.QueryRowContext(ctx, "SELECT synced_modseq > 0 FROM maildirs WHERE account_id = ?", account).Scan(&written)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return written, err
 }
 
 // MaildirFolders gives the directory of each mailbox in the maildir of an account.

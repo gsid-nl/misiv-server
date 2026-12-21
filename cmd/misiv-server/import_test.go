@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -290,6 +291,31 @@ func TestImportMaildirInPlace(t *testing.T) {
 		t.Errorf("uidlist of Old: %+v, %v", uids, err)
 	}
 
+	// Dovecot gets a message and moves it out again before the server takes over: it leaves the
+	// list of the maildir as well, and the import takes it out.
+	five := filepath.Join(root, "cur", "1700000005.M5P5.host:2,")
+	writeFile(t, five, "Subject: five\r\n\r\nhello\r\n")
+	if err := maildir.AppendUIDList(root, []maildir.UIDEntry{{UID: 5, Base: "1700000005.M5P5.host"}}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, true, &out); err != nil || !strings.Contains(out.String(), "INBOX: 1 added") {
+		t.Fatal(err, out.String())
+	}
+	os.Remove(five)
+	list, err := maildir.ReadUIDList(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list.Entries = slices.DeleteFunc(list.Entries, func(e maildir.UIDEntry) bool { return e.UID == 5 })
+	if err := maildir.WriteUIDList(root, list); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, true, &out); err != nil || !strings.Contains(out.String(), "INBOX: 0 added, 0 changed, 1 removed") {
+		t.Fatal(err, out.String())
+	}
+
 	// The server takes over: no file twice, and the one in new/ goes to cur/.
 	sync := &maildirsync.Sync{Store: s, Blobs: disk, Template: filepath.Join(dir, "vmail", "%d", "%n"), Host: "mx", Log: slog.New(slog.DiscardHandler)}
 	if err := sync.Run(ctx); err != nil {
@@ -309,6 +335,26 @@ func TestImportMaildirInPlace(t *testing.T) {
 	}
 	if list, _ := s.MaildirAccounts(ctx, 0, 10); len(list) != 0 {
 		t.Errorf("still behind: %+v", list)
+	}
+
+	// From now on a message can be in the database before it is in the maildir, also when the list
+	// there has a next UID past it: it stays.
+	content := spooler.New(1 << 20)
+	defer content.Close()
+	io.WriteString(content, "Subject: six\r\n\r\nhello\r\n")
+	if _, err := s.AddMessage(ctx, account, store.NewMessage{Content: content, Mailboxes: []uint64{inbox}, ReceivedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err = maildir.ReadUIDList(root); err != nil {
+		t.Fatal(err)
+	}
+	list.UIDNext = 7
+	if err := maildir.WriteUIDList(root, list); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := importMaildir(ctx, s, spooler, "ada@example.com", root, true, &out); err != nil || !strings.Contains(out.String(), "INBOX: 0 added, 0 changed, 0 removed") {
+		t.Fatal(err, out.String())
 	}
 }
 

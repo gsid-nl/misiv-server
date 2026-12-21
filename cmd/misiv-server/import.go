@@ -69,6 +69,8 @@ type importer struct {
 	out     io.Writer
 	// inPlace: the files stay where they are, and the blobs are links to them.
 	inPlace bool
+	// written: in place, the server wrote in the maildir already.
+	written bool
 }
 
 // importMaildir copies the folders and messages of a maildir into an account. Run again, it adds
@@ -123,6 +125,11 @@ func importMaildirAs(ctx context.Context, s *store.Store, spooler *blob.Spooler,
 		}
 	}
 	im := importer{store: s, spooler: spooler, account: account, out: out, inPlace: inPlace}
+	if inPlace {
+		if im.written, err = s.MaildirWritten(ctx, account); err != nil {
+			return err
+		}
+	}
 	given := roles(folders)
 	mailboxes := map[string]uint64{}
 	var failed []string
@@ -342,9 +349,11 @@ func (im *importer) folder(ctx context.Context, f maildir.Folder, mailbox uint64
 		changed += uids.Len()
 	}
 	// What is gone there since an import before, as long as Dovecot gave out its UIDs. In place,
-	// only what the list of the maildir has: the server can be about to put a new message there.
+	// once the server wrote in the maildir, only what the list of the maildir has: the server can
+	// be about to put a new message there. Before that, Dovecot took out of the list what it
+	// expunged or moved.
 	var listed map[uint32]bool
-	if im.inPlace {
+	if im.written {
 		list, err := maildir.ReadUIDList(f.Dir)
 		if err != nil {
 			return err

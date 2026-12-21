@@ -317,8 +317,9 @@ segments can come later, when it suits.
   another program is never taken for one that was expunged.
 - **Changes by others:** another program that writes in the maildir while Misiv server runs is not
   seen at once. Running `import:maildir --in-place` again finds what changed, as a second run of
-  `import:maildir` does now. In place it only removes what `dovecot-uidlist` has and the folder
-  not, as the server can be about to link a new message in.
+  `import:maildir` does now. Until the server wrote in the maildir it removes what the folder no
+  longer has, also when Dovecot took it out of `dovecot-uidlist`. After that only what
+  `dovecot-uidlist` has and the folder not, as the server can be about to link a new message in.
 - **Later to segments:** with `MISIV_MAIL_STORE=segments` the worker moves the messages to
   segments, see "Moving there" above, after which the maildirs can go.
 
