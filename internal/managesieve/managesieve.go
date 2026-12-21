@@ -151,6 +151,10 @@ func (c *conn) serve(ctx context.Context) error {
 			timeout = commandTimeout
 		}
 		c.raw.SetReadDeadline(time.Now().Add(timeout))
+		// A Stop before this deadline set its deadline of now, which is gone.
+		if c.stopping() {
+			return errStopping
+		}
 		args, err := c.readCommand()
 		if c.stopping() {
 			return errStopping
