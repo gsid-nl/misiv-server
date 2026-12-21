@@ -64,8 +64,12 @@ func (h *handler) listDomains(r *http.Request) (answer, error) {
 	return answer{http.StatusOK, out}, nil
 }
 
-// AddDomain adds a domain to a server, with new keys to sign its mail.
+// AddDomain adds a domain to a server, with new keys to sign its mail, or without them when the
+// server has a platform key (MISIV_DKIM_KEY).
 func AddDomain(ctx context.Context, s *store.Store, name string) error {
+	if _, ok := s.PlatformKey(name); ok {
+		return s.AddDomain(ctx, name)
+	}
 	keys, err := arc.GenerateKeys(name, time.Now())
 	if err != nil {
 		return err

@@ -42,7 +42,7 @@ func showDNS(ctx context.Context, s *store.Store, hostname, name string, out io.
 	if err != nil {
 		return err
 	}
-	if len(keys) == 0 {
+	if _, platform := s.PlatformKey(domain); len(keys) == 0 && !platform {
 		// The domain is from before this server could send.
 		made, err := arc.GenerateKeys(domain, time.Now())
 		if err != nil {

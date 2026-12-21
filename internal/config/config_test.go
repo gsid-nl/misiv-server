@@ -81,6 +81,8 @@ func TestLoadRefuses(t *testing.T) {
 		"hostname":        {db + "MISIV_HOSTNAME=mail", "MISIV_HOSTNAME"},
 		"no key":          {db + "MISIV_TLS_CERTIFICATE=/etc/ssl/mail.pem", "set both or none"},
 		"no token":        {db + "MISIV_WARRENFS_URL=http://127.0.0.1:7480", "MISIV_WARRENFS_URL and MISIV_WARRENFS_TOKEN belong together"},
+		"dkim selector":   {db + "MISIV_DKIM_KEY=/etc/misiv-server/dkim.pem", "MISIV_DKIM_KEY and MISIV_DKIM_SELECTOR belong together"},
+		"dkim name":       {db + "MISIV_DKIM_KEY=/etc/misiv-server/dkim.pem\nMISIV_DKIM_SELECTOR=vcp1._domainkey..x", "is not a selector"},
 		"mail store":      {db + "MISIV_MAIL_STORE=mbox", "not files, segments or maildir"},
 		"maildir where":   {db + "MISIV_MAIL_STORE=maildir", "needs MISIV_MAILDIR"},
 		"maildir alone":   {db + "MISIV_MAILDIR=/var/vmail/%d/%n", "only for MISIV_MAIL_STORE=maildir"},

@@ -5,6 +5,8 @@ package submission
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -507,6 +509,46 @@ func TestSendsAs(t *testing.T) {
 			t.Errorf("%q: %v", wrong, err)
 		}
 	}
+}
+
+// A domain without keys of its own signs with the platform key (MISIV_DKIM_KEY), as the
+// domains of a control panel that publishes one key for all of them.
+func TestPlatformKey(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := t.Context()
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform := arc.Key{Selector: "vcp1", Signer: private}
+	f.store.SetPlatformKey(platform)
+	if err := f.store.AddDomain(ctx, "example.net"); err != nil {
+		t.Fatal(err)
+	}
+	domains := []string{"example.net"}
+	if err := f.store.UpdateAccount(ctx, f.ada, store.AccountUpdate{SendsAs: &domains}); err != nil {
+		t.Fatal(err)
+	}
+	c := f.login()
+	c.send("shop@example.net", "From: shop@example.net\r\nSubject: your order\r\n\r\nThanks\r\n", "250", "bob@example.org")
+	content := f.content(f.deliveries(1)[0])
+	platform.Domain = "example.net"
+	record, err := platform.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, start, err := message.ReadHeader(strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := testdns.Records{"vcp1._domainkey.example.net": {record}}
+	found, _, err := arc.Verify(ctx, header, strings.NewReader(content[start:]), records.LookupTXT, time.Now())
+	if err != nil || len(found) != 1 || found[0].Result != arc.Pass || found[0].Domain != "example.net" || found[0].Selector != "vcp1" {
+		t.Errorf("%+v, %v: %q", found, err, content)
+	}
+	// Its own keys go first.
+	c.send("ada@example.com", hello, "250", "bob@example.org")
+	f.checkSignatures(f.content(f.deliveries(1)[0]))
 }
 
 // Without the queue a message is still safe, and its delivery is found in the database.

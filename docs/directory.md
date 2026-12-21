@@ -88,6 +88,16 @@ in the panel or in the settings. The log says so; when it is right, run
 misiv-server directory:sync --force
 ```
 
+A domain that Misiv makes for the panel gets DKIM keys of its own, which sign at once, while DNS
+does not have them yet. A panel that publishes one key for all its domains, as Vantage CP does with
+`vcp1`, gives that key to Misiv instead: then every domain without a key of its own that signs uses
+it, and a new domain gets no keys.
+
+```sh
+MISIV_DKIM_KEY=/etc/misiv-server/dkim-vcp1.pem
+MISIV_DKIM_SELECTOR=vcp1
+```
+
 `misiv-server directory:sync` takes over the panel at once and shows what changed and what could not
 be taken over, such as an address that is not valid or an account in a domain that the panel does
 not have. The server logs the latter once a day.
@@ -113,6 +123,9 @@ MISIV_DIRECTORY_ALIASES_TABLE=mail_alias
 MISIV_DIRECTORY_ALIASES_ADDRESS=source
 MISIV_DIRECTORY_ALIASES_DESTINATION=destination
 MISIV_DIRECTORY_ALIASES_WHERE=active = 1 AND mail_domain_id IN (SELECT id FROM mail_domain WHERE active = 1)
+# The key that rspamd signs with for every domain (a copy, readable for the group misiv-server).
+MISIV_DKIM_KEY=/etc/misiv-server/dkim-vcp1.pem
+MISIV_DKIM_SELECTOR=vcp1
 ```
 
 ## ISPConfig 3.2

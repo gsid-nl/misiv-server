@@ -110,6 +110,10 @@ type Config struct {
 	// fullchain.pem and privkey.pem: a client gets the one for the name it asks for. Empty is
 	// none.
 	TLSDir string
+	// DKIMKey is a file with a private key in PEM, and DKIMSelector its selector, to sign the mail of
+	// every domain that has no key of its own that signs, as a control panel that publishes one key
+	// for all its domains does. A new domain then gets no keys of its own. Empty is none.
+	DKIMKey, DKIMSelector string
 	// ACME is the directory of an authority that the server gets its certificate from by itself.
 	// Empty is none.
 	ACME string
@@ -215,6 +219,8 @@ const (
 	tlsCertificate         = "MISIV_TLS_CERTIFICATE"
 	tlsKey                 = "MISIV_TLS_KEY"
 	tlsDir                 = "MISIV_TLS_DIR"
+	dkimKey                = "MISIV_DKIM_KEY"
+	dkimSelector           = "MISIV_DKIM_SELECTOR"
 	acme                   = "MISIV_ACME"
 	maxMessageMB           = "MISIV_MAX_MESSAGE_MB"
 	trustedARCSealers      = "MISIV_TRUSTED_ARC_SEALERS"
@@ -303,6 +309,8 @@ var defaults = map[string]string{
 	tlsCertificate:         "",
 	tlsKey:                 "",
 	tlsDir:                 "",
+	dkimKey:                "",
+	dkimSelector:           "",
 	acme:                   "",
 	maxMessageMB:           "50",
 	trustedARCSealers:      "",
@@ -451,6 +459,13 @@ func parse(values map[string]string) (Config, error) {
 	if (c.TLSCertificate == "") != (c.TLSKey == "") {
 		return c, fmt.Errorf("%s and %s belong together: set both or none", tlsCertificate, tlsKey)
 	}
+	c.DKIMKey, c.DKIMSelector = values[dkimKey], values[dkimSelector]
+	if (c.DKIMKey == "") != (c.DKIMSelector == "") {
+		return c, fmt.Errorf("%s and %s belong together: set both or none", dkimKey, dkimSelector)
+	}
+	if c.DKIMSelector != "" && !selectorPattern.MatchString(c.DKIMSelector) {
+		return c, fmt.Errorf("%s: %q is not a selector", dkimSelector, c.DKIMSelector)
+	}
 	for s := range strings.SplitSeq(values[outgoingAddress], ",") {
 		if s = strings.TrimSpace(s); s == "" {
 			continue
@@ -542,6 +557,9 @@ func parse(values map[string]string) (Config, error) {
 }
 
 // table is the name of a table, maybe with that of its database or schema in front.
+// selectorPattern is a DKIM selector: labels of a domain name (RFC 6376, 3.1).
+var selectorPattern = regexp.MustCompile(`^[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$`)
+
 var table = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$`)
 
 // parseDirectory reads the settings of the directory, and checks that they belong together.

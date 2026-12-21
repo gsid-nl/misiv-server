@@ -414,6 +414,9 @@ To replace a key:
    that within a minute.
 4. Remove the old one a week later, here and in DNS, when all mail with its signature has arrived.
 
+A server with a platform key (`MISIV_DKIM_KEY`) gives a new domain no keys: it signs with that
+one, and its DNS records have it, until the domain has a key of its own that signs.
+
 To move a domain here without changing DNS, bring its key along, as PEM:
 
 ```json

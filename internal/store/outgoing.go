@@ -676,7 +676,7 @@ func (s *Store) RemoveDKIMKey(ctx context.Context, domain, selector string) erro
 }
 
 // DKIMKeys gives the keys to sign with for a domain, or ErrNotFound when it is not one of this
-// server.
+// server. A domain without a key of its own that signs has the platform key, when there is one.
 func (s *Store) DKIMKeys(ctx context.Context, domain string) ([]arc.Key, error) {
 	all, err := s.AllDKIMKeys(ctx, domain)
 	var keys []arc.Key
@@ -685,7 +685,26 @@ func (s *Store) DKIMKeys(ctx context.Context, domain string) ([]arc.Key, error) 
 			keys = append(keys, key.Key)
 		}
 	}
+	if platform, ok := s.PlatformKey(domain); ok && err == nil && len(keys) == 0 {
+		keys = []arc.Key{platform}
+	}
 	return keys, err
+}
+
+// SetPlatformKey gives the key that signs the mail of every domain without a key of its own that
+// signs (MISIV_DKIM_KEY), as a control panel that publishes one key for all its domains does. Its
+// Domain does not matter. A new domain then gets no keys of its own. Call it before the store is
+// used.
+func (s *Store) SetPlatformKey(k arc.Key) { s.platform = &k }
+
+// PlatformKey gives the platform key for a domain, if there is one.
+func (s *Store) PlatformKey(domain string) (arc.Key, bool) {
+	if s.platform == nil {
+		return arc.Key{}, false
+	}
+	k := *s.platform
+	k.Domain = domain
+	return k, true
 }
 
 // AllDKIMKeys gives every key of a domain, also those that do not sign, or ErrNotFound when it

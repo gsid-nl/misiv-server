@@ -6,6 +6,7 @@ package admin
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
@@ -283,6 +285,30 @@ func TestDNS(t *testing.T) {
 	if _, answer := f.do("GET", "/v1/domains/example.com/dkim", ""); strings.Contains(strings.ToLower(answer), "private") {
 		t.Errorf("a private key comes out: %s", answer)
 	}
+}
+
+// With a platform key a new domain gets no keys of its own, and its records have that key until it
+// has one that signs.
+func TestPlatformKey(t *testing.T) {
+	f := newFixture(t)
+	_, private, _ := ed25519.GenerateKey(nil)
+	platform := arc.Key{Selector: "vcp1", Signer: private}
+	f.store.SetPlatformKey(platform)
+	platform.Domain = "example.com"
+	record, err := platform.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dkim := fmt.Sprintf(`{"purpose": "dkim", "name": "vcp1._domainkey.example.com", "type": "TXT", "value": %q}`, record)
+	f.steps(
+		step{"POST /v1/domains", `{"name": "example.com"}`, `201`},
+		step{"GET /v1/domains/example.com/dkim", "", `200 {"keys": []}`},
+		step{"GET /v1/domains/example.com/dns", "", `200 {"records": [{"purpose": "mx"}, {"purpose": "spf"}, ` + dkim + `, {"purpose": "dmarc"}, {}, {}, {}, {}]}`},
+		step{"POST /v1/domains/example.com/dkim", `{"algorithm": "ed25519", "selector": "own"}`, `201 {"signs": false}`},
+		step{"GET /v1/domains/example.com/dns", "", `200 {"records": [{}, {}, {"name": "own._domainkey.example.com"}, ` + dkim + `, {}, {}, {}, {}, {}]}`},
+		step{"PATCH /v1/domains/example.com/dkim/own", `{"signs": true}`, `200`},
+		step{"GET /v1/domains/example.com/dns", "", `200 {"records": [{}, {}, {"name": "own._domainkey.example.com"}, {"purpose": "dmarc"}, {}, {}, {}, {}]}`},
+	)
 }
 
 func TestAccounts(t *testing.T) {

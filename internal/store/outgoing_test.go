@@ -427,6 +427,44 @@ func TestDKIMKeys(t *testing.T) {
 	}
 }
 
+// A platform key signs for every domain without a key of its own that signs, as a control panel
+// with one key for all its domains does, and a domain from the directory gets no keys then.
+func TestPlatformKey(t *testing.T) {
+	f := newFixture(t)
+	_, platform, _ := ed25519.GenerateKey(nil)
+	f.SetPlatformKey(arc.Key{Selector: "vcp1", Signer: platform})
+	keys, err := f.DKIMKeys(f.ctx, "example.com")
+	if err != nil || len(keys) != 1 || keys[0].Domain != "example.com" || keys[0].Selector != "vcp1" || !platform.Equal(keys[0].Signer) {
+		t.Errorf("without keys: %v, %v", keys, err)
+	}
+	if _, err := f.DKIMKeys(f.ctx, "example.org"); !errors.Is(err, ErrNotFound) {
+		t.Error("of another domain:", err)
+	}
+	_, own, _ := ed25519.GenerateKey(nil)
+	if err := f.AddDKIMKey(f.ctx, arc.Key{Domain: "example.com", Selector: "s1", Signer: own}, false); err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := f.DKIMKeys(f.ctx, "example.com"); err != nil || len(keys) != 1 || keys[0].Selector != "vcp1" {
+		t.Errorf("with a key that does not sign: %v, %v", keys, err)
+	}
+	if err := f.SetDKIMKeySigns(f.ctx, "example.com", "s1", true); err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := f.DKIMKeys(f.ctx, "example.com"); err != nil || len(keys) != 1 || keys[0].Selector != "s1" {
+		t.Errorf("with a key of its own: %v, %v", keys, err)
+	}
+
+	if _, err := f.ApplyDirectory(f.ctx, Directory{Has: DirectoryHas{Domains: true}, Domains: []string{"example.net"}}, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if all, err := f.AllDKIMKeys(f.ctx, "example.net"); err != nil || len(all) != 0 {
+		t.Errorf("a domain from the directory has %v, %v", all, err)
+	}
+	if keys, err := f.DKIMKeys(f.ctx, "example.net"); err != nil || len(keys) != 1 || keys[0].Selector != "vcp1" || keys[0].Domain != "example.net" {
+		t.Errorf("from the directory: %v, %v", keys, err)
+	}
+}
+
 // Somebody begins to use the bytes of a message at the moment that they are given up: those
 // stay, and the others of the group go.
 func TestFinishWhileUsed(t *testing.T) {

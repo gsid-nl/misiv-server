@@ -424,9 +424,13 @@ func (a *applier) domains(ctx context.Context) error {
 		d := a.have.domains[name]
 		switch {
 		case d == nil:
-			keys, err := arc.GenerateKeys(name, a.store.now())
-			if err != nil {
-				return err
+			// With a platform key it signs with that one.
+			var keys []arc.Key
+			if _, ok := a.store.PlatformKey(name); !ok {
+				var err error
+				if keys, err = arc.GenerateKeys(name, a.store.now()); err != nil {
+					return err
+				}
 			}
 			if err := a.store.AddDomain(ctx, name, keys...); errors.Is(err, ErrExists) {
 				continue // another server was first

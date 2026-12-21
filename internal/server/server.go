@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/gsid-nl/misiv-server/internal/admin"
+	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/auth"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
@@ -577,6 +578,14 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	if maildirs != nil {
 		maildirs.Store = messages
 	}
+	if c.DKIMKey != "" {
+		key, err := platformKey(c.DKIMKey, c.DKIMSelector)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		messages.SetPlatformKey(key)
+	}
 	var dir *directory.Directory
 	if c.Directory.URL != "" {
 		if dir, err = directory.Open(ctx, c.Directory, messages, log); err != nil {
@@ -591,6 +600,19 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs, segments: segments, directory: dir,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
 	}, nil
+}
+
+// platformKey reads the key that signs for domains without one of their own (MISIV_DKIM_KEY).
+func platformKey(path, selector string) (arc.Key, error) {
+	text, err := os.ReadFile(path)
+	if err != nil {
+		return arc.Key{}, fmt.Errorf("MISIV_DKIM_KEY: %w", err)
+	}
+	key, err := arc.ReadKey("", selector, string(text))
+	if err != nil {
+		return arc.Key{}, fmt.Errorf("MISIV_DKIM_KEY %s: %w", path, err)
+	}
+	return key, nil
 }
 
 // Directory is where the domains, accounts and aliases come from, or nil.

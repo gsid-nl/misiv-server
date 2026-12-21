@@ -61,8 +61,16 @@ func Records(ctx context.Context, s *store.Store, hostname, domain string) ([]Re
 		{Purpose: ForMX, Name: domain, Type: "MX", TTL: recordTTL, Priority: new(10), Value: hostname},
 		txt(ForSPF, domain, "v=spf1 mx ~all"),
 	}
+	signs := false
 	for _, key := range keys {
 		record, err := keyRecord(key.Key)
+		if err != nil {
+			return nil, err
+		}
+		list, signs = append(list, record), signs || key.Signs
+	}
+	if platform, ok := s.PlatformKey(domain); ok && !signs {
+		record, err := keyRecord(platform)
 		if err != nil {
 			return nil, err
 		}
