@@ -25,7 +25,8 @@ import (
 type Folder struct {
 	// Path has the names from the top level: ["INBOX"] for the maildir itself, ["Archive",
 	// "2023"] for .Archive.2023. Without spaces at the start and end of a name, which Dovecot
-	// allows and Misiv does not: Dir is where the folder is.
+	// allows and Misiv does not, and with " (2)" after it when another folder has that name
+	// already: Dir is where the folder is.
 	Path []string
 	// Dir has cur/ and new/.
 	Dir string
@@ -52,6 +53,7 @@ func Folders(root string) ([]Folder, error) {
 		return nil, err
 	}
 	folders := []Folder{{Path: []string{"INBOX"}, Dir: root}}
+	var trimmed []int
 	for _, entry := range entries {
 		name, ok := strings.CutPrefix(entry.Name(), ".")
 		if !ok || name == "" || name == "." {
@@ -67,12 +69,32 @@ func Folders(root string) ([]Folder, error) {
 		}
 		// The subscriptions have the names as they are.
 		subscribed := subscriptions == nil || subscriptions[strings.Join(path, ".")] || subscriptions[strings.Join(path, "/")]
+		trim := false
 		for i, part := range path {
 			if path[i] = strings.TrimSpace(part); path[i] == "" {
 				return nil, fmt.Errorf("folder %s: a name of only spaces", entry.Name())
 			}
+			trim = trim || path[i] != part
+		}
+		if trim {
+			trimmed = append(trimmed, len(folders))
 		}
 		folders = append(folders, Folder{Path: path, Dir: dir, Subscribed: subscribed})
+	}
+	// "Name" and "Name " are two folders.
+	taken := map[string]bool{}
+	for i, f := range folders {
+		if !slices.Contains(trimmed, i) {
+			taken[strings.ToLower(f.Name())] = true
+		}
+	}
+	for _, i := range trimmed {
+		f := &folders[i]
+		last := f.Path[len(f.Path)-1]
+		for n := 2; taken[strings.ToLower(f.Name())]; n++ {
+			f.Path[len(f.Path)-1] = fmt.Sprintf("%s (%d)", last, n)
+		}
+		taken[strings.ToLower(f.Name())] = true
 	}
 	// The inbox is always there.
 	folders[0].Subscribed = true

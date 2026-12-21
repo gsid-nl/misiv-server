@@ -44,7 +44,7 @@ func TestDovecot(t *testing.T) {
 	write(t, filepath.Join(root, "cur", "1700000002.M2P2.host:2,"), "two\n")
 	write(t, filepath.Join(root, "new", "1700000004.M4P4.host"), "four\n")
 	write(t, filepath.Join(root, "new", "1700000009.M9P9.host"), "not seen by Dovecot\n")
-	for _, name := range []string{".Sent", ".Archief.2023", ".&AMk-t&AOk-", ".Junk", ".Ali "} {
+	for _, name := range []string{".Sent", ".Archief.2023", ".&AMk-t&AOk-", ".Junk", ".Ali ", ".Junk "} {
 		folder(t, filepath.Join(root, name))
 	}
 	write(t, filepath.Join(root, ".Sent", "dovecot-uidlist"), "1 1600000000 8\n3 1600000003.M3P3.host\n")
@@ -60,7 +60,7 @@ func TestDovecot(t *testing.T) {
 		names = append(names, f.Name())
 	}
 	// Archief itself is not there: Dovecot can have that.
-	if !slices.Equal(names, []string{"Ali", "INBOX", "Junk", "Sent", "Été", "Archief/2023"}) {
+	if !slices.Equal(names, []string{"Ali", "INBOX", "Junk", "Junk (2)", "Sent", "Été", "Archief/2023"}) {
 		t.Fatalf("folders: %q", names)
 	}
 	byName := map[string]Folder{}
@@ -82,6 +82,9 @@ func TestDovecot(t *testing.T) {
 	// Without the space at the end, which Dovecot allows: where it is stays the same.
 	if f := byName["Ali"]; !f.Subscribed || f.Dir != filepath.Join(root, ".Ali ") {
 		t.Errorf("ali: %+v", f)
+	}
+	if f := byName["Junk (2)"]; f.Dir != filepath.Join(root, ".Junk ") || byName["Junk"].Dir != filepath.Join(root, ".Junk") {
+		t.Errorf("junk (2): %+v", f)
 	}
 
 	messages, err := byName["INBOX"].Messages()
