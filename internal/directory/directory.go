@@ -256,10 +256,13 @@ func (d *Directory) read(ctx context.Context, one *address.Address) (store.Direc
 		wanted = append(wanted, "@"+one.Domain)
 	}
 	err := d.query(ctx, c.Table, c.Where, c.Address, wanted, []string{c.Address, c.Destination}, func(row []any) error {
-		alias, problems := readAlias(row)
+		alias, aliasDomain, problems := readAlias(row)
 		skipped = append(skipped, problems...)
 		if alias != nil {
 			dir.Aliases = append(dir.Aliases, *alias)
+		}
+		if aliasDomain != nil {
+			dir.AliasDomains = append(dir.AliasDomains, *aliasDomain)
 		}
 		return nil
 	})
@@ -363,8 +366,9 @@ func readAccount(row []any) (*store.DirectoryAccount, []error) {
 	return &account, problems
 }
 
-// readAlias reads a row of the aliases: address and destination.
-func readAlias(row []any) (*store.DirectoryAlias, []error) {
+// readAlias reads a row of the aliases: address and destination. @a.example to @b.example is an
+// alias domain, as in ISPConfig and Postfix.
+func readAlias(row []any) (*store.DirectoryAlias, *store.DirectoryAliasDomain, []error) {
 	source := strings.TrimSpace(text(row[0]))
 	var alias store.DirectoryAlias
 	var err error
@@ -374,7 +378,14 @@ func readAlias(row []any) (*store.DirectoryAlias, []error) {
 		alias.Address, err = address.Parse(source)
 	}
 	if err != nil {
-		return nil, []error{fmt.Errorf("alias: %w", err)}
+		return nil, nil, []error{fmt.Errorf("alias: %w", err)}
+	}
+	if to, ok := strings.CutPrefix(strings.TrimSpace(text(row[1])), "@"); ok && alias.Address.Local == "" {
+		name, err := address.Domain(to)
+		if err != nil {
+			return nil, nil, []error{fmt.Errorf("alias domain %s: %w", alias.Address.Domain, err)}
+		}
+		return nil, &store.DirectoryAliasDomain{Domain: alias.Address.Domain, To: name}, nil
 	}
 	var problems []error
 	to, bad := list(row[1])
@@ -382,10 +393,10 @@ func readAlias(row []any) (*store.DirectoryAlias, []error) {
 		problems = append(problems, fmt.Errorf("alias %s: %w", source, err))
 	}
 	if len(to) == 0 {
-		return nil, append(problems, fmt.Errorf("alias %s goes nowhere", source))
+		return nil, nil, append(problems, fmt.Errorf("alias %s goes nowhere", source))
 	}
 	alias.To = to
-	return &alias, problems
+	return &alias, nil, problems
 }
 
 // text gives a value of the database as text.

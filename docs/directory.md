@@ -51,7 +51,7 @@ have: that one stays as it is in Misiv, and can be changed there with the admin 
 | `MISIV_DIRECTORY_ACCOUNTS_FORWARD`, `_KEEP` | addresses that its mail goes to as well, and whether it keeps a copy then (true when not set) |
 | `MISIV_DIRECTORY_ALIASES_TABLE`, `_WHERE` | addresses that send their mail to others |
 | `MISIV_DIRECTORY_ALIASES_ADDRESS` | the address; `@example.com` is the catch-all of that domain |
-| `MISIV_DIRECTORY_ALIASES_DESTINATION` | where its mail goes |
+| `MISIV_DIRECTORY_ALIASES_DESTINATION` | where its mail goes; `@example.org` for `@example.com` makes example.com an alias domain |
 
 True and false can be what the database has for them, a number (0 is false), or `y`, `yes`, `t`,
 `true`, `on` and their opposites. A list of addresses has commas, semicolons, spaces or lines
@@ -60,7 +60,13 @@ between them.
 An alias to one account of Misiv becomes an alias of that account: the account can send as that
 address, and log in with it. An alias to more addresses, or to one elsewhere, forwards. An alias
 with the address of an account gives that account forwards, and it keeps a copy when it is one of
-the destinations itself, as ISPConfig does it. A catch-all can only go to one account.
+the destinations itself, as ISPConfig does it. A catch-all can only go to one account, also
+through an alias of it.
+
+An alias domain is another name for a domain: with `@example.com` to `@example.org`, x@example.com
+is x@example.org, to receive mail, to log in and to send as, unless example.com has x itself. So
+the catch-all of example.org gets the mail for addresses that neither has. The domain it is an
+alias of is no alias itself.
 
 ## What happens with what is there
 
@@ -150,10 +156,11 @@ MISIV_DIRECTORY_ACCOUNTS_KEEP=disabledeliver <> 'y'
 MISIV_DIRECTORY_ALIASES_TABLE=mail_forwarding
 MISIV_DIRECTORY_ALIASES_ADDRESS=source
 MISIV_DIRECTORY_ALIASES_DESTINATION=destination
-MISIV_DIRECTORY_ALIASES_WHERE=active = 'y' AND type IN ('alias', 'forward', 'catchall')
+MISIV_DIRECTORY_ALIASES_WHERE=active = 'y' AND type IN ('alias', 'forward', 'catchall', 'aliasdomain')
 ```
 
-Alias domains (`type = 'aliasdomain'`) are not taken over: Misiv has no such thing yet.
+An alias domain of ISPConfig (`type = 'aliasdomain'`) has `@a.example` to `@b.example`, and is
+taken over as an alias domain.
 
 ## PostgreSQL and SQLite
 

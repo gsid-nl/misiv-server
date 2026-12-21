@@ -338,18 +338,23 @@ func (s *Store) look(ctx context.Context, a address.Address, ask bool) (found, e
 	var forwards bool
 	var f found
 	var catchAll sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0), COALESCE(c.no_receiving OR c.directory_gone_at IS NOT NULL, 0),
+	var aliasOf string
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, COALESCE((SELECT t.name FROM domains t WHERE t.id = d.alias_of_domain_id), ''), a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0), COALESCE(c.no_receiving OR c.directory_gone_at IS NOT NULL, 0),
 		EXISTS (SELECT 1 FROM spam_policies p WHERE p.domain_id = d.id OR p.account_id = c.id)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
 		LEFT JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? ORDER BY a.local_part = ? DESC LIMIT 1`, a.Local, base, a.Domain, a.Local).
-		Scan(&domain, &catchAll, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away, &f.sieve, &f.closed, &f.policy)
+		Scan(&domain, &catchAll, &aliasOf, &local, &f.keep, &forwards, &f.account, &f.used, &f.quota, &f.filters, &f.away, &f.sieve, &f.closed, &f.policy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return found{}, ErrNoDomain
 	}
 	if err != nil {
 		return found{}, err
+	}
+	if !local.Valid && aliasOf != "" && !catchAll.Valid {
+		// The domain is an alias of another one, and the address is not one of its own.
+		return s.look(ctx, address.Address{Local: a.Local, Domain: aliasOf}, ask)
 	}
 	if !local.Valid {
 		// A bounce of a message that was forwarded goes to who sent it. When its address is not

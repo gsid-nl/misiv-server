@@ -37,7 +37,8 @@ Every change is in the log, with the name of the key.
 | `400` `invalid` | something in the request is not right |
 | `401` `unauthorized` | no key, or not one of this server |
 | `404` `not_found` | there is no such domain, account, address or key, or the message is not in the queue |
-| `409` `exists`, `in_use`, `alias` | the name is taken; the domain still has addresses; the address is an alias and not the account |
+| `409` `exists`, `in_use`, `alias` | the name is taken; the domain still has addresses, or alias domains; the address is an alias and not the account |
+| `409` `alias_domain` | the domain cannot be an alias of that one: it is itself, an alias itself, or the domain has alias domains |
 | `409` `cannot_send` | the server has no LessorMQ, so it does not send |
 | `409` `directory` | it comes from the database of a control panel (`MISIV_DIRECTORY_URL`, [directory.md](directory.md)): change it there |
 | `413` `too_large` | the request has more than 1 MB |
@@ -62,15 +63,15 @@ not `null`, and `?after=` with that value gives the ones that follow.
 | | |
 |---|---|
 | `GET /v1/domains` | all of them, in the order of their names |
-| `POST /v1/domains` | `{"name": "example.com"}`: receive mail for a domain, and make its DKIM keys |
+| `POST /v1/domains` | `{"name": "example.com"}`: receive mail for a domain, and make its DKIM keys; with `"aliasOf": "example.org"` as an alias domain |
 | `GET /v1/domains/example.com` | one |
-| `PATCH /v1/domains/example.com` | `{"catchAll": "ada@example.com"}`: who gets mail for addresses that do not exist |
+| `PATCH /v1/domains/example.com` | `{"catchAll": "ada@example.com"}`: who gets mail for addresses that do not exist; `{"aliasOf": "example.org"}` or `null`: an alias domain or not |
 | `DELETE /v1/domains/example.com` | stop; its accounts and forwards have to be removed first |
 | `GET /v1/domains/example.com/dns` | the DNS records it needs |
 
 ```json
 {"name": "example.com", "createdAt": "2026-12-16T12:00:00Z", "accounts": 1, "addresses": 3, "usedBytes": 52428800, "catchAll": null,
- "fromDirectory": false}
+ "fromDirectory": false, "aliasOf": null}
 ```
 
 `fromDirectory` tells that the domain comes from the database of a control panel ([directory.md](directory.md)).
@@ -83,6 +84,11 @@ as a new domain has it, such mail is refused, and that is better for most: spamm
 and somebody who makes a mistake in an address hears it at once. What is caught goes to the mailbox of
 the account and nowhere else, also when the account forwards its own mail, because other servers
 would blame this one for the spam. The account can send as any of those addresses too, to answer.
+
+`aliasOf` makes the domain another name for a domain: x@example.com is x@example.org then, to
+receive mail, to log in and to send as, unless example.com has x itself. Addresses that neither
+has go to the catch-all of example.com, or else to that of example.org. The domain it is an alias
+of is no alias itself, and is not removed while it has alias domains.
 
 The DNS records are ready for the API of a DNS server. A `value` is a name without a dot at the end,
 or the whole text of a TXT record, which can be longer than the 255 bytes that fit in one part of it.

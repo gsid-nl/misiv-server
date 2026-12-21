@@ -43,6 +43,14 @@ type Directory struct {
 	Domains  []string
 	Accounts []DirectoryAccount
 	Aliases  []DirectoryAlias
+	// AliasDomains come with the aliases (Has.Aliases): @a.example to @b.example.
+	AliasDomains []DirectoryAliasDomain
+}
+
+// DirectoryAliasDomain is a domain that is an alias of another one: every address in Domain is
+// that address in To, unless Domain has it itself.
+type DirectoryAliasDomain struct {
+	Domain, To string
 }
 
 // DirectoryHas tells which parts the directory has.
@@ -102,9 +110,17 @@ func (s *Store) SetDirectory(refresh func(context.Context, address.Address) bool
 }
 
 // Refresh asks the directory about an address again, if there is one, and tells whether that
-// changed something.
+// changed something. When the domain of the address is an alias of another one, it asks about the
+// address in that one as well: an account or a password can be new there.
 func (s *Store) Refresh(ctx context.Context, a address.Address) bool {
-	return s.refresh != nil && s.refresh(ctx, a)
+	if s.refresh == nil {
+		return false
+	}
+	changed := s.refresh(ctx, a)
+	if to, err := s.aliasOf(ctx, a.Domain); err == nil && to != "" {
+		changed = s.refresh(ctx, address.Address{Local: a.Local, Domain: to}) || changed
+	}
+	return changed
 }
 
 // AddressFromDirectory tells whether an address comes from the directory. One that does not exist
@@ -154,7 +170,7 @@ func (s *Store) ApplyDirectory(ctx context.Context, d Directory, full, force boo
 		}
 	}
 	a := applier{store: s, has: d.Has, want: want, have: have, result: &r, added: map[address.Address]uint64{}}
-	for _, step := range []func(context.Context) error{a.domains, a.accounts, a.aliases, a.catchAlls} {
+	for _, step := range []func(context.Context) error{a.domains, a.accounts, a.aliases, a.catchAlls, a.aliasDomains} {
 		if err := step(ctx); err != nil {
 			return r, err
 		}
@@ -175,10 +191,13 @@ type want struct {
 	// their domain.
 	aliases   map[address.Address][]address.Address
 	catchAlls map[string][]address.Address
+	// aliasDomains are the domains that are an alias of another one, by their name.
+	aliasDomains map[string]string
 }
 
 func wanted(d Directory, r *DirectoryResult) want {
-	w := want{domains: map[string]bool{}, accounts: map[address.Address]*DirectoryAccount{}, aliases: map[address.Address][]address.Address{}, catchAlls: map[string][]address.Address{}}
+	w := want{domains: map[string]bool{}, accounts: map[address.Address]*DirectoryAccount{}, aliases: map[address.Address][]address.Address{}, catchAlls: map[string][]address.Address{},
+		aliasDomains: map[string]string{}}
 	for _, name := range d.Domains {
 		w.domains[name] = true
 	}
@@ -222,6 +241,21 @@ func wanted(d Directory, r *DirectoryResult) want {
 		default:
 			w.aliases[alias.Address] = add(w.aliases[alias.Address], alias.To...)
 		}
+	}
+	twice := map[string]bool{}
+	for _, ad := range d.AliasDomains {
+		switch {
+		case !known(ad.Domain):
+			r.skip("alias domain %s: the directory does not have it", ad.Domain)
+		case w.aliasDomains[ad.Domain] != "" && w.aliasDomains[ad.Domain] != ad.To:
+			r.skip("alias domain %s: the directory has it as an alias of %s and of %s", ad.Domain, w.aliasDomains[ad.Domain], ad.To)
+			twice[ad.Domain] = true
+		default:
+			w.aliasDomains[ad.Domain] = ad.To
+		}
+	}
+	for name := range twice {
+		delete(w.aliasDomains, name)
 	}
 	for _, account := range w.accounts {
 		account.Forwards = slices.DeleteFunc(account.Forwards, func(to address.Address) bool {
@@ -274,6 +308,8 @@ type local struct {
 type localDomain struct {
 	fromDirectory bool
 	catchAll      uint64
+	// aliasOf is the name of the domain it is an alias of, or empty.
+	aliasOf string
 }
 
 type localAccount struct {
@@ -302,13 +338,13 @@ func (s *Store) loadLocal(ctx context.Context, only []address.Address, domains [
 	}
 	slices.Sort(domains)
 	domains = slices.Compact(domains)
-	query := "SELECT name, from_directory, COALESCE(catch_all_account_id, 0) FROM domains"
+	query := "SELECT d.name, d.from_directory, COALESCE(d.catch_all_account_id, 0), COALESCE(t.name, '') FROM domains d LEFT JOIN domains t ON t.id = d.alias_of_domain_id"
 	var args []any
 	if only != nil {
 		if len(domains) == 0 {
 			return l, nil
 		}
-		query += " WHERE name IN (" + marks(len(domains), "?") + ")"
+		query += " WHERE d.name IN (" + marks(len(domains), "?") + ")"
 		args = values(domains)
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -318,7 +354,7 @@ func (s *Store) loadLocal(ctx context.Context, only []address.Address, domains [
 	if err := scanAll(rows, func() error {
 		var name string
 		var d localDomain
-		err := rows.Scan(&name, &d.fromDirectory, &d.catchAll)
+		err := rows.Scan(&name, &d.fromDirectory, &d.catchAll, &d.aliasOf)
 		l.domains[name] = &d
 		return err
 	}); err != nil {
@@ -766,6 +802,37 @@ func (a *applier) catchAlls(ctx context.Context) error {
 			return err
 		}
 		a.result.Changed++
+	}
+	return nil
+}
+
+// aliasDomains makes the domains of the directory an alias of the domain that the directory has
+// for them, or of none. First those that are no alias any more: one can be the domain of another.
+func (a *applier) aliasDomains(ctx context.Context) error {
+	if !a.has.Aliases {
+		return nil
+	}
+	for _, first := range []bool{true, false} {
+		for _, name := range a.want.domainList() {
+			d := a.have.domains[name]
+			if d == nil || !d.fromDirectory {
+				continue
+			}
+			to := a.want.aliasDomains[name]
+			if to == d.aliasOf || first != (to == "") {
+				continue
+			}
+			err := a.store.SetAliasDomain(ctx, name, to)
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrAliasDomain) {
+				a.result.skip("alias domain %s: %v", name, err)
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			d.aliasOf = to
+			a.result.Changed++
+		}
 	}
 	return nil
 }

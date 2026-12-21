@@ -89,13 +89,19 @@ func TestImportAccounts(t *testing.T) {
 		"ada@example.com     ada@example.com,ada@elsewhere.example\n"+
 		"bob@example.org     bob@elsewhere.example\n"+
 		"@example.com        ada@example.com\n"+
-		"@example.org        ada@example.com bob@example.org\n")
+		"@example.org        ada@example.com bob@example.org\n"+
+		"@example.net        @example.com\n"+
+		"@unknown.example    @example.com\n")
+	if err := s.AddDomain(ctx, "example.net"); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
-	if err := importAliases(ctx, s, aliases, &out); err != nil || out.String() != "@example.org: skipped: the mail of unknown addresses goes to one account here\n1 aliases and 4 forwards added, 1 lines skipped\n" {
+	if err := importAliases(ctx, s, aliases, &out); err != nil || out.String() != "@example.org: skipped: the mail of unknown addresses goes to one account here\n"+
+		"@unknown.example: skipped: domain unknown.example: not found\n1 aliases and 4 forwards added, 1 alias domains set, 2 lines skipped\n" {
 		t.Errorf("%v: %s", err, out.String())
 	}
 	out.Reset()
-	if err := importAliases(ctx, s, aliases, &out); err != nil || !strings.Contains(out.String(), "0 aliases and 0 forwards added") {
+	if err := importAliases(ctx, s, aliases, &out); err != nil || !strings.Contains(out.String(), "0 aliases and 0 forwards added, 2 lines skipped") {
 		t.Errorf("again: %v: %s", err, out.String())
 	}
 	ada, err = s.Account(ctx, address.Address{Local: "ada", Domain: "example.com"})

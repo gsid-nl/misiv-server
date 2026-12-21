@@ -231,7 +231,23 @@ func (s *Store) Login(ctx context.Context, local, domain string) (Credentials, e
 	return c, err
 }
 
+// login is Login, also with the address in the domain that this one is an alias of.
 func (s *Store) login(ctx context.Context, local, domain string) (Credentials, error) {
+	c, err := s.loginAs(ctx, local, domain)
+	if !errors.Is(err, ErrNotFound) {
+		return c, err
+	}
+	to, aliasErr := s.aliasOf(ctx, domain)
+	if aliasErr != nil {
+		return c, aliasErr
+	}
+	if to == "" {
+		return c, err
+	}
+	return s.loginAs(ctx, local, to)
+}
+
+func (s *Store) loginAs(ctx context.Context, local, domain string) (Credentials, error) {
 	var c Credentials
 	var hash sql.NullString
 	err := s.db.QueryRowContext(ctx, `SELECT c.id, IF(c.is_suspended OR c.directory_gone_at IS NOT NULL, NULL, c.password_hash), c.no_sending, c.no_reading

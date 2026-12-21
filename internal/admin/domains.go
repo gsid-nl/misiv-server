@@ -25,10 +25,12 @@ type domain struct {
 	CatchAll *string `json:"catchAll"`
 	// FromDirectory: it comes from the directory (MISIV_DIRECTORY_URL).
 	FromDirectory bool `json:"fromDirectory"`
+	// AliasOf is the domain it is an alias of: x@ this one is x@ that one, unless this one has x.
+	AliasOf *string `json:"aliasOf"`
 }
 
 func domainFrom(d store.Domain) domain {
-	return domain{d.Name, d.CreatedAt, d.Accounts, d.Addresses, d.Used, optional(d.CatchAll), d.FromDirectory}
+	return domain{d.Name, d.CreatedAt, d.Accounts, d.Addresses, d.Used, optional(d.CatchAll), d.FromDirectory, optional(d.AliasOf)}
 }
 
 // fromDirectory tells whether a domain comes from the directory, and so is not changed here.
@@ -78,7 +80,7 @@ func AddDomain(ctx context.Context, s *store.Store, name string) error {
 }
 
 func (h *handler) addDomain(r *http.Request) (answer, error) {
-	var in struct{ Name string }
+	var in struct{ Name, AliasOf string }
 	if err := read(r, &in); err != nil {
 		return answer{}, err
 	}
@@ -89,8 +91,25 @@ func (h *handler) addDomain(r *http.Request) (answer, error) {
 	if h.Directory != nil && h.Directory.Domains {
 		return answer{}, fromDirectory("the list of domains")
 	}
+	var to string
+	if in.AliasOf != "" {
+		if to, err = parseDomain(in.AliasOf); err != nil {
+			return answer{}, err
+		}
+		// Before the domain is there, so that a wrong one does not leave it behind.
+		if d, err := h.Store.Domain(r.Context(), to); err != nil {
+			return answer{}, err
+		} else if d.AliasOf != "" || to == name {
+			return answer{}, fmt.Errorf("domain %s: %w: %s is an alias itself", name, store.ErrAliasDomain, to)
+		}
+	}
 	if err := AddDomain(r.Context(), h.Store, name); err != nil {
 		return answer{}, err
+	}
+	if to != "" {
+		if err := h.Store.SetAliasDomain(r.Context(), name, to); err != nil {
+			return answer{}, err
+		}
 	}
 	return h.domain(r.Context(), name, http.StatusCreated)
 }
@@ -113,13 +132,28 @@ func (h *handler) changeDomain(r *http.Request) (answer, error) {
 	if err != nil {
 		return answer{}, err
 	}
-	var in struct{ CatchAll maybe[string] }
+	var in struct{ CatchAll, AliasOf maybe[string] }
 	if err := read(r, &in); err != nil {
 		return answer{}, err
 	}
-	if in.CatchAll.set && h.Directory != nil && h.Directory.Aliases {
+	if (in.CatchAll.set || in.AliasOf.set) && h.Directory != nil && h.Directory.Aliases {
 		if from, err := h.domainFromDirectory(r.Context(), name); err != nil || from {
-			return answer{}, errors.Join(err, fromDirectory("the catch-all of "+name))
+			what := "the catch-all of " + name
+			if !in.CatchAll.set {
+				what = "what " + name + " is an alias of"
+			}
+			return answer{}, errors.Join(err, fromDirectory(what))
+		}
+	}
+	if in.AliasOf.set {
+		to := ""
+		if in.AliasOf.value != nil {
+			if to, err = parseDomain(*in.AliasOf.value); err != nil {
+				return answer{}, err
+			}
+		}
+		if err := h.Store.SetAliasDomain(r.Context(), name, to); err != nil {
+			return answer{}, err
 		}
 	}
 	if in.CatchAll.set {

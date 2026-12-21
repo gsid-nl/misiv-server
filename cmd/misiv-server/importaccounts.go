@@ -182,14 +182,36 @@ func size(text string, unit int64) (int64, error) {
 // ADDRESS TARGET, TARGET... An address that goes to one account and is none itself becomes an
 // alias of that account; an account that goes elsewhere as well forwards, and keeps its mail when
 // it is one of the targets itself; any other address forwards to its targets. @DOMAIN ADDRESS is
-// the account that gets the mail of addresses the domain does not have. Run again, it adds what
-// is new; it never takes anything away.
+// the account that gets the mail of addresses the domain does not have, and @DOMAIN @OTHER makes
+// DOMAIN an alias of OTHER. Run again, it adds what is new; it never takes anything away.
 func importAliases(ctx context.Context, s *store.Store, file string, out io.Writer) error {
-	aliases, forwards, skipped := 0, 0, 0
+	aliases, forwards, skipped, aliasDomains := 0, 0, 0, 0
 	err := lines(file, func(line string) error {
 		pattern, rest, ok := strings.Cut(strings.Join(strings.Fields(line), " "), " ")
 		if !ok {
 			return errors.New("not ADDRESS TARGET")
+		}
+		if domain, ok := strings.CutPrefix(pattern, "@"); ok && strings.HasPrefix(rest, "@") {
+			name, err := address.Domain(domain)
+			if err != nil {
+				return err
+			}
+			to, err := address.Domain(rest[1:])
+			if err != nil {
+				return fmt.Errorf("target %q: %w", rest, err)
+			}
+			if d, err := s.Domain(ctx, name); err == nil && d.AliasOf == to {
+				return nil // from an import before
+			}
+			if err := s.SetAliasDomain(ctx, name, to); errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrAliasDomain) {
+				fmt.Fprintf(out, "%s: skipped: %v\n", pattern, err)
+				skipped++
+				return nil
+			} else if err != nil {
+				return err
+			}
+			aliasDomains++
+			return nil
 		}
 		var targets []address.Address
 		for _, text := range strings.FieldsFunc(rest, func(r rune) bool { return r == ',' || r == ' ' }) {
@@ -272,6 +294,9 @@ func importAliases(ctx context.Context, s *store.Store, file string, out io.Writ
 		return nil
 	})
 	fmt.Fprintf(out, "%d aliases and %d forwards added", aliases, forwards)
+	if aliasDomains > 0 {
+		fmt.Fprintf(out, ", %d alias domains set", aliasDomains)
+	}
 	if skipped > 0 {
 		fmt.Fprintf(out, ", %d lines skipped", skipped)
 	}

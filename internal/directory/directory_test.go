@@ -116,13 +116,13 @@ func testDirectory(t *testing.T, p panel) {
 		`CREATE TABLE {p}mail_user (email VARCHAR(255) NOT NULL, password VARCHAR(255) NOT NULL, name VARCHAR(255) NULL, quota_mb INTEGER NOT NULL,
 			active BOOLEAN NOT NULL, disable_imap BOOLEAN NOT NULL, disable_smtp BOOLEAN NOT NULL, forward_to TEXT NULL, forward_keep_copy BOOLEAN NOT NULL)`,
 		"CREATE TABLE {p}mail_alias (source VARCHAR(255) NOT NULL, destination TEXT NOT NULL, active BOOLEAN NOT NULL)",
-		"INSERT INTO {p}mail_domain VALUES ('example.org', TRUE), ('old.example', FALSE)",
+		"INSERT INTO {p}mail_domain VALUES ('example.org', TRUE), ('old.example', FALSE), ('alias.example', TRUE)",
 		`INSERT INTO {p}mail_user VALUES ('ada@example.org', '`+secret+`', 'Ada', 10, TRUE, FALSE, FALSE, NULL, TRUE),
 			('Bob@Example.org', '`+secret+`', NULL, 0, FALSE, TRUE, FALSE, 'x@elsewhere.example, y@elsewhere.example', FALSE),
 			('carl@old.example', '`+secret+`', NULL, 0, TRUE, FALSE, FALSE, NULL, TRUE)`,
 		`INSERT INTO {p}mail_alias VALUES ('info@example.org', 'ada@example.org', TRUE), ('@example.org', 'ada@example.org', TRUE),
 			('team@example.org', 'ada@example.org
-bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE)`,
+bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE), ('@alias.example', ' @example.org', TRUE)`,
 	)
 	c := config.Directory{
 		URL: p.url, Interval: time.Minute,
@@ -173,6 +173,14 @@ bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE)`,
 	if _, err := s.Account(ctx, parse("old@example.org")); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("old: %v", err)
 	}
+	if domain, err := s.Domain(ctx, "alias.example"); err != nil || domain.AliasOf != "example.org" {
+		t.Errorf("alias domain: %+v, %v", domain, err)
+	}
+	for _, to := range []string{"info@alias.example", "someone@alias.example"} {
+		if route, err := s.Route(ctx, parse(to), 10, false); err != nil || !slices.Equal(route.Accounts, []uint64{ada.ID}) {
+			t.Errorf("%s: %+v, %v", to, route, err)
+		}
+	}
 	if r, err := d.Sync(ctx, false); err != nil || r.Any() {
 		t.Errorf("again: %+v, %v", r, err)
 	}
@@ -194,6 +202,22 @@ bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE)`,
 	}
 	if c, err := s.Login(ctx, "dave", "example.org"); err != nil || c.PasswordHash == "" || mustVerify(t, c.PasswordHash, "secret") {
 		t.Errorf("the old password still works: %+v, %v", c, err)
+	}
+	// A new account gets its mail at once also in the alias domain, and logs in with it.
+	p.exec(t, "INSERT INTO {p}mail_user VALUES ('eve@example.org', '"+secret+"', NULL, 0, TRUE, FALSE, FALSE, NULL, TRUE)")
+	if route, err := s.Route(ctx, parse("eve@alias.example"), 10, false); err != nil || len(route.Accounts) != 1 || route.Accounts[0] == ada.ID {
+		t.Errorf("eve: %+v, %v", route, err)
+	}
+	if _, err := logins.Login(ctx, from, "eve@alias.example", "secret"); err != nil {
+		t.Errorf("eve in the alias domain: %v", err)
+	}
+	// The panel stops it being an alias.
+	p.exec(t, "UPDATE {p}mail_alias SET active = FALSE WHERE source = '@alias.example'")
+	if r, err := d.Sync(ctx, false); err != nil || r.Changed != 1 {
+		t.Errorf("no alias any more: %+v, %v", r, err)
+	}
+	if _, err := s.Route(ctx, parse("info@alias.example"), 10, false); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("info@alias.example after: %v", err)
 	}
 	if d.Refresh(ctx, parse("nobody@example.org")) {
 		t.Error("nobody changed something")

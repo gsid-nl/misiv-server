@@ -35,6 +35,9 @@ type Domain struct {
 	CatchAll string
 	// FromDirectory: it comes from the directory (MISIV_DIRECTORY_URL), which says what it has.
 	FromDirectory bool
+	// AliasOf is the domain it is an alias of, or empty: x@ this domain is x@ that one, unless
+	// this one has x itself.
+	AliasOf string
 }
 
 // Domains gives at most limit domains that come after a name, in the order of their names.
@@ -63,17 +66,17 @@ func (s *Store) HasDomain(ctx context.Context, name string) (has bool, err error
 func (s *Store) domains(ctx context.Context, where string, args ...any) ([]Domain, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(IF(a.is_primary, c.used_bytes, 0)), 0),
 			COALESCE((SELECT CONCAT(p.local_part, '@', n.name) FROM addresses p JOIN domains n ON n.id = p.domain_id WHERE p.account_id = d.catch_all_account_id AND p.is_primary LIMIT 1), ''),
-			d.from_directory
-		FROM (SELECT id, name, created_at, catch_all_account_id, from_directory FROM domains WHERE `+where+`) d
+			d.from_directory, COALESCE((SELECT t.name FROM domains t WHERE t.id = d.alias_of_domain_id), '')
+		FROM (SELECT id, name, created_at, catch_all_account_id, from_directory, alias_of_domain_id FROM domains WHERE `+where+`) d
 		LEFT JOIN addresses a ON a.domain_id = d.id LEFT JOIN accounts c ON c.id = a.account_id
-		GROUP BY d.id, d.name, d.created_at, d.catch_all_account_id, d.from_directory ORDER BY d.name`, args...)
+		GROUP BY d.id, d.name, d.created_at, d.catch_all_account_id, d.from_directory, d.alias_of_domain_id ORDER BY d.name`, args...)
 	if err != nil {
 		return nil, err
 	}
 	var list []Domain
 	err = scanAll(rows, func() error {
 		var d Domain
-		err := rows.Scan(&d.Name, &d.CreatedAt, &d.Accounts, &d.Addresses, &d.Used, &d.CatchAll, &d.FromDirectory)
+		err := rows.Scan(&d.Name, &d.CreatedAt, &d.Accounts, &d.Addresses, &d.Used, &d.CatchAll, &d.FromDirectory, &d.AliasOf)
 		list = append(list, d)
 		return err
 	})
@@ -99,8 +102,70 @@ func (s *Store) SetCatchAll(ctx context.Context, domain string, account uint64) 
 	})
 }
 
+// ErrAliasDomain: a domain cannot be an alias of that one. Of itself, of one that is an alias, or
+// while other domains are an alias of it: an alias goes to a domain with addresses.
+var ErrAliasDomain = errors.New("cannot be an alias of it")
+
+// SetAliasDomain makes a domain an alias of another one, or of none when to is empty. It returns
+// ErrNotFound when one of them is not a domain here, and ErrAliasDomain when that cannot be.
+func (s *Store) SetAliasDomain(ctx context.Context, name, to string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		// In the order of their names, so that two of these at once wait for each other.
+		names := []string{name}
+		if to != "" {
+			names = append(names, to)
+		}
+		slices.Sort(names)
+		rows, err := tx.QueryContext(ctx, "SELECT id, name, COALESCE(alias_of_domain_id, 0) FROM domains WHERE name IN ("+marks(len(names), "?")+") ORDER BY name FOR UPDATE", values(names)...)
+		if err != nil {
+			return err
+		}
+		ids, aliasOf := map[string]uint64{}, map[string]uint64{}
+		if err := scanAll(rows, func() error {
+			var id, of uint64
+			var n string
+			err := rows.Scan(&id, &n, &of)
+			ids[n], aliasOf[n] = id, of
+			return err
+		}); err != nil {
+			return err
+		}
+		for _, n := range names {
+			if ids[n] == 0 {
+				return fmt.Errorf("domain %s: %w", n, ErrNotFound)
+			}
+		}
+		target := sql.NullInt64{}
+		if to != "" {
+			if to == name || aliasOf[to] != 0 {
+				return fmt.Errorf("domain %s: %w: %s is an alias itself", name, ErrAliasDomain, to)
+			}
+			var aliases int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM domains WHERE alias_of_domain_id = ?", ids[name]).Scan(&aliases); err != nil {
+				return err
+			}
+			if aliases > 0 {
+				return fmt.Errorf("domain %s: %w: %d domains are an alias of %s", name, ErrAliasDomain, aliases, name)
+			}
+			target = sql.NullInt64{Int64: int64(ids[to]), Valid: true}
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE domains SET alias_of_domain_id = ? WHERE id = ?", target, ids[name])
+		return err
+	})
+}
+
+// aliasOf gives the domain that a domain is an alias of, or empty.
+func (s *Store) aliasOf(ctx context.Context, domain string) (string, error) {
+	var to string
+	err := s.db.QueryRowContext(ctx, "SELECT t.name FROM domains d JOIN domains t ON t.id = d.alias_of_domain_id WHERE d.name = ?", domain).Scan(&to)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return to, err
+}
+
 // RemoveDomain removes a domain that has no addresses any more, with its DKIM keys. It returns
-// ErrInUse when it has.
+// ErrInUse when it has, or when other domains are an alias of it.
 func (s *Store) RemoveDomain(ctx context.Context, name string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		// The lock keeps new addresses out.
@@ -114,6 +179,13 @@ func (s *Store) RemoveDomain(ctx context.Context, name string) error {
 		}
 		if addresses > 0 {
 			return fmt.Errorf("domain %s: %w by %d of its addresses", name, ErrInUse, addresses)
+		}
+		var aliases int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM domains WHERE alias_of_domain_id = ?", id).Scan(&aliases); err != nil {
+			return err
+		}
+		if aliases > 0 {
+			return fmt.Errorf("domain %s: %w by %d domains that are an alias of it", name, ErrInUse, aliases)
 		}
 		_, err := tx.ExecContext(ctx, "DELETE FROM domains WHERE id = ?", id)
 		return err

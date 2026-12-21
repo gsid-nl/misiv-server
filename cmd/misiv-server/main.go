@@ -8,6 +8,7 @@
 //	misiv-server [--config FILE] domain:add DOMAIN          receive mail for a domain
 //	misiv-server [--config FILE] domain:dns DOMAIN          show the DNS records of a domain
 //	misiv-server [--config FILE] domain:catch-all DOMAIN ADDRESS|none  who gets mail for addresses that do not exist
+//	misiv-server [--config FILE] domain:alias DOMAIN OTHER|none  make a domain an alias of another one
 //	misiv-server [--config FILE] domain:remove DOMAIN       stop doing that; it has no addresses any more
 //	misiv-server [--config FILE] account:add ADDRESS [NAME] make an account; asks for the password
 //	misiv-server [--config FILE] account:password ADDRESS   give an account another password; asks for it
@@ -82,6 +83,8 @@ const usage = `misiv-server [--config FILE] COMMAND
   domain:dns DOMAIN         show the DNS records the domain needs
   domain:catch-all DOMAIN ADDRESS|none  give mail for addresses that do not exist to the account of ADDRESS,
                             or refuse it (none, the default)
+  domain:alias DOMAIN OTHER|none  make DOMAIN an alias of the domain OTHER: x@DOMAIN is x@OTHER, to receive
+                            mail, to log in and to send as, unless DOMAIN has x itself. none: no alias (the default)
   domain:remove DOMAIN      stop receiving mail for a domain; its addresses have to be gone
   account:add ADDRESS [NAME]  make an account; asks for its password
   account:password ADDRESS    give the account another password; asks for it
@@ -170,7 +173,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	// The number of arguments each command takes.
 	count, known := map[string][2]int{
 		"serve": {0, 0}, "migrate": {0, 0}, "version": {0, 0}, "help": {0, 0},
-		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:catch-all": {2, 2}, "domain:remove": {1, 1},
+		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:catch-all": {2, 2}, "domain:alias": {2, 2}, "domain:remove": {1, 1},
 		"account:add": {1, 2}, "account:password": {1, 1}, "account:remove": {1, 1}, "account:send-as": {2, 2}, "account:limit": {2, 2}, "address:add": {2, 2}, "address:remove": {1, 1},
 		"key:add": {1, 1}, "key:remove": {1, 1}, "key:list": {0, 0},
 		"openpgp:add": {1, 1}, "openpgp:remove": {1, 1},
@@ -224,6 +227,18 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			to = ""
 		}
 		return admin.SetCatchAll(ctx, s.Store, domain, to)
+	case "domain:alias":
+		domain, err := address.Domain(args[0])
+		if err != nil {
+			return err
+		}
+		to := ""
+		if args[1] != "none" {
+			if to, err = address.Domain(args[1]); err != nil {
+				return err
+			}
+		}
+		return s.Store.SetAliasDomain(ctx, domain, to)
 	case "domain:remove":
 		domain, err := address.Domain(args[0])
 		if err != nil {

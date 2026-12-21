@@ -295,6 +295,13 @@ gets much spam, so it stays in the mailbox of that account and is never forwarde
 go run ./cmd/misiv-server domain:catch-all example.com ada@example.com
 ```
 
+An alias domain is another name for a domain: x@example.net is x@example.com then, to receive mail,
+to log in and to send as, unless example.net has x itself:
+
+```sh
+go run ./cmd/misiv-server domain:alias example.net example.com
+```
+
 An account sends as its own addresses. A login of a program that sends for others, such as the
 websites of a hosting company, can send as every address of the domains it is given, or of every
 domain (`*`), with a limit of its own per hour. What it sends as others to a mailbox here, the spam

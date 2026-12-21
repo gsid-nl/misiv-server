@@ -161,6 +161,7 @@ func problemOf(err error) *problem {
 		{store.ErrNotFound, http.StatusNotFound, "not_found"},
 		{store.ErrExists, http.StatusConflict, "exists"},
 		{store.ErrInUse, http.StatusConflict, "in_use"},
+		{store.ErrAliasDomain, http.StatusConflict, "alias_domain"},
 		{store.ErrLoop, http.StatusBadRequest, "invalid"},
 		{store.ErrInvalid, http.StatusBadRequest, "invalid"},
 	} {
