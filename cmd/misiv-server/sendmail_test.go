@@ -66,9 +66,12 @@ func TestSendmail(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	out := outbox.New(outbox.Options{Hostname: "mail.example.com", Store: s, Queue: queue, Spooler: spooler, Log: log})
 	defer out.Close()
-	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), s, out, log); err != nil {
+	through, err := queueworker.NewThrough(filepath.Join(dir, "queue"), s, out, log)
+	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { through.Dir.Close() })
 
 	socket := filepath.Join(dir, "sendmail.sock")
 	mail := func(in string, args ...string) (code int, answer string) {

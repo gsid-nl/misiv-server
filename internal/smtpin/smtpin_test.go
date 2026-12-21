@@ -103,6 +103,8 @@ func newFixture(t *testing.T, change func(*Options)) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { folder.Close() })
 	f.folder = &brokenFolder{Putter: queueworker.Through{Worker: queueworker.New(queueworker.Options{Dir: folder, Store: f.store, Outbox: o.Outbox, Log: log})}}
 	o.Folder = f.folder
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

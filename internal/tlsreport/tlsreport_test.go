@@ -202,9 +202,12 @@ func TestReporter(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	box := outbox.New(outbox.Options{Hostname: "mx.mail.example.com", Store: s, Queue: waiting{}, Spooler: spooler, Log: log})
 	defer box.Close()
-	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), s, box, log); err != nil {
+	through, err := queueworker.NewThrough(filepath.Join(dir, "queue"), s, box, log)
+	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { through.Dir.Close() })
 
 	type post struct {
 		kind    string

@@ -32,9 +32,12 @@ func newSender(t *testing.T) *fixture {
 		Hostname: "mail.example.com", Store: f.store, Queue: noQueue{}, Spooler: f.spooler, Log: slog.New(slog.NewTextHandler(t.Output(), nil)), RecipientsPerHour: 50,
 	})
 	t.Cleanup(f.handler.Outbox.Close)
-	if _, err := queueworker.NewThrough(filepath.Join(t.TempDir(), "queue"), f.store, f.handler.Outbox, f.handler.Log); err != nil {
+	through, err := queueworker.NewThrough(filepath.Join(t.TempDir(), "queue"), f.store, f.handler.Outbox, f.handler.Log)
+	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { through.Dir.Close() })
 	return f
 }
 
@@ -243,6 +246,8 @@ func TestWaitingSubmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { folder.Close() })
 	f.handler.Folder = folder
 	bob := address.Address{Local: "bob", Domain: "example.org"}
 	for id, account := range map[uint64]uint64{42: 1, 43: 2} {

@@ -46,9 +46,12 @@ func TestSieveActions(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(t.Output(), nil))
 	out := outbox.New(outbox.Options{Hostname: "mail.example.com", Store: s, Queue: noQueue{}, Spooler: spooler, Log: log})
 	defer out.Close()
-	if _, err := queueworker.NewThrough(filepath.Join(t.TempDir(), "queue"), s, out, log); err != nil {
+	through, err := queueworker.NewThrough(filepath.Join(t.TempDir(), "queue"), s, out, log)
+	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { through.Dir.Close() })
 	ada, _ := address.Parse("ada@example.com")
 	account, err := s.AddAccount(ctx, store.NewAccount{Address: ada, Name: "Ada"})
 	if err != nil {

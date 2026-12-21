@@ -319,9 +319,12 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.options.Outbox = outbox.New(outbox.Options{Hostname: "mx.example.com", Store: f.Store, Queue: f.queue, Spooler: f.spooler, Log: f.options.Log})
 	t.Cleanup(f.options.Outbox.Close)
-	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), f.Store, f.options.Outbox, f.options.Log); err != nil {
+	through, err := queueworker.NewThrough(filepath.Join(dir, "queue"), f.Store, f.options.Outbox, f.options.Log)
+	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { through.Dir.Close() })
 	return f
 }
 

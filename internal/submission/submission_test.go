@@ -112,9 +112,12 @@ func newFixtureWith(t *testing.T, change func(*outbox.Options), checkEvery time.
 		change(&options)
 	}
 	f.outbox = outbox.New(options)
-	if _, err := queueworker.NewThrough(filepath.Join(dir, "queue"), f.store, f.outbox, log); err != nil {
+	through, err := queueworker.NewThrough(filepath.Join(dir, "queue"), f.store, f.outbox, log)
+	if err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { through.Dir.Close() })
 	o := Options{
 		Hostname: "mail.example.com", MaxMessageBytes: 1 << 20, TLS: config, Auth: auth.New(f.store, log), Outbox: f.outbox, Spooler: spooler, Log: log,
 		MaxConnections: 100, MaxConnectionsPerIP: 100, checkEvery: checkEvery,

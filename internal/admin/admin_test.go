@@ -59,6 +59,8 @@ func newFixtureWith(t *testing.T, has *store.DirectoryHas) *fixture {
 	if f.folder, err = queuedir.Open(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
+	// It can still be making its next log file when the test ends.
+	t.Cleanup(func() { f.folder.Close() })
 	server := httptest.NewServer(New(Options{
 		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Folder: f.folder, Directory: has,
 		Log: slog.New(slog.NewTextHandler(f.log, nil)),
