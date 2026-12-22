@@ -70,7 +70,7 @@ The services set `MISIV_ROLES` themselves in this way, and `misiv-queue` its own
 | Setting | Default | |
 |---|---|---|
 | `MISIV_HOSTNAME` | | the name of this server in the MX records; needed to receive mail |
-| `MISIV_DATABASE_URL` | | `mysql://user:password@host:3306/name`, or `?socket=/run/mysqld/mysqld.sock` |
+| `MISIV_DATABASE_URL` | | `mysql://user:password@host:3306/name`, or `?socket=/run/mysqld/mysqld.sock`: MariaDB or MySQL. PostgreSQL and SQLite only for `MISIV_DIRECTORY_URL` |
 | `MISIV_DATABASE_MAX_CONNECTIONS` | `100` | size of the connection pool; each message that comes in or is sent holds one until the database has it on its disk. The database must allow them all: MariaDB and MySQL allow 151 connections unless `max_connections` says otherwise |
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
 

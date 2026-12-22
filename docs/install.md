@@ -1,8 +1,10 @@
 # Installing Misiv server
 
 This sets up one machine with Debian 12 or 13, or Ubuntu 24.04, that receives and sends the mail of
-your domains. MariaDB keeps the mailboxes, and [LessorMQ](https://lessormq.dev) the queue for
-outgoing mail. Give all commands as root. [Configuring Misiv server](configuration.md) has all the
+your domains. MariaDB (10.11 or newer) keeps the mailboxes, or MySQL (8.4) if you have that, and
+[LessorMQ](https://lessormq.dev) the queue for outgoing mail. PostgreSQL and SQLite do not hold the
+mailboxes; the server only reads accounts from them, from the database of a control panel (see
+[Accounts from another database](directory.md)). Give all commands as root. [Configuring Misiv server](configuration.md) has all the
 settings, and [The logs](logs.md) tells how to find what the server did.
 
 You need:
