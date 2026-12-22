@@ -2,7 +2,8 @@
 
 This sets up one machine with Debian 12 or 13, or Ubuntu 24.04, that receives and sends the mail of
 your domains. MariaDB keeps the mailboxes, and [LessorMQ](https://lessormq.dev) the queue for
-outgoing mail. Give all commands as root.
+outgoing mail. Give all commands as root. [Configuring Misiv server](configuration.md) has all the
+settings, and [The logs](logs.md) tells how to find what the server did.
 
 You need:
 
@@ -80,7 +81,7 @@ The server gets a certificate for that name from [Let's Encrypt](https://letsenc
 it, by itself. With the line `MISIV_ACME=letsencrypt` in the file you agree to their terms. When there
 is a web server on port 443 already, see [below](#another-certificate).
 
-The other settings are explained there and in the [README](../README.md#settings).
+The other settings are in [Configuring Misiv server](configuration.md).
 
 ## 5. Start
 
@@ -96,6 +97,8 @@ says why:
 ```sh
 journalctl -u misiv-server -u misiv-queue -n 20
 ```
+
+[The logs](logs.md) tells what is in them, and how to search.
 
 Open these ports in the firewall: 25 for mail from other servers, 465 and 587 for mail programs that
 send, 993 and 143 for reading, 4190 for mail programs that change filters (ManageSieve), and 443 for
@@ -202,7 +205,8 @@ wrong password, so nobody is blocked for that.
 
 ## Good to know
 
-- **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -u misiv-queue -f`.
+- **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -u misiv-queue -f`. See
+  [The logs](logs.md) for how to search in them, and how long they stay.
 - **Monitoring:** `http://127.0.0.1:8090/healthz` (misiv-server) and `http://127.0.0.1:8093/healthz`
   (misiv-queue) answer 200 as long as the database and the disk work. Mail that waits in
   `/var/lib/misiv-server/queue` for more than a few seconds means that misiv-queue does not run.
@@ -217,6 +221,7 @@ wrong password, so nobody is blocked for that.
 - **DNS:** each message takes several lookups, so a resolver on the same machine, such as unbound,
   helps. Blocklists as those of Spamhaus only answer to a resolver of your own, and DANE needs one
   that checks DNSSEC.
+- **Settings:** after a change in `misiv-server.conf`, `systemctl restart misiv-server misiv-queue`.
 - **Upgrade:** install the new package. It restarts the server, which changes its tables first when
   it has to.
 - **Remove:** `apt purge misiv-server` leaves the mail, in `/var/lib/misiv-server` and the database.

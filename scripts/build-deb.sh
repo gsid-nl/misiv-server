@@ -28,7 +28,7 @@ install -m 0644 packaging/misiv-server.service packaging/misiv-queue.service "$r
 install -m 0644 packaging/misiv-server.conf "$root/usr/share/misiv-server/"
 install -m 0755 packaging/certbot-hook "$root/usr/share/misiv-server/"
 install -m 0644 packaging/crowdsec/*.yaml "$root/usr/share/misiv-server/crowdsec/"
-install -m 0644 docs/install.md docs/admin-api.md docs/openpgp.md docs/directory.md "$doc/"
+install -m 0644 docs/install.md docs/configuration.md docs/logs.md docs/admin-api.md docs/openpgp.md docs/directory.md "$doc/"
 
 # The licenses of everything in the program, which have to come along.
 {
