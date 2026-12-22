@@ -110,14 +110,15 @@ func New(s *store.Store, log *slog.Logger) *Authenticator {
 	return a
 }
 
-// Login checks a password. username is an address of the account.
-func (a *Authenticator) Login(ctx context.Context, from netip.Addr, username, pw string) (User, error) {
-	return a.login(ctx, from, username, pw, true)
+// Login checks a password. username is an address of the account, and protocol the role that
+// asks, such as imap: a wrong password is in the log with it.
+func (a *Authenticator) Login(ctx context.Context, protocol string, from netip.Addr, username, pw string) (User, error) {
+	return a.login(ctx, protocol, from, username, pw, true)
 }
 
 // login is Login. With ask, a wrong password makes it ask the directory whether the account has
 // another one now, and then try once more.
-func (a *Authenticator) login(ctx context.Context, from netip.Addr, username, pw string, ask bool) (User, error) {
+func (a *Authenticator) login(ctx context.Context, protocol string, from netip.Addr, username, pw string, ask bool) (User, error) {
 	short := a.key(username, pw)
 	if user, ok := a.justNow(short); ok {
 		return user, nil
@@ -176,7 +177,7 @@ func (a *Authenticator) login(ctx context.Context, from netip.Addr, username, pw
 				a.failed(network)
 				stats.Count(stats.LoginsFailed, user.Address.Domain)
 				// packaging/crowdsec reads this line.
-				a.log.Warn("login failed", "address", username, "ip", from.String())
+				a.log.Warn("login failed", "role", protocol, "address", username, "ip", from.String())
 				return verified{}, nil
 			}
 			return verified{ok: true, hash: a.upgrade(ctx, user.Account, username, hash, pw)}, nil
@@ -186,7 +187,7 @@ func (a *Authenticator) login(ctx context.Context, from netip.Addr, username, pw
 		}
 		v := result.(verified)
 		if v.again {
-			return a.login(ctx, from, username, pw, false)
+			return a.login(ctx, protocol, from, username, pw, false)
 		}
 		if ok = v.ok; v.hash != "" {
 			user.hash = v.hash

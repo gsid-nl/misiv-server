@@ -172,7 +172,7 @@ func (h *Handler) serveEvents(w http.ResponseWriter, r *http.Request, user auth.
 				waiting = false
 				// The password can be another one by now.
 				username, password, _ := r.BasicAuth()
-				if user, err := h.Auth.Login(r.Context(), remoteIP(r), username, password); errors.Is(err, auth.ErrWrong) || err == nil && !user.MayRead() {
+				if user, err := h.Auth.Login(r.Context(), "jmap", remoteIP(r), username, password); errors.Is(err, auth.ErrWrong) || err == nil && !user.MayRead() {
 					return
 				}
 			case <-pings:

@@ -136,7 +136,7 @@ func (s *session) Reset() { s.message = outbox.Message{} }
 func (s *session) Login(username, password string) error {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
-	user, err := s.Options.Auth.Login(ctx, s.conn.IP(), username, password)
+	user, err := s.Options.Auth.Login(ctx, "submission", s.conn.IP(), username, password)
 	switch {
 	case err == nil && !user.MaySend():
 		return errNoSending

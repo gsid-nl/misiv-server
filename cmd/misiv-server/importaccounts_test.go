@@ -62,7 +62,7 @@ func TestImportAccounts(t *testing.T) {
 	}
 	a := auth.New(s, slog.New(slog.DiscardHandler))
 	from := netip.MustParseAddr("192.0.2.1")
-	if _, err := a.Login(ctx, from, "bob@example.org", "Hello world!"); err != nil {
+	if _, err := a.Login(ctx, "imap", from, "bob@example.org", "Hello world!"); err != nil {
 		t.Errorf("bob: %v", err)
 	}
 	// Bob has an Argon2id hash now, ada changed hers on the old server.
@@ -72,10 +72,10 @@ func TestImportAccounts(t *testing.T) {
 	if err := importAccounts(ctx, s, users, &out); err != nil || out.String() != "0 accounts added, 1 changed, 1 kept the password they have here\n" {
 		t.Errorf("again: %v: %s", err, out.String())
 	}
-	if _, err := a.Login(ctx, from, "ada@example.com", "Hello world!"); err != nil {
+	if _, err := a.Login(ctx, "imap", from, "ada@example.com", "Hello world!"); err != nil {
 		t.Errorf("ada with the new password: %v", err)
 	}
-	if _, err := a.Login(ctx, from, "bob@example.org", "Hello world!"); err != nil {
+	if _, err := a.Login(ctx, "imap", from, "bob@example.org", "Hello world!"); err != nil {
 		t.Errorf("bob keeps his: %v", err)
 	}
 	writeFile(t, users, "ada@example.com:{SSHA}abc\n")

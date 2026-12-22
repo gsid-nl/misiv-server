@@ -128,10 +128,10 @@ mailbox here. `misiv-server queue:list` shows what still waits.
 journalctl -u misiv-server -o cat --since today | jq -rR 'fromjson? | select(.msg == "logged in") | [.time, .role, .address, .ip] | @tsv'
 ```
 
-The networks with the most wrong passwords:
+The networks with the most wrong passwords, and over which protocol:
 
 ```sh
-journalctl -u misiv-server -o cat --since today | jq -rR 'fromjson? | select(.msg == "login failed") | .ip' | sort | uniq -c | sort -rn | head
+journalctl -u misiv-server -o cat --since today | jq -rR 'fromjson? | select(.msg == "login failed") | [.ip, .role] | @tsv' | sort | uniq -c | sort -rn | head
 ```
 
 The server refuses a network for a while after twenty of them, and [CrowdSec](install.md#crowdsec)
@@ -172,7 +172,7 @@ Logins:
 |---|---|---|
 | `logged in` | somebody logged in, with `submission`, `imap`, `jmap` or `managesieve` | `address`, `ip`, `tls`. IMAP has what the mail program said of itself with `ID`, such as `name` and `version`; JMAP has `program`, its User-Agent |
 | `a mail program` | a program said what it is after the login (IMAP) | `address`, `ip`, and what it said |
-| `login failed` | a wrong password (level `WARN`, without `role`) | `address`, `ip` |
+| `login failed` | a wrong password (level `WARN`), with `role` the protocol | `address`, `ip` |
 | `connection refused: too many` | a network has too many connections open (level `WARN`) | `ip` |
 
 Mail that is sent (`submission`, `jmap`, `delivery`):

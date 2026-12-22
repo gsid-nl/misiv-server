@@ -21,9 +21,9 @@ refused() { line "$1" "$2" "recipient refused" "\"role\":\"smtp-in\",\"from\":\"
 nobody="550 5.1.1 This address does not exist"
 no_relay="550 5.7.1 This server does not receive mail for that domain"
 {
-  for i in {1..9}; do line 1 192.0.2.1 "login failed" "\"address\":\"ada@example.org\""; done
-  for i in {1..8}; do line 2 192.0.2.2 "login failed" "\"address\":\"ada@example.org\""; done
-  for i in {1..9}; do line 3 2001:db8::3 "login failed" "\"address\":\"user$i@example.org\""; done
+  for i in {1..9}; do line 1 192.0.2.1 "login failed" "\"role\":\"imap\",\"address\":\"ada@example.org\""; done
+  for i in {1..8}; do line 2 192.0.2.2 "login failed" "\"role\":\"submission\",\"address\":\"ada@example.org\""; done
+  for i in {1..9}; do line 3 2001:db8::3 "login failed" "\"role\":\"imap\",\"address\":\"user$i@example.org\""; done
   for i in {1..50}; do refused 4 192.0.2.4 old@example.org "$nobody"; done
   for i in {1..20}; do refused 5 192.0.2.5 "user$i@example.org" "$nobody"; done
   for i in {1..21}; do refused 6 192.0.2.6 "user$i@example.org" "$nobody"; done
@@ -31,7 +31,7 @@ no_relay="550 5.7.1 This server does not receive mail for that domain"
   for i in {1..40}; do refused 8 192.0.2.8 "user$i@example.org" "452 4.2.2 The mailbox is full"; done
   for i in {1..40}; do line 9 192.0.2.9 "message received" "\"to\":[\"user$i@example.org\"]"; done
   # One password every five minutes.
-  for i in {1..30}; do line $((10 + i * 5)) 192.0.2.10 "login failed" "\"address\":\"ada@example.org\""; done
+  for i in {1..30}; do line $((10 + i * 5)) 192.0.2.10 "login failed" "\"role\":\"imap\",\"address\":\"ada@example.org\""; done
 } >"$dir/mail.log"
 
 cat >"$dir/run" <<'RUN'

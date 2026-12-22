@@ -12,6 +12,9 @@ nodes:
         value: misiv_login_failed
       - meta: target_user
         expression: evt.Unmarshaled.misiv.address
+      # imap, submission, jmap or managesieve, for a scenario of one of them.
+      - meta: protocol
+        expression: evt.Unmarshaled.misiv.role
   # Not those who are refused for something else, such as a full mailbox.
   - filter: "evt.Unmarshaled.misiv.msg == 'recipient refused' && (evt.Unmarshaled.misiv.reason startsWith '550 5.1.1 ' || evt.Unmarshaled.misiv.reason startsWith '550 5.7.1 This server does not receive')"
     statics:

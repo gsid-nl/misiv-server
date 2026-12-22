@@ -194,12 +194,12 @@ bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE), ('@alias
 	}
 	logins := auth.New(s, slog.New(slog.DiscardHandler))
 	from := netip.MustParseAddr("192.0.2.1")
-	if _, err := logins.Login(ctx, from, "dave@example.org", "secret"); err != nil {
+	if _, err := logins.Login(ctx, "imap", from, "dave@example.org", "secret"); err != nil {
 		t.Error(err)
 	}
 	// And a new password at once too.
 	p.exec(t, "UPDATE {p}mail_user SET password = '{PLAIN}new' WHERE email = 'dave@example.org'")
-	if _, err := logins.Login(ctx, from, "dave@example.org", "new"); err != nil {
+	if _, err := logins.Login(ctx, "imap", from, "dave@example.org", "new"); err != nil {
 		t.Errorf("the new password: %v", err)
 	}
 	if c, err := s.Login(ctx, "dave", "example.org"); err != nil || c.PasswordHash == "" || mustVerify(t, c.PasswordHash, "secret") {
@@ -210,7 +210,7 @@ bob@example.org', TRUE), ('old@example.org', 'ada@example.org', FALSE), ('@alias
 	if route, err := s.Route(ctx, parse("eve@alias.example"), 10, false); err != nil || len(route.Accounts) != 1 || route.Accounts[0] == ada.ID {
 		t.Errorf("eve: %+v, %v", route, err)
 	}
-	if _, err := logins.Login(ctx, from, "eve@alias.example", "secret"); err != nil {
+	if _, err := logins.Login(ctx, "imap", from, "eve@alias.example", "secret"); err != nil {
 		t.Errorf("eve in the alias domain: %v", err)
 	}
 	// The panel stops it being an alias.

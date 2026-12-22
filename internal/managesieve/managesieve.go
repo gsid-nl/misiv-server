@@ -615,7 +615,7 @@ func (c *conn) authenticate(ctx context.Context, args []word) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	user, err := c.Auth.Login(ctx, c.ip, string(parts[1]), string(parts[2]))
+	user, err := c.Auth.Login(ctx, "managesieve", c.ip, string(parts[1]), string(parts[2]))
 	switch {
 	case err == nil:
 	case errors.Is(err, auth.ErrWrong):

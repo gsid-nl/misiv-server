@@ -4,7 +4,9 @@
 package auth
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -46,7 +48,7 @@ func TestLogin(t *testing.T) {
 	home, elsewhere := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")
 	login := func(from netip.Addr, username, pw string, want error) {
 		t.Helper()
-		user, err := a.Login(ctx, from, username, pw)
+		user, err := a.Login(ctx, "imap", from, username, pw)
 		if !errors.Is(err, want) || err == nil && user.Account != ada {
 			t.Errorf("%s with %q: %+v, %v; want %v", username, pw, user, err, want)
 		}
@@ -80,7 +82,7 @@ func TestLogin(t *testing.T) {
 	var group sync.WaitGroup
 	for i := range 50 {
 		group.Go(func() {
-			if _, err := a.Login(ctx, elsewhere, "ada@example.com", []string{"battery staple", "wrong"}[i%2]); (err == nil) != (i%2 == 0) {
+			if _, err := a.Login(ctx, "imap", elsewhere, "ada@example.com", []string{"battery staple", "wrong"}[i%2]); (err == nil) != (i%2 == 0) {
 				t.Error(err)
 			}
 		})
@@ -118,13 +120,13 @@ func TestUpgrade(t *testing.T) {
 	}
 	a := New(s, slog.New(slog.DiscardHandler))
 	from := netip.MustParseAddr("192.0.2.1")
-	if _, err := a.Login(ctx, from, "ada@example.com", "Hello world"); !errors.Is(err, ErrWrong) {
+	if _, err := a.Login(ctx, "imap", from, "ada@example.com", "Hello world"); !errors.Is(err, ErrWrong) {
 		t.Errorf("a wrong password: %v", err)
 	}
 	if c, _ := s.Login(ctx, "ada", "example.com"); c.PasswordHash != old {
 		t.Errorf("a wrong password changed the hash to %q", c.PasswordHash)
 	}
-	user, err := a.Login(ctx, from, "ada@example.com", "Hello world!")
+	user, err := a.Login(ctx, "imap", from, "ada@example.com", "Hello world!")
 	if err != nil || user.Account != ada {
 		t.Fatalf("%+v, %v", user, err)
 	}
@@ -136,7 +138,7 @@ func TestUpgrade(t *testing.T) {
 	if still, err := a.Still(ctx, user); !still || err != nil {
 		t.Errorf("still: %v, %v", still, err)
 	}
-	if again, err := a.Login(ctx, from, "ada@example.com", "Hello world!"); err != nil || again.PasswordHash() != hash {
+	if again, err := a.Login(ctx, "imap", from, "ada@example.com", "Hello world!"); err != nil || again.PasswordHash() != hash {
 		t.Errorf("again: %+v, %v", again, err)
 	}
 
@@ -152,7 +154,7 @@ func TestUpgrade(t *testing.T) {
 		password string
 		want     error
 	}{{"correct-horse", ErrWrong}, {"correct horse", nil}, {"correct house", ErrWrong}, {"correct horse", nil}} {
-		if _, err := a.Login(ctx, from, "grace@example.com", login.password); !errors.Is(err, login.want) {
+		if _, err := a.Login(ctx, "imap", from, "grace@example.com", login.password); !errors.Is(err, login.want) {
 			t.Errorf("grace with %q: %v, want %v", login.password, err, login.want)
 		}
 	}
@@ -187,7 +189,7 @@ func TestSwitches(t *testing.T) {
 	}
 	a := New(s, slog.New(slog.DiscardHandler))
 	from := netip.MustParseAddr("192.0.2.1")
-	user, err := a.Login(ctx, from, "ada@example.com", "battery staple")
+	user, err := a.Login(ctx, "imap", from, "ada@example.com", "battery staple")
 	if err != nil || !user.MaySend() || !user.MayRead() {
 		t.Fatal(user, err)
 	}
@@ -199,7 +201,33 @@ func TestSwitches(t *testing.T) {
 		t.Errorf("still logged in: %v", err)
 	}
 	a.now = func() time.Time { return time.Now().Add(time.Minute) }
-	if user, err = a.Login(ctx, from, "ada@example.com", "battery staple"); err != nil || user.MaySend() || !user.MayRead() {
+	if user, err = a.Login(ctx, "imap", from, "ada@example.com", "battery staple"); err != nil || user.MaySend() || !user.MayRead() {
 		t.Errorf("may send %v, read %v: %v", user.MaySend(), user.MayRead(), err)
+	}
+}
+
+// A wrong password is in the log with the protocol it came over, for those who look and for
+// CrowdSec.
+func TestFailedLoginLog(t *testing.T) {
+	database := testdb.New(t)
+	s := store.New(database, testblobs.New(t, database, t.TempDir()), changes.NewHub())
+	ctx := context.Background()
+	if err := s.AddDomain(ctx, "example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddAccount(ctx, store.NewAccount{Address: address.Address{Local: "ada", Domain: "example.com"}, PasswordHash: password.Hash("correct horse")}); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	a := New(s, slog.New(slog.NewJSONHandler(&buf, nil)))
+	if _, err := a.Login(ctx, "submission", netip.MustParseAddr("192.0.2.1"), "ada@example.com", "wrong"); !errors.Is(err, ErrWrong) {
+		t.Fatalf("a wrong password: %v", err)
+	}
+	var line struct{ Msg, Role, Address, IP string }
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+		t.Fatalf("%q: %v", buf.String(), err)
+	}
+	if want := (struct{ Msg, Role, Address, IP string }{"login failed", "submission", "ada@example.com", "192.0.2.1"}); line != want {
+		t.Errorf("the log has %+v, want %+v", line, want)
 	}
 }

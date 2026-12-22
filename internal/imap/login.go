@@ -173,7 +173,7 @@ func (c *conn) authenticate(ctx context.Context, p *parser, _ string) (string, e
 func (c *conn) logIn(ctx context.Context, username, password string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	user, err := c.Auth.Login(ctx, c.ip, username, password)
+	user, err := c.Auth.Login(ctx, "imap", c.ip, username, password)
 	switch {
 	case err == nil:
 	case errors.Is(err, auth.ErrWrong):

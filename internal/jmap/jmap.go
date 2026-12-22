@@ -141,7 +141,7 @@ func (h *Handler) user(next func(http.ResponseWriter, *http.Request, auth.User))
 			h.unauthorized(w)
 			return
 		}
-		user, err := h.Auth.Login(r.Context(), remoteIP(r), username, password)
+		user, err := h.Auth.Login(r.Context(), "jmap", remoteIP(r), username, password)
 		switch {
 		case errors.Is(err, auth.ErrWrong):
 			h.unauthorized(w)

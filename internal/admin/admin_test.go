@@ -326,7 +326,7 @@ func TestAccounts(t *testing.T) {
 	f := newFixture(t)
 	login := func(pw string, ok bool) {
 		t.Helper()
-		_, err := auth.New(f.store, slog.New(slog.DiscardHandler)).Login(context.Background(), netip.MustParseAddr("192.0.2.1"), "ada@example.com", pw)
+		_, err := auth.New(f.store, slog.New(slog.DiscardHandler)).Login(context.Background(), "imap", netip.MustParseAddr("192.0.2.1"), "ada@example.com", pw)
 		if (err == nil) != ok {
 			t.Errorf("logging in with %q: %v", pw, err)
 		}
