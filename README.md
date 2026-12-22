@@ -2,6 +2,9 @@
 
 An open source mail server: SMTP, IMAP and JMAP in one Go program.
 
+The website is [misiv.dev](https://misiv.dev), and [misiv.dev/docs](https://misiv.dev/docs) has the
+documentation of the latest release (the pages in [docs/](docs/)).
+
 Status: early development. It receives mail for its own domains and stores it, after checking
 SPF, DKIM, DMARC and ARC. Mail programs read and file it over IMAP, and send through it (SMTP on
 ports 465 and 587). A JMAP client can do all of that too. Both see at once what is new. Addresses
