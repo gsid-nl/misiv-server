@@ -1,7 +1,6 @@
 # The backup format
 
-Version 1. Status: being built (December 2026); it can change until the step that builds it is
-done, see [the mail store](mailstore.md).
+Version 1. How the server keeps the mail itself is in [the mail store](mailstore.md).
 
 `misiv-server account:backup ADDRESS DIR` writes a backup of an account in this format, and
 `domain:backup DOMAIN DIR` one of every account of a domain. `account:restore DIR [ADDRESS]` puts

@@ -207,7 +207,7 @@ programs never.
 
 One script is active at most: making one active makes the other not, and `"active": false` leaves
 none. Without `active` that stays as it was. A script that the server cannot run is refused, with
-what is wrong in it; the [README](../README.md) says which extensions there are.
+what is wrong in it; the [README](https://github.com/gsid-nl/misiv-server#readme) says which extensions there are.
 
 ## Forwards
 

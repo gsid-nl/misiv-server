@@ -1,10 +1,9 @@
 # The mail store
 
-Status: design, being built (December 2026). This page says how Misiv server keeps the bytes of
-messages, why, and in which order it gets there. Three ways: a file per message (until now),
-segments per account (new), and the maildirs of Dovecot as they are (for a server that replaces
-Dovecot and Postfix). What it says about formats can change until the
-step that builds it is done.
+This page says how Misiv server keeps the bytes of messages, and why. Three ways: a file per
+message (the default), segments per account (smaller and faster to back up), and the maildirs of
+Dovecot as they are (for a server that replaces Dovecot and Postfix). All of it is built, in the
+steps at the end of this page.
 
 ## Why
 
@@ -366,7 +365,7 @@ message is only safe once it is synced there.
 ## Order of building
 
 Each step is a commit (or a few) with tests on MariaDB and MySQL, and where it matters a
-measurement on a real server.
+measurement on a real server. All steps are done (December 2026).
 
 1. `internal/segment`: the format, writing, reading, cutting back on start, checking.
 2. The store: the tables `segments` and `blob_locations`, blobs of an account into its segments.
