@@ -5,6 +5,7 @@ package segstore
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -157,6 +159,12 @@ func TestMove(t *testing.T) {
 		t.Fatalf("List does not give a blob in the files: %v", err)
 	}
 
+	// Only for an account whose messages are all in segments: not 2, with the broken one.
+	var after []uint64
+	f.SetAfterMove(func(_ context.Context, account uint64) error {
+		after = append(after, account)
+		return nil
+	})
 	runs := 0
 	for more := true; more; runs++ {
 		var err error
@@ -166,6 +174,9 @@ func TestMove(t *testing.T) {
 		if runs > 300 {
 			t.Fatal("Move does not end")
 		}
+	}
+	if !slices.Equal(after, []uint64{1}) || !strings.Contains(logged.String(), "1 of its messages are not in segments yet") {
+		t.Errorf("after the move of %v:\n%s", after, logged.String())
 	}
 	// The broken one stays in the files, and is read from there.
 	if f.Moved() {

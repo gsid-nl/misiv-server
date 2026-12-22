@@ -90,6 +90,8 @@ func TestLoadRefuses(t *testing.T) {
 		"mail store":      {db + "MISIV_MAIL_STORE=mbox", "not files, segments or maildir"},
 		"maildir where":   {db + "MISIV_MAIL_STORE=maildir", "needs MISIV_MAILDIR"},
 		"maildir alone":   {db + "MISIV_MAILDIR=/var/vmail/%d/%n", "only for MISIV_MAIL_STORE=maildir"},
+		"backup of files": {db + "MISIV_MAILDIR_BACKUP=/mailbackup/%d/%n", "for MISIV_MAIL_STORE=segments"},
+		"backup for all":  {db + "MISIV_MAIL_STORE=segments\nMISIV_MAILDIR_BACKUP=/mailbackup", "with %n or %u in it"},
 		"s3 key":          {db + "MISIV_MAIL_STORE=segments\nMISIV_S3_ENDPOINT=http://127.0.0.1:9000", "needs MISIV_S3_ACCESS_KEY and MISIV_S3_SECRET_KEY"},
 		"s3 files":        {db + "MISIV_S3_ENDPOINT=http://127.0.0.1:9000\nMISIV_S3_ACCESS_KEY=a\nMISIV_S3_SECRET_KEY=b", "for MISIV_MAIL_STORE=segments"},
 		"s3 and warrenfs": {db + "MISIV_MAIL_STORE=segments\nMISIV_S3_ENDPOINT=http://127.0.0.1:9000\nMISIV_S3_ACCESS_KEY=a\nMISIV_S3_SECRET_KEY=b\nMISIV_WARRENFS_URL=http://127.0.0.1:7480\nMISIV_WARRENFS_TOKEN=t", "go to one of them"},

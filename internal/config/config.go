@@ -57,6 +57,10 @@ type Config struct {
 	// Maildir is where the maildir of an account is with MailStore maildir, such as
 	// /var/vmail/%d/%n: %d is the domain, %n the part before the @, %u the whole address.
 	Maildir string
+	// MaildirBackup is where the maildir of an account goes once its messages are in segments,
+	// after MailStore was maildir, such as /mailbackup/%d/%n: so the files of the maildir no longer
+	// keep the bytes of the mail on the disk. Empty: the maildirs stay where they are.
+	MaildirBackup string
 	// QueueLog: messages that come in are written in the log of the queue folder, many with one
 	// sync, instead of a file each (MISIV_QUEUE_LOG, on or off).
 	QueueLog bool
@@ -212,6 +216,7 @@ const (
 	segmentCache           = "MISIV_SEGMENT_CACHE"
 	mailStore              = "MISIV_MAIL_STORE"
 	maildirPath            = "MISIV_MAILDIR"
+	maildirBackup          = "MISIV_MAILDIR_BACKUP"
 	queueLog               = "MISIV_QUEUE_LOG"
 	httpListen             = "MISIV_HTTP_LISTEN"
 	hostname               = "MISIV_HOSTNAME"
@@ -319,6 +324,7 @@ var defaults = map[string]string{
 	segmentCache:           "all",
 	mailStore:              "files",
 	maildirPath:            "",
+	maildirBackup:          "",
 	queueLog:               "on",
 	relay:                  "",
 	outgoingAddress:        "",
@@ -436,6 +442,7 @@ func parse(values map[string]string) (Config, error) {
 		S3SecretKey:         values[s3SecretKey],
 		MailStore:           values[mailStore],
 		Maildir:             values[maildirPath],
+		MaildirBackup:       values[maildirBackup],
 		QueueLog:            values[queueLog] == "on",
 		Relay:               values[relay],
 		FilterURL:           values[filterURL],
@@ -559,6 +566,10 @@ func parse(values map[string]string) (Config, error) {
 		return c, fmt.Errorf("%s=maildir needs %s: where the maildir of an account is, such as /var/vmail/%%d/%%n", mailStore, maildirPath)
 	case c.MailStore != "maildir" && c.Maildir != "":
 		return c, fmt.Errorf("%s is only for %s=maildir", maildirPath, mailStore)
+	case c.MaildirBackup != "" && c.MailStore != "segments":
+		return c, fmt.Errorf("%s is for %s=segments: where a maildir goes once its mail is in segments", maildirBackup, mailStore)
+	case c.MaildirBackup != "" && (!filepath.IsAbs(c.MaildirBackup) || !strings.Contains(c.MaildirBackup, "%n") && !strings.Contains(c.MaildirBackup, "%u")):
+		return c, fmt.Errorf("%s: %q is not a path with %%n or %%u in it, such as /mailbackup/%%d/%%n", maildirBackup, c.MaildirBackup)
 	}
 	mb, err := strconv.ParseInt(values[maxMessageMB], 10, 64)
 	if err != nil || mb < 1 || mb > 1024 {

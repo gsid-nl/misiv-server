@@ -692,6 +692,11 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 	if maildirs != nil {
 		maildirs.Store = messages
 	}
+	if segments != nil && c.MaildirBackup != "" {
+		segments.SetAfterMove(func(ctx context.Context, account uint64) error {
+			return maildirsync.BackupAccount(ctx, messages, c.MaildirBackup, account, log.With("role", "worker"))
+		})
+	}
 	if c.DKIMKey != "" {
 		key, err := platformKey(c.DKIMKey, c.DKIMSelector)
 		if err != nil {

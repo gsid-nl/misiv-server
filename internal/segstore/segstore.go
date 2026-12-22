@@ -69,6 +69,8 @@ type Store struct {
 	old    atomic.Pointer[blob.Disk]
 	moveMu sync.Mutex
 	moving moving
+	// afterMove is for an account whose messages are all in segments, see SetAfterMove.
+	afterMove func(ctx context.Context, account uint64) error
 }
 
 // active is the segment of an account that this server writes in.

@@ -195,3 +195,21 @@ func (s *Store) MaildirExpunged(ctx context.Context, account, since uint64) (map
 		return err
 	})
 }
+
+// MaildirPath gives the maildir of an account, or ErrNotFound when it has none.
+func (s *Store) MaildirPath(ctx context.Context, account uint64) (string, error) {
+	var path string
+	err := s.db.QueryRowContext(ctx, "SELECT path FROM maildirs WHERE account_id = ?", account).Scan(&path)
+	return path, notFound(err)
+}
+
+// ForgetMaildir says that an account has no maildir any more, with its mail in segments.
+func (s *Store) ForgetMaildir(ctx context.Context, account uint64) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM maildir_folders WHERE account_id = ?", account); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM maildirs WHERE account_id = ?", account)
+		return err
+	})
+}

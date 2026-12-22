@@ -56,6 +56,14 @@ type moving struct {
 // SetOld has the blobs in old found until Move moved them into segments.
 func (s *Store) SetOld(old *blob.Disk) { s.old.Store(old) }
 
+// SetAfterMove has after called for each account once all its messages are in segments, by Move:
+// once in each process, also for an account that was moved before, such as a maildir that has
+// to go to its backup. When it fails, the log says so and Move goes on with the next account; a
+// process that starts again tries once more. Call it before Move.
+func (s *Store) SetAfterMove(after func(ctx context.Context, account uint64) error) {
+	s.afterMove = after
+}
+
 // Moved tells whether no blob is left to move, as far as this process knows.
 func (s *Store) Moved() bool { return s.old.Load() == nil }
 
@@ -117,6 +125,12 @@ func (s *Store) moveOld(ctx context.Context, old *blob.Disk) (bool, error) {
 		if err := s.moveAccount(ctx, old, account); err != nil {
 			return false, fmt.Errorf("account %d: %w", account, err)
 		}
+		if err := s.afterMoved(ctx, account); err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			s.log.Error("after the mail of an account was moved into segments", "account", account, "error", err)
+		}
 		s.moving.account = account
 		return true, nil
 	case s.moving.part < 256:
@@ -148,6 +162,22 @@ func lockDir(dir *os.File) error {
 		return errMoving
 	}
 	return err
+}
+
+// afterMoved calls afterMove for an account, once no message of it is outside the segments.
+func (s *Store) afterMoved(ctx context.Context, account uint64) error {
+	if s.afterMove == nil {
+		return nil
+	}
+	var left int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages m LEFT JOIN blob_locations l ON l.hash = m.blob_hash
+		WHERE m.account_id = ? AND l.hash IS NULL`, account).Scan(&left); err != nil {
+		return err
+	}
+	if left > 0 {
+		return fmt.Errorf("%d of its messages are not in segments yet", left)
+	}
+	return s.afterMove(ctx, account)
 }
 
 // moveAccount moves the messages of an account, in the order they came in.

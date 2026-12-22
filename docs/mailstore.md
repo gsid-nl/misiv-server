@@ -321,7 +321,17 @@ segments can come later, when it suits.
   longer has, also when Dovecot took it out of `dovecot-uidlist`. After that only what
   `dovecot-uidlist` has and the folder not, as the server can be about to link a new message in.
 - **Later to segments:** with `MISIV_MAIL_STORE=segments` the worker moves the messages to
-  segments, see "Moving there" above, after which the maildirs can go.
+  segments, see "Moving there" above. A file of a maildir is the same file as the blob, so the
+  bytes of the mail stay on the disk until the maildirs are gone too. With
+  `MISIV_MAILDIR_BACKUP=/mailbackup/%d/%n` the worker moves the maildir of each account there once
+  all its messages are in segments: first it removes the search index of Dovecot
+  (`fts-flatcurve`), then it copies the maildir to `<backup>.partial` on another file system,
+  syncs it, gives it its name and removes the maildir. So the room comes free account by account,
+  and the move needs room for the largest account, not for all of them. When the backup is there
+  already, the file system has too little room, or a message of the account is not in a segment
+  yet, the maildir stays and the log says why; a restart tries again. The user of the server must
+  be able to write there: on a machine with the package, also with `ReadWritePaths=` for
+  `misiv-queue` (`systemctl edit misiv-queue`).
 
 mbox is not offered as a way to keep mail: every removed message means writing the rest of the
 file again, and other programs lock it in ways of their own. It is there to import and export.

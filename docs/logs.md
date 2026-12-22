@@ -192,6 +192,8 @@ Other things:
 |---|---|---|
 | `changed by the administration API` | a control panel changed something (`admin`) | `method`, `path`, `ip`, `key`, `status` |
 | `answered for somebody who is away` | an answer while away was sent (`worker`) | `account`, `to` |
+| `the maildir of an account is moved to its backup` | with `MISIV_MAILDIR_BACKUP`, once its mail is in segments (`worker`) | `account`, `from`, `to`, `files`, `bytes`, `search_index_bytes` |
+| `after the mail of an account was moved into segments` | the maildir stays where it is (level `ERROR`) | `account`, `error` |
 | `taken over from the directory` | what came from the [database of a control panel](directory.md) | `added`, `changed`, `gone`, `removed` |
 | `started`, `stopped` | a service started or stopped | `version`, `roles` |
 | `settings read again` | `systemctl reload` read the settings, in each service | `changed`: those that count now |
