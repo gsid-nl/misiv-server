@@ -5,15 +5,21 @@ Documentation=https://github.com/gsid-nl/misiv-server/blob/main/docs/install.md
 # the server stops, and systemd starts it again until it is.
 After=network-online.target nss-lookup.target mariadb.service mysql.service lessormq.service
 Wants=network-online.target
-# A restart or stop of misiv-server is one of this service too, so that both read new settings.
-# This one can still restart by itself while misiv-server works.
+# A restart, stop or reload of misiv-server is one of this service too, so that both read new
+# settings. This one can still restart by itself while misiv-server works.
 PartOf=misiv-server.service
+ReloadPropagatedFrom=misiv-server.service
 StartLimitIntervalSec=0
 
 [Service]
 # The server tells when it works.
 Type=notify
 ExecStart=/usr/bin/misiv-server serve
+# systemctl reload: first the settings are checked, so that a mistake fails here and the server
+# goes on with those it has; then it reads them again. docs/configuration.md says which count
+# at once.
+ExecReload=/usr/bin/misiv-server config:check
+ExecReload=/bin/kill -HUP $MAINPID
 # It takes the queue folder into the database, sends, and does what has time. It must run on
 # every machine where misiv-server takes mail in: the queue folder is in StateDirectory.
 Environment=MISIV_ROLES=queue,delivery,worker

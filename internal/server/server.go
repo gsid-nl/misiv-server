@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/acme/autocert"
@@ -94,6 +95,27 @@ type Server struct {
 	// directory is where the domains, accounts and aliases come from, or nil.
 	directory *directory.Directory
 	close     func() error
+	// receiving has the options of smtp-in for the next connection, or nil without that role.
+	receiving atomic.Pointer[smtpin.Options]
+	// applied are the settings of the last time they were read; config those it started with.
+	applied config.Config
+}
+
+// Reload is how a running server reads its settings again.
+type Reload struct {
+	// Signal says when: SIGHUP, which systemctl reload sends.
+	Signal <-chan os.Signal
+	// Load reads the settings.
+	Load func() (config.Config, error)
+	// Level is that of the log, which is one of them.
+	Level *slog.LevelVar
+}
+
+// live are the settings that change when they are read again. The others count after a restart.
+var live = []string{
+	"MISIV_LOG_LEVEL", "MISIV_BLOCKLISTS", "MISIV_JUNK_BLOCKLISTS", "MISIV_DOMAIN_BLOCKLISTS", "MISIV_TRUSTED_NETWORKS",
+	"MISIV_TRUSTED_ARC_SEALERS", "MISIV_ATTACHMENTS", "MISIV_CLAMD", "MISIV_RECIPIENTS_PER_HOUR", "MISIV_DKIM_KEY",
+	"MISIV_DKIM_SELECTOR",
 }
 
 // A role is a part of the server that can run in a process of its own, on another server.
@@ -178,28 +200,16 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	}
 	options := smtpin.Options{
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler, Folder: s.folder,
-		Store: s.Store, Checker: mailauth.New(net.DefaultResolver, s.config.TrustedARCSealers...), Log: s.log.With("role", "smtp-in"), Outbox: s.outbox,
-		DNS: net.DefaultResolver, Sieve: s.sieveFilter(),
+		Store: s.Store, Log: s.log.With("role", "smtp-in"), Outbox: s.outbox, DNS: net.DefaultResolver, Sieve: s.sieveFilter(),
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
-		Trusted: s.config.TrustedNetworks,
+		Now: s.receiving.Load,
 	}
-	lists := blocklist.Lists{Refuse: s.config.Blocklists, Junk: s.config.JunkBlocklists, Domains: s.config.DomainBlocklists}
-	checker := blocklist.New(net.DefaultResolver, lists, options.Log)
-	if len(lists.Refuse)+len(lists.Junk) > 0 {
-		options.Listed = checker.Look
-	}
-	if len(lists.Domains) > 0 {
-		options.DomainsListed = checker.LookDomains
+	if err := receive(&options, s.config); err != nil {
+		return nil, err
 	}
 	var err error
 	if options.Filter, err = s.filter(); err != nil {
 		return nil, err
-	}
-	options.Attachments = s.config.Attachments
-	if s.config.Clamd != "" {
-		if options.Clamd, err = clamd.New(s.config.Clamd); err != nil {
-			return nil, fmt.Errorf("MISIV_CLAMD: %w", err)
-		}
 	}
 	if options.TLS, err = s.encryption(); err != nil {
 		return nil, err
@@ -211,7 +221,108 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.receiving.Store(&options)
 	return func(ctx context.Context) error { return smtpin.Serve(ctx, listener, options) }, nil
+}
+
+// receive sets the options of smtp-in that change when the settings are read again.
+func receive(o *smtpin.Options, c config.Config) error {
+	o.Checker = mailauth.New(net.DefaultResolver, c.TrustedARCSealers...)
+	o.Trusted = c.TrustedNetworks
+	lists := blocklist.Lists{Refuse: c.Blocklists, Junk: c.JunkBlocklists, Domains: c.DomainBlocklists}
+	checker := blocklist.New(net.DefaultResolver, lists, o.Log)
+	o.Listed, o.DomainsListed = nil, nil
+	if len(lists.Refuse)+len(lists.Junk) > 0 {
+		o.Listed = checker.Look
+	}
+	if len(lists.Domains) > 0 {
+		o.DomainsListed = checker.LookDomains
+	}
+	o.Attachments, o.Clamd = c.Attachments, nil
+	if c.Clamd != "" {
+		var err error
+		if o.Clamd, err = clamd.New(c.Clamd); err != nil {
+			return fmt.Errorf("MISIV_CLAMD: %w", err)
+		}
+	}
+	return nil
+}
+
+// reloads reads the settings again at every signal, until the context is done.
+func (s *Server) reloads(ctx context.Context, r Reload) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.Signal:
+			s.reload(r)
+		}
+	}
+}
+
+// reload reads the settings again, and changes what can change while the server runs. When it
+// cannot use them, nothing changes.
+func (s *Server) reload(r Reload) {
+	c, err := r.Load()
+	if err == nil {
+		err = s.apply(c, r.Level)
+	}
+	if err != nil {
+		s.log.Error("the settings are not read again, the server goes on with those it had", "error", err)
+		return
+	}
+	changed, later := []string{}, []string(nil)
+	for _, name := range s.applied.Changed(c) {
+		if slices.Contains(live, name) {
+			changed = append(changed, name)
+		}
+	}
+	for _, name := range s.config.Changed(c) {
+		if !slices.Contains(live, name) {
+			later = append(later, name)
+		}
+	}
+	s.applied = c
+	s.log.Info("settings read again", "changed", changed)
+	if len(later) > 0 {
+		s.log.Warn("settings changed that count after a restart", "settings", later)
+	}
+}
+
+// apply changes what can change while the server runs. The DKIM key is read again too, as its
+// file can have changed.
+func (s *Server) apply(c config.Config, level *slog.LevelVar) error {
+	var receiving *smtpin.Options
+	if p := s.receiving.Load(); p != nil {
+		o := *p
+		if err := receive(&o, c); err != nil {
+			return err
+		}
+		receiving = &o
+	}
+	var key *arc.Key
+	if c.DKIMKey != "" {
+		k, err := platformKey(c.DKIMKey, c.DKIMSelector)
+		if err != nil {
+			return err
+		}
+		key = &k
+	}
+	if level != nil {
+		level.Set(c.LogLevel)
+	}
+	if receiving != nil {
+		s.receiving.Store(receiving)
+	}
+	if key != nil {
+		s.Store.SetPlatformKey(*key)
+	} else {
+		s.Store.RemovePlatformKey()
+	}
+	if s.outbox != nil {
+		s.outbox.SetRecipientsPerHour(c.RecipientsPerHour)
+	}
+	return nil
 }
 
 // filter gives the spam filter besides this server, or nil.
@@ -600,7 +711,7 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		closeAll = func() error { return errors.Join(dir.Close(), closeDatabase()) }
 	}
 	return &Server{
-		Store: messages, Hub: hub, config: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs, segments: segments, directory: dir,
+		Store: messages, Hub: hub, config: c, applied: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs, segments: segments, directory: dir,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
 	}, nil
 }
@@ -638,8 +749,9 @@ func (s *Server) upkeep() interface {
 // Close closes the database.
 func (s *Server) Close() error { return s.close() }
 
-// Run runs the roles of the configuration until the context is done.
-func Run(ctx context.Context, c config.Config, version string, log *slog.Logger) error {
+// Run runs the roles of the configuration until the context is done, and reads the settings
+// again at a signal of reload.
+func Run(ctx context.Context, c config.Config, version string, log *slog.Logger, reload Reload) error {
 	selected, err := selectRoles(c.Roles)
 	if err != nil {
 		return err
@@ -722,6 +834,9 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger)
 	group.Go(func() error { s.Store.ForgetSynced(ctx); return nil })
 	if s.issuer != nil {
 		group.Go(func() error { return s.issuer.Run(ctx) })
+	}
+	if reload.Signal != nil {
+		group.Go(func() error { s.reloads(ctx, reload); return nil })
 	}
 	for i, run := range runs {
 		group.Go(func() error {

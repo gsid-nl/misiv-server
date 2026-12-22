@@ -194,6 +194,9 @@ Other things:
 | `answered for somebody who is away` | an answer while away was sent (`worker`) | `account`, `to` |
 | `taken over from the directory` | what came from the [database of a control panel](directory.md) | `added`, `changed`, `gone`, `removed` |
 | `started`, `stopped` | a service started or stopped | `version`, `roles` |
+| `settings read again` | `systemctl reload` read the settings, in each service | `changed`: those that count now |
+| `settings changed that count after a restart` | they wait for `systemctl restart misiv-server` (level `WARN`) | `settings` |
+| `the settings are not read again, the server goes on with those it had` | a mistake in the file, or a DKIM key it cannot read (level `ERROR`) | `error` |
 
 ## How long they stay
 
@@ -222,7 +225,8 @@ LogRateLimitIntervalSec=0
 ## More detail
 
 `MISIV_LOG_LEVEL=debug` adds lines for what usually goes well, such as a connection to another
-server that could not be encrypted. To have that for one service only, see
+server that could not be encrypted. `systemctl reload misiv-server` turns it on and off again,
+without a restart. To have it for one service only, see
 [Configuring Misiv server](configuration.md#one-service-only).
 
 The counts of what the server did, per day and per domain, are not in the log but in the database:

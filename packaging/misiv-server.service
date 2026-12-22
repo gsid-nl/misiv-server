@@ -12,8 +12,13 @@ StartLimitIntervalSec=0
 # The server tells when it works.
 Type=notify
 ExecStart=/usr/bin/misiv-server serve
+# systemctl reload: first the settings are checked, so that a mistake fails here and the server
+# goes on with those it has; then it reads them again. docs/configuration.md says which count
+# at once.
+ExecReload=/usr/bin/misiv-server config:check
+ExecReload=/bin/kill -HUP $MAINPID
 # What the clients and other servers talk to. misiv-queue does the rest, so that it can be
-# restarted while this one works. A restart of this one restarts misiv-queue as well.
+# restarted while this one works. A restart or a reload of this one is one of misiv-queue as well.
 Environment=MISIV_ROLES=smtp-in,submission,jmap,imap,managesieve,admin
 Restart=on-failure
 RestartSec=5

@@ -180,3 +180,26 @@ MISIV_DIRECTORY_ALIASES_DESTINATION=destination
 		t.Errorf("%+v", d)
 	}
 }
+
+// Changed names the settings that differ, also one that went back to its default.
+func TestChanged(t *testing.T) {
+	old, err := Load(write(t, "MISIV_DATABASE_URL=mysql://a@b/c\nMISIV_BLOCKLISTS=zen.spamhaus.org\nMISIV_MAX_MESSAGE_MB=20\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := Load(write(t, "MISIV_MAX_MESSAGE_MB=20\nMISIV_BLOCKLISTS=zen.spamhaus.org\nMISIV_DATABASE_URL=mysql://a@b/c\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed := old.Changed(same); changed != nil {
+		t.Errorf("the same settings in another order: %q changed", changed)
+	}
+	t.Setenv("MISIV_HOSTNAME", "mail.example.com")
+	other, err := Load(write(t, "MISIV_DATABASE_URL=mysql://a@b/c\nMISIV_BLOCKLISTS=bl.example.org\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"MISIV_BLOCKLISTS", "MISIV_HOSTNAME", "MISIV_MAX_MESSAGE_MB"}; !slices.Equal(old.Changed(other), want) {
+		t.Errorf("changed: %q, want %q", old.Changed(other), want)
+	}
+}

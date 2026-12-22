@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
@@ -85,6 +86,8 @@ type Outbox struct {
 	Options
 	publisher
 	now func() time.Time
+	// perHour is RecipientsPerHour, which SetRecipientsPerHour changes.
+	perHour atomic.Int64
 
 	mu   sync.Mutex
 	keys map[string]keys
@@ -122,9 +125,14 @@ type sent struct {
 // New makes an Outbox. Close it when nobody sends any more.
 func New(o Options) *Outbox {
 	b := &Outbox{Options: o, now: time.Now, keys: map[string]keys{}, sent: map[uint64]*sent{}, allowed: map[sender]allowance{}, elsewhere: map[string]time.Time{}}
+	b.perHour.Store(int64(o.RecipientsPerHour))
 	b.publisher.start(o.Queue, o.Direct, o.Log)
 	return b
 }
+
+// SetRecipientsPerHour changes RecipientsPerHour, for the settings that are read again. An
+// account that sent a moment ago gets it within a minute.
+func (b *Outbox) SetRecipientsPerHour(n int) { b.perHour.Store(int64(n)) }
 
 // Message is a message that somebody sends.
 type Message struct {
@@ -515,7 +523,7 @@ func (b *Outbox) count(ctx context.Context, account uint64, recipients int) erro
 			return err
 		}
 		if !own {
-			limit = b.RecipientsPerHour
+			limit = int(b.perHour.Load())
 		}
 		n := 0
 		if limit > 0 {

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -478,4 +479,22 @@ func TestStop(t *testing.T) {
 	if n := len(f.messages(f.ada, store.RoleInbox)); n != 1 {
 		t.Errorf("%d messages", n)
 	}
+}
+
+// New options count for the connections that open after them, and one that is open keeps those
+// it had.
+func TestNow(t *testing.T) {
+	var now atomic.Pointer[Options]
+	f := newFixture(t, func(o *Options) {
+		o.Now = now.Load
+		now.Store(o)
+	})
+	f.dns["example.org"] = []string{"v=spf1 -all"}
+	f.dns["_dmarc.example.org"] = []string{"v=DMARC1; p=reject"}
+	before := f.connect()
+	changed := *now.Load()
+	changed.Trusted = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
+	now.Store(&changed)
+	f.connect().send(hello, "250", "ada@example.com")
+	before.send(hello, "550", "ada@example.com")
 }

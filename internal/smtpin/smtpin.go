@@ -73,6 +73,10 @@ type Options struct {
 	// Trusted are the networks that send as this machine does, such as monit on 127.0.0.1: their
 	// mail is not refused for SPF, DKIM or DMARC, and not judged as spam.
 	Trusted []netip.Prefix
+	// Now, when it is set, gives the options for a connection that opens now, in place of these:
+	// so they change when the settings are read again, and a connection keeps those it got.
+	// Hostname, TLS, MaxMessageBytes and the numbers of connections stay as they are here.
+	Now func() *Options
 }
 
 // Serve receives mail until the context is done.
@@ -81,9 +85,13 @@ func Serve(ctx context.Context, listener net.Listener, o Options) error {
 		Hostname: o.Hostname, MaxMessageBytes: o.MaxMessageBytes, MaxRecipients: maxRecipients, TLS: o.TLS, Log: o.Log,
 		MaxConnections: o.MaxConnections, MaxConnectionsPerIP: o.MaxConnectionsPerIP,
 	}, func(c *smtpserver.Conn) smtpserver.Session {
+		now := &o
+		if o.Now != nil {
+			now = o.Now()
+		}
 		s := &session{
-			Options: &o, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP(), log: o.Log.With("ip", c.IP().String()),
-			trusted: slices.ContainsFunc(o.Trusted, func(n netip.Prefix) bool { return n.Contains(c.IP().Unmap()) }),
+			Options: now, ctx: context.WithoutCancel(ctx), conn: c, ip: c.IP(), log: now.Log.With("ip", c.IP().String()),
+			trusted: slices.ContainsFunc(now.Trusted, func(n netip.Prefix) bool { return n.Contains(c.IP().Unmap()) }),
 		}
 		if !s.trusted {
 			s.look()

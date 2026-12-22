@@ -221,8 +221,9 @@ wrong password, so nobody is blocked for that.
 - **DNS:** each message takes several lookups, so a resolver on the same machine, such as unbound,
   helps. Blocklists as those of Spamhaus only answer to a resolver of your own, and DANE needs one
   that checks DNSSEC.
-- **Settings:** after a change in `misiv-server.conf`, `systemctl restart misiv-server`, which
-  restarts `misiv-queue` too.
+- **Settings:** after a change in `misiv-server.conf`, `systemctl reload misiv-server`. Some
+  settings need `systemctl restart misiv-server`: see
+  [After a change](configuration.md#after-a-change).
 - **Upgrade:** install the new package. It restarts the server, which changes its tables first when
   it has to.
 - **Remove:** `apt purge misiv-server` leaves the mail, in `/var/lib/misiv-server` and the database.

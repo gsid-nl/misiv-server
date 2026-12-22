@@ -5,22 +5,52 @@ start with `#` are skipped, and a value can be in quotes. The package puts the s
 servers need in there, turned off with a `#` in front, with what they do. Only root and the server
 can read the file, because there are passwords in it.
 
-Both services read the file when they start. After a change, restart the server, and
-`misiv-queue` restarts with it:
+The commands, such as `misiv-server domain:add`, read the same file, or the one of
+`--config FILE`.
+
+## After a change
+
+Some settings count as soon as the server reads the file again:
+
+```sh
+systemctl reload misiv-server
+```
+
+That does it for `misiv-queue` too. Connections that are open stay, with the settings they had;
+those that open after it get the new ones. These are the settings that change in this way:
+
+- `MISIV_LOG_LEVEL`;
+- `MISIV_BLOCKLISTS`, `MISIV_JUNK_BLOCKLISTS` and `MISIV_DOMAIN_BLOCKLISTS`;
+- `MISIV_TRUSTED_NETWORKS` and `MISIV_TRUSTED_ARC_SEALERS`;
+- `MISIV_ATTACHMENTS` and `MISIV_CLAMD`;
+- `MISIV_RECIPIENTS_PER_HOUR`, for an account that sent a moment ago within a minute;
+- `MISIV_DKIM_KEY` and `MISIV_DKIM_SELECTOR`. The key file is read again at every reload, so a new
+  key in the same file counts too.
+
+The certificates need neither: the server reads them again by itself when they change. The other
+settings count after a restart, which closes the connections that are open. Mail programs connect
+again by themselves, and no mail is lost: a message counts as received only once it is on the disk.
 
 ```sh
 systemctl restart misiv-server
 ```
 
-A name that the server does not know, or one that is there twice, stops it with the number of the
-line, so that a typo does not go unnoticed. This says which:
+`misiv-queue` restarts with it. After a reload the log says which settings changed, and which
+wait for a restart (see [the logs](logs.md#the-lines)).
+
+A mistake in the file, such as a name that the server does not know or one that is there twice,
+makes the reload fail with the number of the line, and the server goes on with the settings it
+had. A restart with a mistake stops the server, so check the file first:
+
+```sh
+misiv-server config:check
+```
+
+When the server does not start, this says why:
 
 ```sh
 journalctl -u misiv-server -u misiv-queue -n 20
 ```
-
-The commands, such as `misiv-server domain:add`, read the same file, or the one of
-`--config FILE`.
 
 ## One service only
 
@@ -33,7 +63,7 @@ Environment=MISIV_LOG_LEVEL=debug
 ```
 
 The services set `MISIV_ROLES` themselves in this way, and `misiv-queue` its own
-`MISIV_HTTP_LISTEN`.
+`MISIV_HTTP_LISTEN`. A setting there counts after a restart, not after a reload.
 
 ## The server
 

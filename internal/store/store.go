@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
@@ -65,7 +66,7 @@ type Store struct {
 	// refresh asks the directory about an address, or is nil; see SetDirectory.
 	refresh func(context.Context, address.Address) bool
 	// platform is the key for domains without one of their own, or nil; see SetPlatformKey.
-	platform *arc.Key
+	platform atomic.Pointer[arc.Key]
 
 	// ids is the block of numbers for outgoing that this store has, see OutgoingID.
 	ids struct {

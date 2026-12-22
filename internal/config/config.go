@@ -143,6 +143,22 @@ type Config struct {
 	// Directory is another database that the domains, accounts and aliases come from, such as
 	// that of a control panel; its URL is empty when there is none (docs/directory.md).
 	Directory Directory
+
+	// values are the settings as they were read, by their names, for Changed.
+	values map[string]string
+}
+
+// Changed gives the names of the settings that o has otherwise than c, sorted. It compares
+// them as they were written, so "a,b" and "a, b" are different.
+func (c Config) Changed(o Config) []string {
+	var names []string
+	for name := range defaults {
+		if c.values[name] != o.values[name] {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Directory says where the domains, accounts and aliases are in another database: in which tables,
@@ -430,6 +446,8 @@ func parse(values map[string]string) (Config, error) {
 		TLSCertificate: values[tlsCertificate],
 		TLSKey:         values[tlsKey],
 		TLSDir:         values[tlsDir],
+
+		values: values,
 	}
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("%s is not set", databaseURL)

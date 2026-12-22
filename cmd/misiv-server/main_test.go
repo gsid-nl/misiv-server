@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -195,6 +196,11 @@ func TestServer(t *testing.T) {
 	if body != "200 OK ok" {
 		t.Errorf("healthz: %q", body)
 	}
+	// systemctl reload: the settings again, and the server goes on.
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
 	r, _ := http.NewRequest("GET", "http://"+adminAddr+"/v1/accounts/info@example.com", nil)
 	r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key.String()))
 	if res, err := http.DefaultClient.Do(r); err != nil {
@@ -226,5 +232,22 @@ func TestVersionNeedsNoConfiguration(t *testing.T) {
 	var out bytes.Buffer
 	if err := run(context.Background(), []string{"version"}, nil, &out); err != nil || out.String() != "dev\n" {
 		t.Errorf("%q, %v", out.String(), err)
+	}
+}
+
+// config:check needs no database, and says what is wrong in the file.
+func TestConfigCheck(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "misiv-server.conf")
+	for content, want := range map[string]string{
+		"MISIV_DATABASE_URL=mysql://nobody@127.0.0.1:1/none\n":                              "",
+		"MISIV_DATABASE_URL=mysql://nobody@127.0.0.1:1/none\nMISIV_BLOKLISTS=zen.example\n": "unknown setting MISIV_BLOKLISTS",
+	} {
+		if err := os.WriteFile(conf, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := run(context.Background(), []string{"--config", conf, "config:check"}, nil, io.Discard)
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%q: %v, want %q", content, err, want)
+		}
 	}
 }

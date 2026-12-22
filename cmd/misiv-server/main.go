@@ -5,6 +5,7 @@
 //
 //	misiv-server [--config FILE] [serve]                    run the server
 //	misiv-server [--config FILE] migrate                    only bring the database up to date
+//	misiv-server [--config FILE] config:check               read the settings, and say what is wrong
 //	misiv-server [--config FILE] domain:add DOMAIN          receive mail for a domain
 //	misiv-server [--config FILE] domain:dns DOMAIN          show the DNS records of a domain
 //	misiv-server [--config FILE] domain:catch-all DOMAIN ADDRESS|none  who gets mail for addresses that do not exist
@@ -79,6 +80,8 @@ const usage = `misiv-server [--config FILE] COMMAND
 
   serve                     run the server (the default)
   migrate                   only bring the database up to date
+  config:check              read the settings and stop, with what is wrong in them; systemctl reload
+                            does this first
   domain:add DOMAIN         receive mail for a domain
   domain:dns DOMAIN         show the DNS records the domain needs
   domain:catch-all DOMAIN ADDRESS|none  give mail for addresses that do not exist to the account of ADDRESS,
@@ -172,7 +175,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 
 	// The number of arguments each command takes.
 	count, known := map[string][2]int{
-		"serve": {0, 0}, "migrate": {0, 0}, "version": {0, 0}, "help": {0, 0},
+		"serve": {0, 0}, "migrate": {0, 0}, "config:check": {0, 0}, "version": {0, 0}, "help": {0, 0},
 		"domain:add": {1, 1}, "domain:dns": {1, 1}, "domain:catch-all": {2, 2}, "domain:alias": {2, 2}, "domain:remove": {1, 1},
 		"account:add": {1, 2}, "account:password": {1, 1}, "account:remove": {1, 1}, "account:send-as": {2, 2}, "account:limit": {2, 2}, "address:add": {2, 2}, "address:remove": {1, 1},
 		"key:add": {1, 1}, "key:remove": {1, 1}, "key:list": {0, 0},
@@ -197,12 +200,23 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if err != nil {
 		return err
 	}
-	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: c.LogLevel}))
+	if command == "config:check" {
+		return nil
+	}
+	level := new(slog.LevelVar)
+	level.Set(c.LogLevel)
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	if command == "serve" {
 		if err := refuseRoot(c.DataDir); err != nil {
 			return err
 		}
-		return server.Run(ctx, c, version, log)
+		// systemctl reload: the settings again, instead of the end that SIGHUP is otherwise.
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		defer signal.Stop(hup)
+		return server.Run(ctx, c, version, log, server.Reload{
+			Signal: hup, Load: func() (config.Config, error) { return config.Load(*file) }, Level: level,
+		})
 	}
 	if err := becomeOwner(c.DataDir); err != nil {
 		return err
