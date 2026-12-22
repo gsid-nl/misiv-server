@@ -5,10 +5,11 @@ start with `#` are skipped, and a value can be in quotes. The package puts the s
 servers need in there, turned off with a `#` in front, with what they do. Only root and the server
 can read the file, because there are passwords in it.
 
-Both services read the file when they start. After a change, restart them:
+Both services read the file when they start. After a change, restart the server, and
+`misiv-queue` restarts with it:
 
 ```sh
-systemctl restart misiv-server misiv-queue
+systemctl restart misiv-server
 ```
 
 A name that the server does not know, or one that is there twice, stops it with the number of the
@@ -43,9 +44,10 @@ The services set `MISIV_ROLES` themselves in this way, and `misiv-queue` its own
 | `MISIV_DATABASE_MAX_CONNECTIONS` | `100` | size of the connection pool; each message that comes in or is sent holds one until the database has it on its disk. The database must allow them all: MariaDB and MySQL allow 151 connections unless `max_connections` says otherwise |
 | `MISIV_DATA_DIR` | `/var/lib/misiv-server` | where the messages are |
 
-The server can only write in `/var/lib/misiv-server`. For another directory: stop both services,
-copy what is there with `cp -a /var/lib/misiv-server /srv/mail`, set `MISIV_DATA_DIR`, and tell
-systemd about it with `systemctl edit misiv-server` and `systemctl edit misiv-queue`:
+The server can only write in `/var/lib/misiv-server`. For another directory: stop the server with
+`systemctl stop misiv-server`, which stops `misiv-queue` too, copy what is there with
+`cp -a /var/lib/misiv-server /srv/mail`, set `MISIV_DATA_DIR`, and tell systemd about it with
+`systemctl edit misiv-server` and `systemctl edit misiv-queue`:
 
 ```ini
 [Service]

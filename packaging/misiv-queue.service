@@ -5,6 +5,9 @@ Documentation=https://github.com/gsid-nl/misiv-server/blob/main/docs/install.md
 # the server stops, and systemd starts it again until it is.
 After=network-online.target nss-lookup.target mariadb.service mysql.service lessormq.service
 Wants=network-online.target
+# A restart or stop of misiv-server is one of this service too, so that both read new settings.
+# This one can still restart by itself while misiv-server works.
+PartOf=misiv-server.service
 StartLimitIntervalSec=0
 
 [Service]

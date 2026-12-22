@@ -39,8 +39,8 @@ administrator or a control panel needs to do.
 
 - **One program, several roles.** The package runs two services: `misiv-server` for what clients
   and other servers connect to, and `misiv-queue` for the queue folder, delivery and the rest, so
-  that each can restart while the other works. A larger installation runs some of the roles on
-  other servers, with the same program.
+  that the second can restart while the first works. A restart of `misiv-server` restarts both. A
+  larger installation runs some of the roles on other servers, with the same program.
 
 ## Installing
 
