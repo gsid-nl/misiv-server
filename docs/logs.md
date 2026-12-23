@@ -86,8 +86,10 @@ journalctl -u misiv-server -o cat --since yesterday | jq -cR 'fromjson? | select
 `recipient refused` says why the address was not taken, such as that it does not exist or that
 the mailbox is full, and `message refused` why the whole message was not, such as DMARC or spam.
 `reason` is the answer that the other server got. A message that came in but went to Junk has
-`junk` or `own_filter` in its line `message received`. No line at all means that the other server
-never got this far: then its own log, or the report that the sender got, tells why.
+`junk` or `own_filter` in its line `message received`. `spam_score` has the score of the own filter
+of every recipient that has one, also when it was too low for Junk, so a spam that came through
+can be explained. No line at all means that the other server never got this far: then its own
+log, or the report that the sender got, tells why.
 
 What was refused or went to Junk as spam is also kept per day, for 90 days: see
 [Blocked mail](admin-api.md#blocked-mail).
@@ -161,7 +163,7 @@ Mail from other servers (`smtp-in`):
 
 | `msg` | | Fields |
 |---|---|---|
-| `message received` | the message is on the disk, and the other server heard yes | `ip`, `id`, `helo`, `from`, `to` (a list), `size`, `spf`, `dkim`, `dmarc`, `arc`. When there is one: `junk` why it went to Junk, `own_filter` the recipients whose own filter took it for spam, `forwarded` where it went on to, `filter` what [another spam filter](configuration.md#receiving-and-spam) said, `trusted` when it came from `MISIV_TRUSTED_NETWORKS` |
+| `message received` | the message is on the disk, and the other server heard yes | `ip`, `id`, `helo`, `from`, `to` (a list), `size`, `spf`, `dkim`, `dmarc`, `arc`. When there is one: `junk` why it went to Junk, `own_filter` the recipients whose own filter took it for spam, `spam_score` the score of the own filter of each recipient that has one (Junk from 0.95), `forwarded` where it went on to, `filter` what [another spam filter](configuration.md#receiving-and-spam) said, `trusted` when it came from `MISIV_TRUSTED_NETWORKS` |
 | `message refused` | the whole message was refused, or has to be tried again | the same, and `reason` |
 | `recipient refused` | an address was not taken | `ip`, `from`, `to`, `reason` |
 | `the connection broke off in a message` | the other server went away before the end | `ip`, `id`, `from`, `to` |

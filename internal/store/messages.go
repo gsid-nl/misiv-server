@@ -348,7 +348,7 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 	if role == RoleInbox {
 		if queued {
 			out.Junk = junk
-		} else if out.Junk, err = s.judge(ctx, to, accounts, message); err != nil {
+		} else if out.Junk, _, err = s.judge(ctx, to, accounts, message); err != nil {
 			return Arrival{}, err
 		}
 		forwards = withoutJunk(forwards, to.Forwards, out.Junk)

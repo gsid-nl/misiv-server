@@ -73,6 +73,9 @@ type session struct {
 	junk     []string
 	verdict  string
 	junkHere []string
+	// scores is how sure the own filter of each recipient that has one is that it is spam, for
+	// the log: also when that is not enough for Junk.
+	scores []string
 	// spam: the message is refused as spam, for the statistics.
 	spam bool
 	// allowed: a recipient takes everything from the author, so it is not refused as spam.
@@ -87,6 +90,7 @@ type session struct {
 func (s *session) Reset() {
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
 	s.junk, s.verdict, s.junkHere, s.spam, s.allowed, s.refusedFor, s.noted = nil, "", nil, false, false, "", nil
+	s.scores = nil
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -210,6 +214,9 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 	}
 	if s.verdict != "" {
 		log = log.With("filter", s.verdict)
+	}
+	if len(s.scores) > 0 {
+		log = log.With("spam_score", s.scores)
 	}
 	domains := make([]string, len(s.recipients))
 	for i, r := range s.recipients {
@@ -420,11 +427,11 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	}); err != nil {
 		return &result, size, err
 	}
-	judged, err := s.Store.Judge(ctx, route, role, stored)
+	judged, scores, err := s.Store.Judge(ctx, route, role, stored)
 	if err != nil {
 		return &result, size, err
 	}
-	s.junkHere = s.junkFor(judged)
+	s.junkHere, s.scores = s.junkFor(judged), s.scored(scores)
 	junk := judged
 	if len(s.junk) > 0 && role == store.RoleInbox {
 		// Spam for everybody, but for those who take everything from the author.

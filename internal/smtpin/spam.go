@@ -227,19 +227,29 @@ func (s *session) keepSpam(route *store.Route, allowed []uint64) error {
 
 // junkFor names the recipients whose own filter took the message for spam, for the log.
 func (s *session) junkFor(junk map[uint64]float64) []string {
-	var list []string
 	for _, account := range slices.Sorted(maps.Keys(junk)) {
-		to := ""
-		for _, r := range s.recipients {
-			if slices.Contains(r.route.Accounts, account) {
-				to = r.address
-				break
-			}
-		}
-		list = append(list, fmt.Sprintf("%s (%.3f)", to, junk[account]))
-		stats.Count(stats.InOwnSpam, stats.DomainOf(to))
+		stats.Count(stats.InOwnSpam, stats.DomainOf(s.recipientOf(account)))
+	}
+	return s.scored(junk)
+}
+
+// scored gives the scores of accounts as the recipients they are, for the log.
+func (s *session) scored(scores map[uint64]float64) []string {
+	var list []string
+	for _, account := range slices.Sorted(maps.Keys(scores)) {
+		list = append(list, fmt.Sprintf("%s (%.3f)", s.recipientOf(account), scores[account]))
 	}
 	return list
+}
+
+// recipientOf gives the address that brought the message to an account.
+func (s *session) recipientOf(account uint64) string {
+	for _, r := range s.recipients {
+		if slices.Contains(r.route.Accounts, account) {
+			return r.address
+		}
+	}
+	return ""
 }
 
 // statsDomains gives the domains of the recipients, for the statistics.

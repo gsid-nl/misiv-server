@@ -51,23 +51,24 @@ func (s *Store) number(ctx context.Context, o *NewOutgoing) (err error) {
 }
 
 // Judge tells which accounts take a message for spam, as Deliver does, before it goes to the
-// queue folder: DeliverQueued gets what it says.
-func (s *Store) Judge(ctx context.Context, to Route, role string, content *blob.Spool) (map[uint64]float64, error) {
+// queue folder: DeliverQueued gets what it says. scores is how sure the filter of each account
+// that looked at it is, for the log.
+func (s *Store) Judge(ctx context.Context, to Route, role string, content *blob.Spool) (junk, scores map[uint64]float64, err error) {
 	if role != RoleInbox || to.Trusted || len(to.Accounts) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	shared, err := s.sharedFilter(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !shared && len(to.Taught) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	accounts := slices.Clone(to.Accounts)
 	slices.Sort(accounts)
 	message, err := s.read(content)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return s.judge(ctx, to, slices.Compact(accounts), message)
 }

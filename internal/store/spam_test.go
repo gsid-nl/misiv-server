@@ -269,12 +269,17 @@ func TestFilter(t *testing.T) {
 	}
 	// Before the queue folder it is judged the same.
 	for body, want := range map[string]int{spamText(100): 1, hamText(200): 0} {
-		if got, err := f.Judge(f.ctx, to, RoleInbox, f.spool(body)); err != nil || len(got) != want || want == 1 && got[f.account] < bayes.Spam {
+		got, scores, err := f.Judge(f.ctx, to, RoleInbox, f.spool(body))
+		if err != nil || len(got) != want || want == 1 && got[f.account] < bayes.Spam {
 			t.Errorf("judged %v, %v", got, err)
 		}
+		// The score is there also when it is not spam, for the log.
+		if score, ok := scores[f.account]; !ok || want == 1 && score != got[f.account] || want == 0 && score >= bayes.Spam {
+			t.Errorf("scores %v for %v", scores, got)
+		}
 	}
-	if got, err := f.Judge(f.ctx, to, RoleSent, f.spool(spamText(100))); err != nil || len(got) != 0 {
-		t.Errorf("judged for Sent: %v, %v", got, err)
+	if got, scores, err := f.Judge(f.ctx, to, RoleSent, f.spool(spamText(100))); err != nil || len(got) != 0 || len(scores) != 0 {
+		t.Errorf("judged for Sent: %v, %v, %v", got, scores, err)
 	}
 	if n := len(f.list(grace, f.mailbox(grace, RoleInbox))); n != 1 {
 		t.Errorf("another account, which learned nothing, has %d in its inbox", n)
