@@ -47,6 +47,9 @@ func TestDovecot(t *testing.T) {
 	for _, name := range []string{".Sent", ".Archief.2023", ".&AMk-t&AOk-", ".Junk", ".Ali ", ".Junk "} {
 		folder(t, filepath.Join(root, name))
 	}
+	// What Dovecot keeps for duplicates is no folder, even with a cur in it.
+	write(t, filepath.Join(root, ".dovecot.lda-dupes"), "dupes\n")
+	folder(t, filepath.Join(root, ".dovecot.lda-dupes.locks"))
 	write(t, filepath.Join(root, ".Sent", "dovecot-uidlist"), "1 1600000000 8\n3 1600000003.M3P3.host\n")
 	write(t, filepath.Join(root, ".Sent", "cur", "1600000003.M3P3.host:2,ST"), "sent\n")
 	write(t, filepath.Join(root, "subscriptions"), "V\t2\nSent\nArchief\t2023\nAli \n")

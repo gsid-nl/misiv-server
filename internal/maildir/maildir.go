@@ -56,7 +56,9 @@ func Folders(root string) ([]Folder, error) {
 	var trimmed []int
 	for _, entry := range entries {
 		name, ok := strings.CutPrefix(entry.Name(), ".")
-		if !ok || name == "" || name == "." {
+		// .dovecot.lda-dupes is the list of Dovecot of the messages it delivered, with a
+		// directory .dovecot.lda-dupes.locks next to it: no folders of the account.
+		if !ok || name == "" || name == "." || strings.HasPrefix(name, "dovecot.lda-dupes") {
 			continue
 		}
 		dir := filepath.Join(root, entry.Name())
