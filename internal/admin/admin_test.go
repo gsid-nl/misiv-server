@@ -26,8 +26,11 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/auth"
+	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/blocklist"
 	"github.com/gsid-nl/misiv-server/internal/changes"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/testblobs"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
@@ -41,6 +44,8 @@ type fixture struct {
 	log    *bytes.Buffer
 	queue  early
 	folder *queuedir.Dir
+	// scanned is the last message to scan.
+	scanned smtpin.ScanRequest
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -63,9 +68,22 @@ func newFixtureWith(t *testing.T, has *store.DirectoryHas) *fixture {
 	}
 	// It can still be making its next log file when the test ends.
 	t.Cleanup(func() { f.folder.Close() })
+	spooler, err := blob.NewSpooler(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := func(_ context.Context, r smtpin.ScanRequest) (smtpin.ScanResult, error) {
+		f.scanned = r
+		if r.To == "nobody@example.com" {
+			return smtpin.ScanResult{}, smtpin.ErrNotHere
+		}
+		score := 0.5
+		return smtpin.ScanResult{Outcome: "junk", Reasons: []string{"blocklist junk.example"}, Author: "ada@example.org",
+			Servers: []blocklist.Listing{{List: "junk.example"}}, Shared: store.FilterScore{Limit: 0.99, Spam: 3, Ham: 4}, Own: &score}, nil
+	}
 	server := httptest.NewServer(New(Options{
 		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Folder: f.folder, Directory: has,
-		Log: slog.New(slog.NewTextHandler(f.log, nil)),
+		Scan: scan, Spooler: spooler, Log: slog.New(slog.NewTextHandler(f.log, nil)),
 	}))
 	t.Cleanup(server.Close)
 	f.url = server.URL
@@ -692,6 +710,35 @@ func TestSpamHistory(t *testing.T) {
 		step{"GET /v1/spam/throughput?from=2026-12-01T00:00:00Z&to=2026-12-15T00:00:00Z&step=60", "", `400 {"error": "invalid"}`},
 		step{"GET /v1/spam/throughput?from=2026-12-15T00:00:00Z&to=2026-12-14T00:00:00Z", "", `400 {"error": "invalid"}`},
 	)
+}
+
+func TestSpamScan(t *testing.T) {
+	f := newFixture(t)
+	f.steps(
+		step{"POST /v1/spam/scan?ip=::ffff:192.0.2.1&helo=mx.example.org&from=ada@example.org&to=grace@example.com", "From: ada@example.org\n\nhello\n",
+			`200 {"outcome": "junk", "reasons": ["blocklist junk.example"], "answer": null, "author": "ada@example.org",
+			"spf": {"result": "none", "domain": null}, "dkim": [], "dmarc": {"result": "none"}, "arc": {"result": "none"},
+			"servers": [{"list": "junk.example", "reason": null, "refuse": false}], "young": null, "filter": null,
+			"shared": {"judged": false, "score": null, "limit": 0.99, "spam": 3, "ham": 4}, "own": 0.5}`},
+	)
+	if r := f.scanned; r.IP.String() != "::ffff:192.0.2.1" || r.Helo != "mx.example.org" || r.MailFrom != "ada@example.org" || r.To != "grace@example.com" ||
+		string(r.Content) != "From: ada@example.org\n\nhello\n" {
+		t.Errorf("scanned %+v", r)
+	}
+	f.steps(
+		step{"POST /v1/spam/scan?to=nobody@example.com", "From: ada@example.org\n\nhello\n", `400 {"error": "invalid", "message": "to is a recipient here"}`},
+		step{"POST /v1/spam/scan?ip=nonsense", "From: ada@example.org\n\nhello\n", `400 {"error": "invalid"}`},
+		step{"POST /v1/spam/scan", "", `400 {"error": "invalid"}`},
+		step{"POST /v1/spam/learn?spam=true", "From: shop@pills.example\nSubject: pills\n\ncheap pills\n", `200 {"spam": true, "learned": true}`},
+		step{"POST /v1/spam/learn?spam=true", "From: shop@pills.example\r\nSubject: pills\r\n\r\ncheap pills\r\n", `200 {"spam": true, "learned": false}`},
+		step{"POST /v1/spam/learn?spam=false", "From: shop@pills.example\nSubject: pills\n\ncheap pills\n", `200 {"spam": false, "learned": true}`},
+		step{"POST /v1/spam/learn", "From: shop@pills.example\n\ncheap pills\n", `400 {"error": "invalid"}`},
+	)
+	// A message can be larger than other requests.
+	large := "From: ada@example.org\n\n" + strings.Repeat("hello\n", 300_000)
+	if status, answer := f.do("POST", "/v1/spam/scan", large); status != http.StatusOK {
+		t.Errorf("a large message: %d %s", status, answer)
+	}
 }
 
 func TestDirectory(t *testing.T) {

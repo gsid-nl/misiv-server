@@ -58,8 +58,10 @@ type fixture struct {
 	dns        testdns.Records
 	addr       string
 	ada, grace uint64
-	stop       func()
-	stopped    chan error
+	// options are those of the server.
+	options *Options
+	stop    func()
+	stopped chan error
 }
 
 func newFixture(t *testing.T, change func(*Options)) *fixture {
@@ -116,6 +118,7 @@ func newFixture(t *testing.T, change func(*Options)) *fixture {
 	}
 	f.addr = listener.Addr().String()
 	ctx, f.stop = context.WithCancel(ctx)
+	f.options = &o
 	go func() { f.stopped <- Serve(ctx, listener, o) }()
 	t.Cleanup(f.stop)
 	return f

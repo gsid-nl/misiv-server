@@ -564,6 +564,45 @@ domains and domains here had the most, again with `domain`, `ip`, `sender` and `
 Each list has the 25 with the most. A server and a sender count messages, by their outcome; a
 domain counts its recipients, each with its own outcome. The sender of a bounce is `""`.
 
+## Scan a message, and teach the filter of everybody
+
+The body is a message as it came in, with its headers, up to 25 MB. Lines may end in LF or CRLF.
+
+| | |
+|---|---|
+| `POST /v1/spam/scan` | judge it as smtp-in would, without SPF |
+| `POST /v1/spam/scan?ip=192.0.2.1&helo=mail.example.org&from=ada@example.org&to=grace@example.com` | from that server, which said that helo, with that envelope sender, to that recipient here |
+| `POST /v1/spam/learn?spam=true` | the filter of everybody learns that it is spam; `false`: that it is not |
+
+Nothing is delivered and nothing is noted in the history: a scan only says what would happen. With
+`to` the policy and the filter of that recipient count too, and `own` is the score of the filter of
+its account; `to` has to be a recipient here. Without `ip` there is no SPF and no blocklist of
+servers.
+
+```json
+{"outcome": "junk", "reasons": ["blocklist bl.spamcop.net", "own filter"], "answer": null, "author": "ada@example.org",
+ "spf": {"result": "pass", "domain": "example.org", "helo": false, "reason": null},
+ "dkim": [{"domain": "example.org", "result": "pass", "reason": null}],
+ "dmarc": {"result": "pass", "domain": "example.org", "forwarded": false},
+ "arc": {"result": "none", "reason": null},
+ "servers": [{"list": "bl.spamcop.net", "reason": null, "refuse": false}],
+ "young": "example.org (20 days)", "filter": null,
+ "shared": {"judged": true, "score": 0.997, "limit": 0.95, "spam": 4120, "ham": 9300}, "own": 0.997}
+```
+
+`outcome` is `inbox`, `junk`, `refused` or `deferred`, `reasons` say why as in the history, and
+`answer` is what smtp-in would answer when it refuses or defers. Viruses and attachments are not
+looked at. `young` is the youngest domain of the sender and the author with its age, when it was
+registered a short while ago; `filter` is what the other filter (`MISIV_SPAM_FILTER`) said.
+`shared` has the score of the filter of everybody, the limit it is spam from (lower for a young
+domain), and how many messages it learned from: it judges only when it has enough. `own` is the
+score that the account of `to` goes by: what its own filter learned, with what the filter of
+everybody learned when the account uses that. It is null without `to`, or when neither learned
+enough.
+
+Learning answers `{"spam": true, "learned": true}`; `learned` is false when it had learned that of
+this message already. Learning the other way changes what it learned.
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.

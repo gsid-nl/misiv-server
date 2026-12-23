@@ -336,6 +336,26 @@ func (s *Server) apply(c config.Config, level *slog.LevelVar) error {
 	return nil
 }
 
+// scanner judges messages for the admin API as smtp-in does: with the options of smtp-in when it
+// runs in this process, which change when the settings are read again, or else with its own.
+func (s *Server) scanner(log *slog.Logger) (func(context.Context, smtpin.ScanRequest) (smtpin.ScanResult, error), error) {
+	own := smtpin.Options{Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler, Store: s.Store, DNS: net.DefaultResolver, Log: log}
+	if err := receive(&own, s.config); err != nil {
+		return nil, err
+	}
+	var err error
+	if own.Filter, err = s.filter(); err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, r smtpin.ScanRequest) (smtpin.ScanResult, error) {
+		o := &own
+		if p := s.receiving.Load(); p != nil {
+			o = p
+		}
+		return o.Scan(ctx, r)
+	}, nil
+}
+
 // filter gives the spam filter besides this server, or nil.
 func (s *Server) filter() (*filter.Client, error) {
 	if s.config.FilterURL == "" {
@@ -581,7 +601,11 @@ func startAdmin(s *Server) (func(context.Context) error, error) {
 	if err != nil {
 		return nil, err
 	}
-	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Folder: s.folder, Log: log}
+	scan, err := s.scanner(log)
+	if err != nil {
+		return nil, err
+	}
+	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Folder: s.folder, Scan: scan, Spooler: s.spooler, Log: log}
 	if s.directory != nil {
 		has := s.directory.Has()
 		options.Directory = &has

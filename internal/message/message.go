@@ -231,3 +231,8 @@ func (n *Normalizer) Flush() error {
 	}
 	return n.write()
 }
+
+// CRLF gives a message whose lines end in LF, or in CRLF already, with CRLF line ends.
+func CRLF(content []byte) []byte {
+	return bytes.ReplaceAll(bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n")), []byte("\n"), []byte("\r\n"))
+}

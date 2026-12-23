@@ -6,6 +6,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,13 +17,16 @@ import (
 	"strings"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/smtpin"
 	"github.com/gsid-nl/misiv-server/internal/store"
 )
 
 const (
-	// maxBody is the size of the largest request.
-	maxBody = 1 << 20
+	// maxBody is the size of the largest request, and maxMessage of a message to scan or learn from.
+	maxBody    = 1 << 20
+	maxMessage = 25 << 20
 	// maxPage is how many domains or accounts are in one answer.
 	maxPage = 1000
 )
@@ -42,7 +46,11 @@ type Options struct {
 	// Directory tells what comes from the directory (MISIV_DIRECTORY_URL), which is not changed
 	// here; nil when there is none.
 	Directory *store.DirectoryHas
-	Log       *slog.Logger
+	// Scan judges a message as smtp-in does, and Spooler holds one to learn from; nil when there
+	// is none.
+	Scan    func(context.Context, smtpin.ScanRequest) (smtpin.ScanResult, error)
+	Spooler *blob.Spooler
+	Log     *slog.Logger
 }
 
 type handler struct{ Options }
@@ -120,6 +128,8 @@ func New(o Options) http.Handler {
 		"GET /v1/spam/history/{id}":          h.showSpamHistory,
 		"GET /v1/spam/throughput":            h.spamThroughput,
 		"GET /v1/spam/status":                h.spamStatus,
+		"POST /v1/spam/scan":                 h.spamScan,
+		"POST /v1/spam/learn":                h.spamLearn,
 		"GET /v1/accounts/{address}/clients": h.accountClients,
 
 		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,
@@ -182,7 +192,11 @@ func problemOf(err error) *problem {
 // serve lets only requests in that have a key, does what they ask and writes the answer.
 func (h *handler) serve(w http.ResponseWriter, r *http.Request, do func(r *http.Request) (answer, error)) {
 	log := h.Log.With("method", r.Method, "path", r.URL.Path, "ip", r.RemoteAddr)
-	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	limit := int64(maxBody)
+	if strings.HasPrefix(r.URL.Path, "/v1/spam/scan") || strings.HasPrefix(r.URL.Path, "/v1/spam/learn") {
+		limit = maxMessage
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var a answer
 	key, err := h.key(r)
 	if err == nil {

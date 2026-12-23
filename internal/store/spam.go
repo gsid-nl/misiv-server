@@ -228,6 +228,13 @@ func (s *Store) learnForEverybody(ctx context.Context, tx *sql.Tx, l *lesson) er
 	if all+1 < mostShared {
 		return nil
 	}
+	return s.halveShared(ctx, tx, kind)
+}
+
+// halveShared has the filter of everybody count what it knows of a kind (spam or ham) for half,
+// once it knows mostShared of them: so what is new counts more, and the words that nobody uses any
+// more go.
+func (s *Store) halveShared(ctx context.Context, tx *sql.Tx, kind string) error {
 	for _, query := range []string{
 		"UPDATE spam_words SET " + kind + " = FLOOR(" + kind + " / 2) WHERE account_id = ? AND " + kind + " > 0",
 		"DELETE FROM spam_words WHERE account_id = ? AND spam = 0 AND ham = 0",

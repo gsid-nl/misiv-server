@@ -189,18 +189,34 @@ func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, re
 // judgeAge looks at when the domains of the sender and of the author were registered. One that is
 // new makes the message spam; one that is young goes in s.young, so the own filter needs less.
 func (s *session) judgeAge(ctx context.Context, author string) error {
-	if s.Registered == nil || s.NewDomain <= 0 && s.YoungDomain <= 0 {
-		return nil
+	said, isNew, young, err := s.age(ctx, s.from, author)
+	switch {
+	case err != nil:
+		return err
+	case isNew:
+		s.junk = append(s.junk, "new domain "+said)
+		s.young = said
+	case young:
+		s.young = said
+	}
+	return nil
+}
+
+// age tells of the youngest of the domains of the sender and of the author whether it was
+// registered a short while ago: new (NewDomain) or young (YoungDomain), with its name and age.
+func (o *Options) age(ctx context.Context, from, author string) (said string, isNew, young bool, err error) {
+	if o.Registered == nil || o.NewDomain <= 0 && o.YoungDomain <= 0 {
+		return "", false, false, nil
 	}
 	var domains []string
-	for _, name := range []string{s.from, author} {
+	for _, name := range []string{from, author} {
 		d := blocklist.Registered(name[strings.LastIndexByte(name, '@')+1:])
 		if d == "" || slices.Contains(domains, d) {
 			continue
 		}
 		// Mail from here, also through another server, is not new for anybody.
-		if here, err := s.Store.HasDomain(ctx, d); err != nil {
-			return err
+		if here, err := o.Store.HasDomain(ctx, d); err != nil {
+			return "", false, false, err
 		} else if !here {
 			domains = append(domains, d)
 		}
@@ -208,7 +224,7 @@ func (s *session) judgeAge(ctx context.Context, author string) error {
 	registered := make([]time.Time, len(domains))
 	var wg sync.WaitGroup
 	for i, d := range domains {
-		wg.Go(func() { registered[i] = s.Registered(ctx, d) })
+		wg.Go(func() { registered[i] = o.Registered(ctx, d) })
 	}
 	wg.Wait()
 	now := time.Now()
@@ -219,27 +235,30 @@ func (s *session) judgeAge(ctx context.Context, author string) error {
 		}
 	}
 	if youngest == "" {
-		return nil
+		return "", false, false, nil
 	}
 	age := now.Sub(at)
-	said := fmt.Sprintf("%s (%d days)", youngest, int(age.Hours()/24))
-	switch {
-	case s.NewDomain > 0 && age < s.NewDomain:
-		s.junk = append(s.junk, "new domain "+said)
-		s.young = said
-	case s.YoungDomain > 0 && age < s.YoungDomain:
-		s.young = said
-	}
-	return nil
+	said = fmt.Sprintf("%s (%d days)", youngest, int(age.Hours()/24))
+	isNew = o.NewDomain > 0 && age < o.NewDomain
+	young = !isNew && o.YoungDomain > 0 && age < o.YoungDomain
+	return said, isNew, young, nil
 }
 
 // judgeDomains looks for the domains of the sender and of the links on blocklists.
 func (s *session) judgeDomains(ctx context.Context, incoming *blob.Spool) error {
+	junk, err := s.listedDomains(ctx, s.from, incoming)
+	s.junk = append(s.junk, junk...)
+	return err
+}
+
+// listedDomains gives why a message is spam for the domains of the sender (from, From and
+// Reply-To) and of its links that are on blocklists, which are not of this server.
+func (o *Options) listedDomains(ctx context.Context, from string, incoming *blob.Spool) ([]string, error) {
 	parsed, err := message.Parse(incoming.Reader())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	names := []string{s.from}
+	names := []string{from}
 	for _, a := range slices.Concat(parsed.From, parsed.ReplyTo) {
 		names = append(names, a.Email)
 	}
@@ -248,18 +267,19 @@ func (s *session) judgeDomains(ctx context.Context, incoming *blob.Spool) error 
 	}
 	links, err := parsed.Links(incoming.Reader())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, l := range s.DomainsListed(ctx, append(names, links...)) {
+	var junk []string
+	for _, l := range o.DomainsListed(ctx, append(names, links...)) {
 		// People here write to each other about it, and every answer to a message from here can have a
 		// link to it.
-		if here, err := s.Store.HasDomain(ctx, l.Domain); err != nil {
-			return err
+		if here, err := o.Store.HasDomain(ctx, l.Domain); err != nil {
+			return nil, err
 		} else if !here {
-			s.junk = append(s.junk, "blocklist "+l.List+" has "+l.Domain)
+			junk = append(junk, "blocklist "+l.List+" has "+l.Domain)
 		}
 	}
-	return nil
+	return junk, nil
 }
 
 // keepSpam takes the forwards out of the route of a message that is spam: the other server
