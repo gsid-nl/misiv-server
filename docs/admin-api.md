@@ -528,6 +528,23 @@ young domain), or null without one. `reasons` are those of package blocked (`blo
 `milliseconds` how long the server took from the end of the message to the answer. `counts` are of
 the same messages whatever their outcome, so a page with `outcome` still has the others.
 
+The throughput counts the same messages per outcome over time, with the same `domain`, `ip`,
+`sender` and `q`:
+
+| | |
+|---|---|
+| `GET /v1/spam/throughput` | every 10 minutes of the last 24 hours |
+| `GET /v1/spam/throughput?from=2026-12-23T09:00:00Z&to=2026-12-23T10:00:00Z&step=60` | every minute of that hour; `step` is in seconds, whole minutes up to a day, and there are at most 1500 |
+
+```json
+{"from": "2026-12-23T09:00:00Z", "to": "2026-12-23T10:01:00Z", "step": 60,
+ "domain": null, "ip": null, "sender": null, "q": null,
+ "outcomes": {"inbox": [3, 0, 5], "junk": [0, 1, 0], "refused": [12, 9, 14], "deferred": [0, 0, 0]}}
+```
+
+`from` and `to` become whole steps, and the last step is the one with `to` in it. Each list has a
+number for every step from `from`.
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.

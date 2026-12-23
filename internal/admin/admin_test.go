@@ -676,6 +676,13 @@ func TestSpamHistory(t *testing.T) {
 		step{"GET /v1/spam/history/1", "", `200 {"id": 1, "logId": "abc", "to": [{"address": "ada@example.com"}]}`},
 		step{"GET /v1/spam/history/3", "", `404 {"error": "not_found"}`},
 		step{"GET /v1/spam/history/x", "", `404 {"error": "not_found"}`},
+		step{"GET /v1/spam/throughput?from=2026-12-15T09:58:00Z&to=2026-12-15T10:03:00Z&step=120", "", `200 {"from": "2026-12-15T09:58:00Z", "to": "2026-12-15T10:04:00Z",
+			"step": 120, "outcomes": {"inbox": [0, 0, 0], "junk": [0, 1, 0], "refused": [0, 1, 0], "deferred": [0, 0, 0]}}`},
+		step{"GET /v1/spam/throughput?from=2026-12-15T09:00:00Z&to=2026-12-15T11:00:00Z&step=3600&ip=192.0.2.1", "", `200 {"ip": "192.0.2.1",
+			"outcomes": {"junk": [0, 1, 0], "refused": [0, 0, 0]}}`},
+		step{"GET /v1/spam/throughput?step=30", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/spam/throughput?from=2026-12-01T00:00:00Z&to=2026-12-15T00:00:00Z&step=60", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/spam/throughput?from=2026-12-15T00:00:00Z&to=2026-12-14T00:00:00Z", "", `400 {"error": "invalid"}`},
 	)
 }
 

@@ -288,3 +288,36 @@ func (s *Store) RemoveOldSpamHistory(ctx context.Context, keep time.Duration) er
 		}
 	}
 }
+
+// SpamHistoryMinute is how many messages of the spam history had an outcome in a minute.
+type SpamHistoryMinute struct {
+	Minute  time.Time
+	Outcome string
+	Count   int64
+}
+
+// SpamHistoryMinutes counts the messages of the filter per minute and outcome, from from up to to,
+// whatever the outcome of the filter is. Minutes without any are not in it.
+func (s *Store) SpamHistoryMinutes(ctx context.Context, f SpamHistoryFilter, from, to time.Time) ([]SpamHistoryMinute, error) {
+	f.Before = 0
+	where, args := f.where(s, false)
+	rows, err := s.db.QueryContext(ctx, "SELECT CAST(h.at AS CHAR(16)), h.outcome, COUNT(*) FROM spam_history h WHERE "+where+
+		" AND h.at >= ? AND h.at < ? GROUP BY 1, 2", append(args, from.UTC(), to.UTC())...)
+	if err != nil {
+		return nil, err
+	}
+	var list []SpamHistoryMinute
+	err = scanAll(rows, func() error {
+		var m SpamHistoryMinute
+		var minute string
+		if err := rows.Scan(&minute, &m.Outcome, &m.Count); err != nil {
+			return err
+		}
+		if m.Minute, err = time.Parse("2006-01-02 15:04", minute); err != nil {
+			return fmt.Errorf("a minute of the spam history: %w", err)
+		}
+		list = append(list, m)
+		return nil
+	})
+	return list, err
+}

@@ -75,34 +75,13 @@ func historyEntryOf(h store.SpamHistory) historyEntry {
 // subject, the sender, From or the Message-ID. before goes on from the last of a page, which is
 // next. counts are the numbers of each outcome of the same messages, whatever the outcome.
 func (h *handler) spamHistory(r *http.Request) (answer, error) {
+	f, err := h.historyFilter(r)
+	if err != nil {
+		return answer{}, err
+	}
 	q := r.URL.Query()
-	var f store.SpamHistoryFilter
-	var err error
-	if text := q.Get("domain"); text != "" {
-		if f.Domain, err = parseDomain(text); err != nil {
-			return answer{}, err
-		}
-		if _, err := h.Store.Domain(r.Context(), f.Domain); err != nil {
-			return answer{}, err
-		}
-	}
-	if text := q.Get("ip"); text != "" {
-		ip, err := netip.ParseAddr(text)
-		if err != nil {
-			return answer{}, invalid("ip is an IP address, such as 192.0.2.1")
-		}
-		f.IP = ip.Unmap().String()
-	}
-	if text := q.Get("sender"); text != "" {
-		if f.Sender, err = parseDomain(text); err != nil {
-			return answer{}, err
-		}
-	}
 	if f.Outcome = q.Get("outcome"); f.Outcome != "" && !slices.Contains(historyOutcomes, f.Outcome) {
 		return answer{}, invalid("outcome is inbox, junk, refused or deferred")
-	}
-	if f.Search = q.Get("q"); len(f.Search) > 200 {
-		return answer{}, invalid("q is at most 200 bytes")
 	}
 	if text := q.Get("before"); text != "" {
 		if f.Before, err = strconv.ParseUint(text, 10, 64); err != nil || f.Before == 0 {
@@ -138,6 +117,94 @@ func (h *handler) spamHistory(r *http.Request) (answer, error) {
 	return answer{http.StatusOK, map[string]any{
 		"domain": optional(f.Domain), "ip": optional(f.IP), "sender": optional(f.Sender), "outcome": optional(f.Outcome), "q": optional(f.Search),
 		"counts": counts, "entries": entries, "next": next,
+	}}, nil
+}
+
+// historyFilter gives the filter of a request on the spam history: domain, ip, sender and q.
+func (h *handler) historyFilter(r *http.Request) (store.SpamHistoryFilter, error) {
+	q := r.URL.Query()
+	var f store.SpamHistoryFilter
+	var err error
+	if text := q.Get("domain"); text != "" {
+		if f.Domain, err = parseDomain(text); err != nil {
+			return f, err
+		}
+		if _, err := h.Store.Domain(r.Context(), f.Domain); err != nil {
+			return f, err
+		}
+	}
+	if text := q.Get("ip"); text != "" {
+		ip, err := netip.ParseAddr(text)
+		if err != nil {
+			return f, invalid("ip is an IP address, such as 192.0.2.1")
+		}
+		f.IP = ip.Unmap().String()
+	}
+	if text := q.Get("sender"); text != "" {
+		if f.Sender, err = parseDomain(text); err != nil {
+			return f, err
+		}
+	}
+	if f.Search = q.Get("q"); len(f.Search) > 200 {
+		return f, invalid("q is at most 200 bytes")
+	}
+	return f, nil
+}
+
+// mostSteps is how many parts the time of the throughput has at most.
+const mostSteps = 1500
+
+// spamThroughput counts the messages of the spam history per outcome in each step (in seconds, a
+// whole number of minutes) from from up to to: by default every 10 minutes of the last 24 hours.
+// It takes the filters of spamHistory, but for the outcome.
+func (h *handler) spamThroughput(r *http.Request) (answer, error) {
+	f, err := h.historyFilter(r)
+	if err != nil {
+		return answer{}, err
+	}
+	q := r.URL.Query()
+	step := 600
+	if text := q.Get("step"); text != "" {
+		if step, err = strconv.Atoi(text); err != nil || step < 60 || step%60 != 0 || step > 86400 {
+			return answer{}, invalid("step is a number of seconds: a whole number of minutes, at most a day")
+		}
+	}
+	size := time.Duration(step) * time.Second
+	to := time.Now().UTC()
+	if text := q.Get("to"); text != "" {
+		if to, err = time.Parse(time.RFC3339, text); err != nil {
+			return answer{}, invalid("to is a time, such as 2026-12-31T12:00:00Z")
+		}
+	}
+	from := to.Add(-24 * time.Hour)
+	if text := q.Get("from"); text != "" {
+		if from, err = time.Parse(time.RFC3339, text); err != nil {
+			return answer{}, invalid("from is a time, such as 2026-12-31T12:00:00Z")
+		}
+	}
+	// Whole steps, of which the last has to.
+	from, to = from.UTC().Truncate(size), to.UTC().Truncate(size).Add(size)
+	n := int(to.Sub(from) / size)
+	if n < 1 || n > mostSteps {
+		return answer{}, invalid("from is before to, and at most %d steps before it", mostSteps)
+	}
+	minutes, err := h.Store.SpamHistoryMinutes(r.Context(), f, from, to)
+	if err != nil {
+		return answer{}, err
+	}
+	outcomes := map[string][]int64{}
+	for _, o := range historyOutcomes {
+		outcomes[o] = make([]int64, n)
+	}
+	for _, m := range minutes {
+		i := int(m.Minute.Sub(from) / size)
+		if list, ok := outcomes[m.Outcome]; ok && i >= 0 && i < n {
+			list[i] += m.Count
+		}
+	}
+	return answer{http.StatusOK, map[string]any{
+		"from": from, "to": to, "step": step, "domain": optional(f.Domain), "ip": optional(f.IP), "sender": optional(f.Sender), "q": optional(f.Search),
+		"outcomes": outcomes,
 	}}, nil
 }
 

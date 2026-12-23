@@ -111,6 +111,22 @@ func TestSpamHistory(t *testing.T) {
 		t.Errorf("counts %v", counts)
 	}
 
+	minutes, err := f.SpamHistoryMinutes(f.ctx, SpamHistoryFilter{Outcome: "junk", Before: 1}, f.clock.Add(-2*time.Hour), f.clock.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, m := range minutes {
+		got = append(got, fmt.Sprintf("%s %s %d", m.Minute.Format("15:04"), m.Outcome, m.Count))
+	}
+	slices.Sort(got)
+	if want := "11:00 junk 1, 11:59 refused 1, 12:00 inbox 1"; strings.Join(got, ", ") != want {
+		t.Errorf("minutes: got %q, expected %q", got, want)
+	}
+	if minutes, err := f.SpamHistoryMinutes(f.ctx, SpamHistoryFilter{Domain: "example.com"}, f.clock.Add(-2*time.Hour), f.clock); err != nil || len(minutes) != 2 {
+		t.Errorf("minutes of a domain: %v, %v", minutes, err)
+	}
+
 	if err := f.RemoveOldSpamHistory(f.ctx, 7*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
