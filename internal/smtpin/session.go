@@ -87,12 +87,18 @@ type session struct {
 	refusedFor string
 	// noted is what package blocked has of this message already: reason and domain.
 	noted map[string]bool
+	// history is what the spam history gets of this message.
+	history history
 }
 
 func (s *session) Reset() {
+	if !s.history.noted && len(s.history.refused) > 0 {
+		s.noteRefused()
+	}
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
 	s.junk, s.verdict, s.junkHere, s.spam, s.allowed, s.refusedFor, s.noted = nil, "", nil, false, false, "", nil
 	s.scores, s.young = nil, ""
+	s.history = history{}
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -110,6 +116,9 @@ func (s *session) Rcpt(to string, _ smtpserver.RcptOptions) error {
 	}
 	if err == errBlockedSender {
 		s.noteBlocked("refused policy", stats.DomainOf(to))
+	}
+	if reason := recipientReason(err); reason == "blocklist" || reason == "blocked" {
+		s.history.refused = append(s.history.refused, refusal{to, answerText(err)})
 	}
 	if err == nil {
 		s.recipients = append(s.recipients, recipient{address: to, route: route})
@@ -244,9 +253,15 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 			log = log.With("own_filter", s.junkHere)
 		}
 		log.Info("message received")
+		s.noteHistory(id, result, size, "inbox", "")
 		return id, nil
 	case errors.As(err, &answer):
 		log.Info("message refused", "reason", answer.Text)
+		if answer.Code >= 500 {
+			s.noteHistory(id, result, size, "refused", answer.Text)
+		} else {
+			s.noteHistory(id, result, size, "deferred", answer.Text)
+		}
 		reason := s.reasonOf(answer)
 		if answer.Code >= 500 {
 			stats.Because(stats.InRefused, reason, domains...)
@@ -269,6 +284,7 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 	} else {
 		log.Error("receiving a message failed", "error", err)
 		stats.Because(stats.InDeferred, "error", domains...)
+		s.noteHistory(id, result, size, "deferred", "receiving the message failed")
 	}
 	return "", smtpserver.ErrTemporary
 }
@@ -359,6 +375,7 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	}
 	size := incoming.Size()
 	received := time.Now()
+	s.history.arrived = received
 	ctx, cancel := context.WithTimeout(s.ctx, handleTimeout)
 	defer cancel()
 
@@ -372,6 +389,7 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	if len(header.All("Received")) > maxReceived {
 		return nil, size, errLoop
 	}
+	s.history.about(header)
 	author, err := header.Author()
 	if err != nil {
 		return nil, size, smtpserver.ErrAuthor
@@ -438,6 +456,7 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 		return &result, size, err
 	}
 	s.junkHere, s.scores = s.junkFor(judged), s.scored(scores)
+	s.history.role, s.history.scores = role, scores
 	junk := judged
 	if len(s.junk) > 0 && role == store.RoleInbox {
 		// Spam for everybody, but for those who take everything from the author.
@@ -451,6 +470,7 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 			}
 		}
 	}
+	s.history.junk = junk
 	if route.RefusesSpam(func(account uint64) bool {
 		_, is := junk[account]
 		return is || role == store.RoleJunk

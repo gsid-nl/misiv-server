@@ -57,6 +57,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/segstore"
 	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
+	"github.com/gsid-nl/misiv-server/internal/spamhistory"
 	"github.com/gsid-nl/misiv-server/internal/stats"
 	"github.com/gsid-nl/misiv-server/internal/store"
 	"github.com/gsid-nl/misiv-server/internal/submission"
@@ -117,7 +118,7 @@ type Reload struct {
 var live = []string{
 	"MISIV_LOG_LEVEL", "MISIV_BLOCKLISTS", "MISIV_JUNK_BLOCKLISTS", "MISIV_DOMAIN_BLOCKLISTS", "MISIV_TRUSTED_NETWORKS",
 	"MISIV_TRUSTED_ARC_SEALERS", "MISIV_ATTACHMENTS", "MISIV_CLAMD", "MISIV_RECIPIENTS_PER_HOUR", "MISIV_DKIM_KEY",
-	"MISIV_DKIM_SELECTOR",
+	"MISIV_DKIM_SELECTOR", "MISIV_NEW_DOMAIN_DAYS", "MISIV_YOUNG_DOMAIN_DAYS",
 }
 
 // A role is a part of the server that can run in a process of its own, on another server.
@@ -204,7 +205,7 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 		Hostname: s.config.Hostname, MaxMessageBytes: s.config.MaxMessageBytes, Spooler: s.spooler, Folder: s.folder,
 		Store: s.Store, Log: s.log.With("role", "smtp-in"), Outbox: s.outbox, DNS: net.DefaultResolver, Sieve: s.sieveFilter(),
 		MaxConnections: s.config.SMTPMaxConnections, MaxConnectionsPerIP: s.config.SMTPMaxConnectionsPerIP,
-		Now: s.receiving.Load,
+		SpamHistory: s.config.SpamHistoryDays > 0, Now: s.receiving.Load,
 	}
 	if err := receive(&options, s.config); err != nil {
 		return nil, err
@@ -374,7 +375,8 @@ func startWorker(s *Server) (func(context.Context) error, error) {
 	return func(ctx context.Context) error {
 		group, ctx := errgroup.WithContext(ctx)
 		group.Go(func() error {
-			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Hostname: s.config.Hostname, Maildirs: s.maildirs, Segments: s.upkeep(), Log: s.log})
+			return worker.Run(ctx, worker.Options{Store: s.Store, Filter: other, Outbox: s.outbox, Spooler: s.spooler, Hostname: s.config.Hostname, Maildirs: s.maildirs, Segments: s.upkeep(),
+				KeepSpamHistory: time.Duration(s.config.SpamHistoryDays) * 24 * time.Hour, Log: s.log})
 		})
 		group.Go(func() error { return pusher.Run(ctx) })
 		if s.directory != nil {
@@ -867,6 +869,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger,
 	group.Go(func() error { stats.Run(ctx, s.Store, log); return nil })
 	group.Go(func() error { clients.Run(ctx, s.Store, log); return nil })
 	group.Go(func() error { blocked.Run(ctx, s.Store, log); return nil })
+	group.Go(func() error { spamhistory.Run(ctx, s.Store, log); return nil })
 	group.Go(func() error { s.Store.ForgetSynced(ctx); return nil })
 	if s.issuer != nil {
 		group.Go(func() error { return s.issuer.Run(ctx) })
@@ -892,6 +895,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger,
 	stats.Write(written, s.Store, log)
 	clients.Write(written, s.Store, log)
 	blocked.Write(written, s.Store, log)
+	spamhistory.Write(written, s.Store, log)
 	cancel()
 	log.Info("stopped")
 	return err

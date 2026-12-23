@@ -139,6 +139,7 @@ An empty value turns a port off.
 | `MISIV_DOMAIN_BLOCKLISTS` | | blocklists with domains, such as `dbl.spamhaus.org` and `multi.surbl.org`: mail from a domain on one of them, or with a link to it, goes to Junk |
 | `MISIV_NEW_DOMAIN_DAYS` | `0` | mail from a domain that was registered fewer days ago, such as `7`, goes to Junk. The sender and the author in `From` count, by the part that was registered (`example.co.uk`); domains of this server do not. `0` is off |
 | `MISIV_YOUNG_DOMAIN_DAYS` | `0` | for mail from a domain that was registered fewer days ago, such as `30`, the own spam filter needs a score 0.15 lower for Junk: 0.80 in place of 0.95. `0` is off |
+| `MISIV_SPAM_HISTORY_DAYS` | `7` | how many days smtp-in keeps what it judged of each message, with the sender, From and the subject, for the [spam history](admin-api.md#spam-history) of the admin API. `0` keeps none, and removes what there was within an hour |
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_ATTACHMENTS` | `refuse` | what happens to mail with an attachment that can harm a computer: `refuse`, `junk` or `accept` |
 | `MISIV_CLAMD` | | ClamAV, which looks at every message for a virus: the socket of clamd, such as `/run/clamav/clamd.ctl`, or `127.0.0.1:3310` |

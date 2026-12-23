@@ -116,6 +116,8 @@ func New(o Options) http.Handler {
 		"GET /v1/stats/domains":              h.statDomains,
 		"GET /v1/clients":                    h.clients,
 		"GET /v1/blocked":                    h.blocked,
+		"GET /v1/spam/history":               h.spamHistory,
+		"GET /v1/spam/history/{id}":          h.showSpamHistory,
 		"GET /v1/accounts/{address}/clients": h.accountClients,
 
 		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,

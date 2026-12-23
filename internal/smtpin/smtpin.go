@@ -81,6 +81,8 @@ type Options struct {
 	// Trusted are the networks that send as this machine does, such as monit on 127.0.0.1: their
 	// mail is not refused for SPF, DKIM or DMARC, and not judged as spam.
 	Trusted []netip.Prefix
+	// SpamHistory: what is judged of every message goes to the spam history (package spamhistory).
+	SpamHistory bool
 	// Now, when it is set, gives the options for a connection that opens now, in place of these:
 	// so they change when the settings are read again, and a connection keeps those it got.
 	// Hostname, TLS, MaxMessageBytes and the numbers of connections stay as they are here.

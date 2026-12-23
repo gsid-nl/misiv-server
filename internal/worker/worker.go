@@ -69,7 +69,9 @@ type Options struct {
 		Upkeep(context.Context) error
 		Move(context.Context) (more bool, err error)
 	}
-	Log *slog.Logger
+	// KeepSpamHistory is how long the spam history is kept; 0 removes all of it.
+	KeepSpamHistory time.Duration
+	Log             *slog.Logger
 }
 
 // Run works until the context is done. A job that fails or crashes is logged and tried again later:
@@ -132,7 +134,8 @@ func Run(ctx context.Context, o Options) error {
 	jobs.Go(func() error {
 		repeat(ctx, time.Hour, time.Hour, func() error {
 			_, err := s.RemoveOldOutgoing(ctx, time.Now().Add(-keepOutgoing))
-			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldTLSResults(ctx), s.RemoveOldAnswers(ctx), s.RemoveOldSieveSeen(ctx), s.RemoveOldTaken(ctx), s.RemoveOldStats(ctx))
+			return errors.Join(err, s.RemoveOldMTASTSPolicies(ctx), s.RemoveOldTLSResults(ctx), s.RemoveOldAnswers(ctx), s.RemoveOldSieveSeen(ctx), s.RemoveOldTaken(ctx), s.RemoveOldStats(ctx),
+				s.RemoveOldSpamHistory(ctx, o.KeepSpamHistory))
 		}, func(err error) {
 			log.Error("removing what is known of old outgoing mail failed", "error", err)
 		})

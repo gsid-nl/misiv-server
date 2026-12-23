@@ -645,6 +645,40 @@ func TestBlocked(t *testing.T) {
 	)
 }
 
+func TestSpamHistory(t *testing.T) {
+	f := newFixture(t)
+	f.steps(step{"POST /v1/domains", `{"name": "example.com"}`, `201`})
+	at := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	score := 0.99
+	if err := f.store.AddSpamHistory(t.Context(), []store.SpamHistory{
+		{At: at, LogID: "abc", IP: "192.0.2.1", Helo: "mail.bank.example", MailFrom: "info@bank.example", Author: "info@bank.example", AuthorName: "Bank",
+			Subject: "Your account", Size: 100, SPF: "pass", DKIM: []string{"bank.example=pass"}, DMARC: "pass", Outcome: "junk", Reasons: []string{"own filter"},
+			Duration: 20 * time.Millisecond, To: []store.SpamHistoryTo{{Address: "ada@example.com", Outcome: "junk", Score: &score}}},
+		{At: at.Add(time.Minute), IP: "2001:db8::1", MailFrom: "", Outcome: "refused", Reasons: []string{"2001:db8::1 is on the blocklist bl.example"},
+			To: []store.SpamHistoryTo{{Address: "grace@elsewhere.example", Outcome: "refused"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.steps(
+		step{"GET /v1/spam/history", "", `200 {"domain": null, "outcome": null, "next": null, "counts": {"inbox": 0, "junk": 1, "refused": 1, "deferred": 0},
+			"entries": [{"id": 2, "at": "2026-12-15T10:01:00Z", "logId": null, "ip": "2001:db8::1", "mailFrom": "", "subject": null, "outcome": "refused",
+			  "reasons": ["2001:db8::1 is on the blocklist bl.example"], "dkim": [], "to": [{"address": "grace@elsewhere.example", "outcome": "refused", "score": null}]},
+			 {"id": 1, "logId": "abc", "helo": "mail.bank.example", "author": "info@bank.example", "authorName": "Bank", "subject": "Your account", "size": 100,
+			  "spf": "pass", "dkim": ["bank.example=pass"], "dmarc": "pass", "arc": null, "outcome": "junk", "reasons": ["own filter"], "milliseconds": 20,
+			  "to": [{"address": "ada@example.com", "outcome": "junk", "score": 0.99}]}]}`},
+		step{"GET /v1/spam/history?limit=1", "", `200 {"next": 2, "entries": [{"id": 2}]}`},
+		step{"GET /v1/spam/history?before=2", "", `200 {"next": null, "entries": [{"id": 1}]}`},
+		step{"GET /v1/spam/history?domain=Example.com&outcome=junk", "", `200 {"domain": "example.com", "outcome": "junk", "counts": {"junk": 1, "refused": 0}, "entries": [{"id": 1}]}`},
+		step{"GET /v1/spam/history?sender=bank.example&q=ACCOUNT&ip=192.0.2.1", "", `200 {"q": "ACCOUNT", "entries": [{"id": 1}]}`},
+		step{"GET /v1/spam/history?outcome=spam", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/spam/history?limit=501", "", `400 {"error": "invalid"}`},
+		step{"GET /v1/spam/history?domain=example.org", "", `404 {"error": "not_found"}`},
+		step{"GET /v1/spam/history/1", "", `200 {"id": 1, "logId": "abc", "to": [{"address": "ada@example.com"}]}`},
+		step{"GET /v1/spam/history/3", "", `404 {"error": "not_found"}`},
+		step{"GET /v1/spam/history/x", "", `404 {"error": "not_found"}`},
+	)
+}
+
 func TestDirectory(t *testing.T) {
 	has := store.DirectoryHas{Domains: true, Aliases: true, Password: true, Quota: true}
 	f := newFixtureWith(t, &has)

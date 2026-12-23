@@ -129,6 +129,9 @@ type Config struct {
 	// NewDomainDays: mail from a domain that was registered fewer days ago is spam. YoungDomainDays:
 	// for such mail the own filter needs less to take it for spam. 0 is not at all.
 	NewDomainDays, YoungDomainDays int
+	// SpamHistoryDays is how long what smtp-in judged of each message is kept, for the spam history
+	// of the admin API. 0 keeps nothing.
+	SpamHistoryDays int
 	// Attachments is what happens to mail with an attachment that can harm a computer: refuse,
 	// junk or accept.
 	Attachments string
@@ -259,6 +262,7 @@ const (
 	filterPassword         = "MISIV_FILTER_PASSWORD"
 	newDomainDays          = "MISIV_NEW_DOMAIN_DAYS"
 	youngDomainDays        = "MISIV_YOUNG_DOMAIN_DAYS"
+	spamHistoryDays        = "MISIV_SPAM_HISTORY_DAYS"
 	attachments            = "MISIV_ATTACHMENTS"
 	clamdAddr              = "MISIV_CLAMD"
 	roles                  = "MISIV_ROLES"
@@ -353,6 +357,7 @@ var defaults = map[string]string{
 	filterPassword:         "",
 	newDomainDays:          "0",
 	youngDomainDays:        "0",
+	spamHistoryDays:        "7",
 	attachments:            "refuse",
 	clamdAddr:              "",
 	roles:                  "all",
@@ -483,6 +488,7 @@ func parse(values map[string]string) (Config, error) {
 		{recipientsPerHour, 0, &c.RecipientsPerHour},
 		{newDomainDays, 0, &c.NewDomainDays},
 		{youngDomainDays, 0, &c.YoungDomainDays},
+		{spamHistoryDays, 0, &c.SpamHistoryDays},
 		{deliveriesAtOnce, 1, &c.DeliveriesAtOnce},
 		{perDestination, 1, &c.ConnectionsPerDestination},
 	} {

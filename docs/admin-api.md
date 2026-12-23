@@ -486,6 +486,48 @@ recipients; a recipient that is not of a domain here makes the domain empty.
 The most come first; `servers`, `senders` and `domains` have at most 100. `reasons` of a server,
 sender or domain are why its mail was blocked.
 
+## Spam history
+
+Next to those numbers, smtp-in keeps what it judged of each message that came in: from which
+server, the sender, From and the subject, what SPF, DKIM, DMARC and ARC said, and what became of
+it for each recipient, with why. A server that is refused for a blocklist before a message comes is
+in it too, without a subject. As it holds addresses and subjects, it stays only for
+`MISIV_SPAM_HISTORY_DAYS`, 7 by default; `0` keeps none.
+
+| | |
+|---|---|
+| `GET /v1/spam/history` | the newest 100 messages |
+| `GET /v1/spam/history?limit=500` | more, at most 500 |
+| `GET /v1/spam/history?before=ID` | the page after the one whose `next` was ID |
+| `GET /v1/spam/history?domain=example.com` | only for a domain here |
+| `GET /v1/spam/history?sender=bank.example` | only from a domain of the envelope sender |
+| `GET /v1/spam/history?ip=192.0.2.1` | only from a server |
+| `GET /v1/spam/history?outcome=junk` | only those with an outcome: `inbox`, `junk`, `refused` or `deferred` |
+| `GET /v1/spam/history?q=invoice` | only with the text in the subject, the sender, From or the Message-ID |
+| `GET /v1/spam/history/ID` | one message |
+
+```json
+{"domain": null, "ip": null, "sender": null, "outcome": null, "q": null, "next": 1840,
+ "counts": {"inbox": 830, "junk": 41, "refused": 2210, "deferred": 3},
+ "entries": [{"id": 1841, "at": "2026-12-23T10:29:34.806Z", "logId": "lngiur6vate4q3pj",
+   "ip": "192.0.2.1", "helo": "mail.bank.example", "host": "mail.bank.example", "tls": "TLS 1.3",
+   "mailFrom": "info@bank.example", "author": "info@bank.example", "authorName": "Bank",
+   "subject": "Your account", "messageId": "1@bank.example", "size": 33991,
+   "spf": "pass", "dkim": ["bank.example=pass"], "dmarc": "pass", "arc": null,
+   "outcome": "junk", "reasons": ["own filter"], "filter": null, "young": "bank.example (3 days)",
+   "forwarded": [], "milliseconds": 41,
+   "to": [{"address": "ada@example.com", "outcome": "junk", "score": 0.97}]}]}
+```
+
+`outcome` is `junk` when the message went to Junk for one recipient or more; `to` says it for each:
+`inbox`, `junk`, `forwarded` (an address that only forwards), `refused` or `deferred`. `score` is
+how sure the own filter of the recipient was that it is spam (Junk from 0.95, from 0.80 for a
+young domain), or null without one. `reasons` are those of package blocked (`blocklist LIST`,
+`DMARC`, `filter`, `new domain ...`) and further `own filter`, `trusted network`, `virus`,
+`attachment` and the answer of a refusal. `logId` is the id of the message in the log, and
+`milliseconds` how long the server took from the end of the message to the answer. `counts` are of
+the same messages whatever their outcome, so a page with `outcome` still has the others.
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.
