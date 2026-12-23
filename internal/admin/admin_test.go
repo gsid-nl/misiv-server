@@ -84,6 +84,9 @@ func newFixtureWith(t *testing.T, has *store.DirectoryHas) *fixture {
 	server := httptest.NewServer(New(Options{
 		Store: f.store, Hostname: "mx.example.net", Version: "1.2", Sends: true, Queue: &f.queue, Folder: f.folder, Directory: has,
 		Scan: scan, Spooler: spooler, Log: slog.New(slog.NewTextHandler(f.log, nil)),
+		Spam: func() SpamSettings {
+			return SpamSettings{Blocklists: []string{"zen.example"}, Attachments: "refuse", NewDomainDays: 7, RecipientsPerHour: 200, MaxMessageBytes: 1 << 20}
+		},
 	}))
 	t.Cleanup(server.Close)
 	f.url = server.URL
@@ -739,6 +742,16 @@ func TestSpamScan(t *testing.T) {
 	if status, answer := f.do("POST", "/v1/spam/scan", large); status != http.StatusOK {
 		t.Errorf("a large message: %d %s", status, answer)
 	}
+}
+
+func TestSpamSettings(t *testing.T) {
+	f := newFixture(t)
+	f.steps(step{"GET /v1/spam/settings", "", `200 {"blocklists": ["zen.example"], "junkBlocklists": [], "domainBlocklists": [],
+		"filter": null, "clamd": null, "attachments": "refuse", "newDomainDays": 7, "youngDomainDays": 0, "historyDays": 0,
+		"recipientsPerHour": 200, "maxMessageBytes": 1048576, "trustedArcSealers": [], "trustedNetworks": [],
+		"scores": {"spam": 0.95, "sure": 0.99, "young": 0.15},
+		"own": {"needs": {"spam": 10, "ham": 20}, "accounts": 0, "taught": 0, "judging": 0},
+		"shared": {"needs": {"spam": 100, "ham": 200}, "learned": {"spam": 0, "ham": 0}, "judges": false, "sharing": 0, "most": 5000}}`})
 }
 
 func TestDirectory(t *testing.T) {

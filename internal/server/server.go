@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,7 +102,9 @@ type Server struct {
 	// receiving has the options of smtp-in for the next connection, or nil without that role.
 	receiving atomic.Pointer[smtpin.Options]
 	// applied are the settings of the last time they were read; config those it started with.
+	// current is applied as well, for whoever reads it while they are read again.
 	applied config.Config
+	current atomic.Pointer[config.Config]
 }
 
 // Reload is how a running server reads its settings again.
@@ -294,6 +297,7 @@ func (s *Server) reload(r Reload) {
 		}
 	}
 	s.applied = c
+	s.current.Store(&c)
 	s.log.Info("settings read again", "changed", changed)
 	if len(later) > 0 {
 		s.log.Warn("settings changed that count after a restart", "settings", later)
@@ -605,7 +609,8 @@ func startAdmin(s *Server) (func(context.Context) error, error) {
 	if err != nil {
 		return nil, err
 	}
-	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Folder: s.folder, Scan: scan, Spooler: s.spooler, Log: log}
+	options := admin.Options{Store: s.Store, Hostname: s.config.Hostname, Version: s.version, Sends: s.outbox != nil, Folder: s.folder, Scan: scan, Spooler: s.spooler,
+		Spam: s.spamSettings, Log: log}
 	if s.directory != nil {
 		has := s.directory.Has()
 		options.Directory = &has
@@ -772,10 +777,12 @@ func Open(ctx context.Context, c config.Config, log *slog.Logger) (*Server, erro
 		closeDatabase := closeAll
 		closeAll = func() error { return errors.Join(dir.Close(), closeDatabase()) }
 	}
-	return &Server{
+	s := &Server{
 		Store: messages, Hub: hub, config: c, applied: c, log: log, spooler: spooler, folder: folder, close: closeAll, maildirs: maildirs, segments: segments, directory: dir,
 		auth: sync.OnceValue(func() *auth.Authenticator { return auth.New(messages, log) }),
-	}, nil
+	}
+	s.current.Store(&c)
+	return s, nil
 }
 
 // platformKey reads the key that signs for domains without one of their own (MISIV_DKIM_KEY).
@@ -984,4 +991,26 @@ func (s *Server) handler() http.Handler {
 		fmt.Fprintln(w, "ok")
 	})
 	return mux
+}
+
+// spamSettings are the settings for spam as the server goes by them now, for the admin API. The
+// other filter is given without its password.
+func (s *Server) spamSettings() admin.SpamSettings {
+	c := s.current.Load()
+	filter := ""
+	if u, err := url.Parse(c.FilterURL); err == nil && c.FilterURL != "" {
+		u.User = nil
+		filter = u.Redacted()
+	}
+	networks := make([]string, len(c.TrustedNetworks))
+	for i, n := range c.TrustedNetworks {
+		networks[i] = n.String()
+	}
+	return admin.SpamSettings{
+		Blocklists: c.Blocklists, JunkBlocklists: c.JunkBlocklists, DomainBlocklists: c.DomainBlocklists,
+		Filter: filter, Clamd: c.Clamd, Attachments: c.Attachments,
+		NewDomainDays: c.NewDomainDays, YoungDomainDays: c.YoungDomainDays, HistoryDays: c.SpamHistoryDays,
+		RecipientsPerHour: c.RecipientsPerHour, MaxMessageBytes: c.MaxMessageBytes,
+		TrustedARCSealers: c.TrustedARCSealers, TrustedNetworks: networks,
+	}
 }

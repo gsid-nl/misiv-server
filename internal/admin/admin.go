@@ -50,7 +50,9 @@ type Options struct {
 	// is none.
 	Scan    func(context.Context, smtpin.ScanRequest) (smtpin.ScanResult, error)
 	Spooler *blob.Spooler
-	Log     *slog.Logger
+	// Spam gives the settings for spam as the server goes by them now, or is nil.
+	Spam func() SpamSettings
+	Log  *slog.Logger
 }
 
 type handler struct{ Options }
@@ -130,6 +132,7 @@ func New(o Options) http.Handler {
 		"GET /v1/spam/status":                h.spamStatus,
 		"POST /v1/spam/scan":                 h.spamScan,
 		"POST /v1/spam/learn":                h.spamLearn,
+		"GET /v1/spam/settings":              h.spamSettings,
 		"GET /v1/accounts/{address}/clients": h.accountClients,
 
 		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,

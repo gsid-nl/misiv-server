@@ -15,7 +15,10 @@ import (
 type Counts struct{ Spam, Ham uint32 }
 
 // Enough tells whether a filter learned from enough messages to have an opinion.
-func (c Counts) Enough() bool { return c.Spam >= 10 && c.Ham >= 20 }
+func (c Counts) Enough() bool { return c.Spam >= FewestOwnSpam && c.Ham >= FewestOwnHam }
+
+// What Enough asks for.
+const FewestOwnSpam, FewestOwnHam = 10, 20
 
 // EnoughOfOthers tells whether a filter learned enough from several people to be of use to others.
 func (c Counts) EnoughOfOthers() bool { return c.Spam >= FewestSpam && c.Ham >= FewestHam }

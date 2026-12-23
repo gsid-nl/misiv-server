@@ -604,6 +604,29 @@ enough.
 Learning answers `{"spam": true, "learned": true}`; `learned` is false when it had learned that of
 this message already. Learning the other way changes what it learned.
 
+## Spam settings
+
+`GET /v1/spam/settings` gives the settings for spam as the server goes by them now, also after
+they were read again (`systemctl reload`), and what the filters learned. They are changed in the
+settings of the server ([configuration](configuration.md)), not here.
+
+```json
+{"blocklists": ["zen.spamhaus.org"], "junkBlocklists": ["bl.spamcop.net"], "domainBlocklists": ["dbl.spamhaus.org"],
+ "filter": "http://127.0.0.1:11334/", "clamd": "/run/clamav/clamd.ctl", "attachments": "refuse",
+ "newDomainDays": 7, "youngDomainDays": 30, "historyDays": 7, "recipientsPerHour": 200, "maxMessageBytes": 52428800,
+ "trustedArcSealers": ["google.com"], "trustedNetworks": [],
+ "scores": {"spam": 0.95, "sure": 0.99, "young": 0.15},
+ "own": {"needs": {"spam": 10, "ham": 20}, "accounts": 213, "taught": 70, "judging": 63},
+ "shared": {"needs": {"spam": 100, "ham": 200}, "learned": {"spam": 2656, "ham": 3012}, "judges": true, "sharing": 124, "most": 5000}}
+```
+
+`filter` (`MISIV_FILTER_URL`) is given without its password. `scores` are the scores from which a
+message is spam: `spam` for a filter that its account taught enough, `sure` for one that did not,
+and `young` is how much less that is for a young domain. `own` says what the own filter of an
+account needs to judge, and of how many accounts it taught something and it judges. `shared` is the
+filter of everybody: what it needs, what it learned, whether it judges, how many accounts taught it,
+and how many of a kind it remembers before they count for half.
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.

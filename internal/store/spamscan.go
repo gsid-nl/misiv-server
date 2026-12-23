@@ -118,3 +118,37 @@ func (s *Store) TeachShared(ctx context.Context, content *blob.Spool, spam bool)
 	}
 	return learned, err
 }
+
+// SpamFilters is what the filters learned.
+type SpamFilters struct {
+	// Shared are the messages that the filter of everybody learned from, Judges whether that is
+	// enough for it to judge, and Sharing how many accounts taught it.
+	Shared  bayes.Counts
+	Judges  bool
+	Sharing int
+	// Most is how many of a kind it remembers: after that they count for half.
+	Most int
+	// Accounts is how many accounts there are, Taught how many of them taught their own filter
+	// and Enough of how many that learned enough to judge.
+	Accounts, Taught, Enough int
+}
+
+// SpamFilters tells what the filters learned.
+func (s *Store) SpamFilters(ctx context.Context) (SpamFilters, error) {
+	f := SpamFilters{Most: mostShared}
+	err := s.db.QueryRowContext(ctx, "SELECT spam, ham FROM spam_words WHERE account_id = ? AND word = 0", everybody).Scan(&f.Shared.Spam, &f.Shared.Ham)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return f, err
+	}
+	f.Judges = f.Shared.EnoughOfOthers()
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM spam_shares WHERE spam + ham > 0").Scan(&f.Sharing); err != nil {
+		return f, err
+	}
+	// An account has filters_spam once its filter learned enough.
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(filters_spam), 0) FROM accounts WHERE removed_at IS NULL").Scan(&f.Accounts, &f.Enough); err != nil {
+		return f, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM accounts a `+s.dialect.StraightJoin()+` spam_words w ON w.account_id = a.id AND w.word = 0
+		WHERE a.removed_at IS NULL AND w.spam + w.ham > 0`).Scan(&f.Taught)
+	return f, err
+}

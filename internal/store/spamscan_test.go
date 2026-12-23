@@ -70,3 +70,20 @@ func TestTeachShared(t *testing.T) {
 		}
 	}
 }
+
+func TestSpamFilters(t *testing.T) {
+	f := newFixture(t)
+	got := func(want SpamFilters) {
+		t.Helper()
+		if s, err := f.SpamFilters(f.ctx); err != nil || s != want {
+			t.Errorf("got %+v, %v, want %+v", s, err, want)
+		}
+	}
+	got(SpamFilters{Most: mostShared, Accounts: 1})
+	bob := f.addAccount("bob@example.com", 0)
+	f.addAccount("eve@example.com", 0)
+	tch := &teacher{fixture: f, n: 100}
+	tch.teach(f.account, 10, 20)
+	tch.teach(bob, 1, 0)
+	got(SpamFilters{Shared: tch.shared(), Sharing: 2, Most: mostShared, Accounts: 3, Taught: 2, Enough: 1})
+}
