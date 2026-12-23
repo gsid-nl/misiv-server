@@ -11,10 +11,12 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gsid-nl/misiv-server/internal/config"
@@ -131,4 +133,23 @@ func TestReload(t *testing.T) {
 
 func equal(a, b line) bool {
 	return a.Level == b.Level && a.Msg == b.Msg && slices.Equal(a.Changed, b.Changed) && slices.Equal(a.Settings, b.Settings)
+}
+
+// A port that another program has gives the setting to change.
+func TestListenTaken(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	address := taken.Addr().String()
+	_, err = listen("MISIV_HTTP_LISTEN", address)
+	if err == nil || !strings.Contains(err.Error(), "MISIV_HTTP_LISTEN="+address+": another program has this port already. Give MISIV_HTTP_LISTEN another address") {
+		t.Errorf("got %v", err)
+	}
+	l, err := listen("MISIV_HTTP_LISTEN", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
 }

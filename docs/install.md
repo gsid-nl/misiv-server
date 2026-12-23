@@ -107,6 +107,15 @@ says why:
 journalctl -u misiv-server -u misiv-queue -n 20
 ```
 
+It needs these ports: 25, 587, 465, 143, 993 and 4190 for mail, 443 for JMAP, and on 127.0.0.1
+8091 (the admin API), 8092 and 8093 (HTTP of the two services). When another program has one of
+them, the log names the setting to change, such as `MISIV_JMAP_LISTEN=:443: another program has
+this port already`. This shows who has which:
+
+```sh
+ss -ltnp | grep -E ':(25|587|465|143|993|4190|443|809[123]) '
+```
+
 [The logs](logs.md) tells what is in them, and how to search.
 
 Open these ports in the firewall: 25 for mail from other servers, 465 and 587 for mail programs that
@@ -216,7 +225,7 @@ wrong password, so nobody is blocked for that.
 
 - **Logs** are lines of JSON in the journal: `journalctl -u misiv-server -u misiv-queue -f`. See
   [The logs](logs.md) for how to search in them, and how long they stay.
-- **Monitoring:** `http://127.0.0.1:8090/healthz` (misiv-server) and `http://127.0.0.1:8093/healthz`
+- **Monitoring:** `http://127.0.0.1:8092/healthz` (misiv-server) and `http://127.0.0.1:8093/healthz`
   (misiv-queue) answer 200 as long as the database and the disk work. Mail that waits in
   `/var/lib/misiv-server/queue` for more than a few seconds means that misiv-queue does not run.
 - **From Postfix and Dovecot:** accounts, passwords, aliases, mail and Sieve scripts come along, see

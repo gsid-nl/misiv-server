@@ -77,7 +77,7 @@ EOF
 
 step "start"
 systemctl enable -q --now misiv-server
-curl -fsS http://127.0.0.1:8090/healthz
+curl -fsS http://127.0.0.1:8092/healthz
 # It starts misiv-queue, which takes in what comes in.
 for _ in $(seq 60); do curl -sf http://127.0.0.1:8093/healthz >/dev/null && break; sleep 0.5; done
 curl -fsS http://127.0.0.1:8093/healthz

@@ -112,7 +112,7 @@ An empty value turns a port off.
 | `MISIV_MANAGESIEVE_LISTEN` | `:4190` | where mail programs change Sieve filters (ManageSieve, with STARTTLS). Empty is not at all |
 | `MISIV_JMAP_LISTEN` | `:443` | where mail clients connect with JMAP. It uses the certificate; on an address of this machine only, such as `127.0.0.1:8080`, it speaks plain HTTP for a reverse proxy, which must pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto` on (see [A web server on port 443](install.md#a-web-server-on-port-443)) |
 | `MISIV_ADMIN_LISTEN` | `127.0.0.1:8091` | where control panels connect, see [the administration API](admin-api.md). It works as `MISIV_JMAP_LISTEN` does |
-| `MISIV_HTTP_LISTEN` | `127.0.0.1:8090` | HTTP, with `/healthz`; `misiv-queue` has `127.0.0.1:8093` |
+| `MISIV_HTTP_LISTEN` | `127.0.0.1:8092` | HTTP, with `/healthz`; `misiv-queue` has `127.0.0.1:8093` |
 
 ## Sending
 

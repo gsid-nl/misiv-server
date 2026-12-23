@@ -302,7 +302,7 @@ var defaults = map[string]string{
 	databaseURL:            "",
 	databaseMaxConnections: "100",
 	dataDir:                "/var/lib/misiv-server",
-	httpListen:             "127.0.0.1:8090",
+	httpListen:             "127.0.0.1:8092",
 	hostname:               "",
 	smtpListen:             ":25",
 	smtpMaxConnections:     "1000",

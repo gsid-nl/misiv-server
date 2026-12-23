@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/acme/autocert"
@@ -218,7 +219,7 @@ func startSMTPIn(s *Server) (func(context.Context) error, error) {
 	if options.TLS == nil {
 		s.log.Warn("MISIV_ACME, MISIV_TLS_CERTIFICATE and MISIV_TLS_DIR are not set: mail comes in without encryption")
 	}
-	listener, err := net.Listen("tcp", s.config.SMTPListen)
+	listener, err := listen("MISIV_SMTP_LISTEN", s.config.SMTPListen)
 	if err != nil {
 		return nil, err
 	}
@@ -469,7 +470,11 @@ func (s *Server) forPrograms(setting, starttls, encrypted string,
 		if address == "" {
 			return nil
 		}
-		listener, err := net.Listen("tcp", address)
+		name := setting + "_LISTEN"
+		if immediate {
+			name = setting + "_TLS_LISTEN"
+		}
+		listener, err := listen(name, address)
 		if err != nil {
 			return err
 		}
@@ -529,10 +534,27 @@ func startDelivery(s *Server) (func(context.Context) error, error) {
 	}, nil
 }
 
+// listen listens on the address of a setting. When another program has the port, the error says
+// which setting to change: a web server has 443 often, and other services one of 8080 and up.
+func listen(setting, address string) (net.Listener, error) {
+	listener, err := net.Listen("tcp", address)
+	switch {
+	case errors.Is(err, syscall.EADDRINUSE):
+		advice := ""
+		if _, port, _ := net.SplitHostPort(address); port == "443" {
+			advice = ", such as a web server: see \"A web server on port 443\" in docs/install.md"
+		}
+		return nil, fmt.Errorf("%s=%s: another program has this port already%s. Give %s another address", setting, address, advice, setting)
+	case err != nil:
+		return nil, fmt.Errorf("%s=%s: %w", setting, address, err)
+	}
+	return listener, nil
+}
+
 // forHTTP listens for HTTP on the address in a setting: with encryption, unless it is an address
 // of this machine only.
 func (s *Server) forHTTP(setting, address string, log *slog.Logger) (listener net.Listener, encryption *tls.Config, err error) {
-	if listener, err = net.Listen("tcp", address); err != nil {
+	if listener, err = listen(setting, address); err != nil {
 		return nil, nil, err
 	}
 	if loopback(listener) {
@@ -821,7 +843,7 @@ func Run(ctx context.Context, c config.Config, version string, log *slog.Logger,
 		selected = slices.DeleteFunc(slices.Clone(selected), func(r role) bool { return r.sends })
 	}
 
-	listener, err := net.Listen("tcp", c.HTTPListen)
+	listener, err := listen("MISIV_HTTP_LISTEN", c.HTTPListen)
 	if err != nil {
 		return err
 	}
