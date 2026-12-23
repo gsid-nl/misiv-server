@@ -309,6 +309,8 @@ func TestFailed(t *testing.T) {
 		return list
 	}
 	waitFor(t, "two failed messages", func() bool { return len(failed()) == 2 })
+	// The two that fail try again within milliseconds, and can be done before the other is in.
+	waitFor(t, "the message for both in the inbox", func() bool { return len(f.inbox()) > 0 })
 	if got := f.inbox(); len(got) != 1 || got[0] != "both" {
 		t.Errorf("the inbox has %v", got)
 	}
