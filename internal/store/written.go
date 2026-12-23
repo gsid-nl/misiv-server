@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
+	"github.com/gsid-nl/misiv-server/internal/freemail"
 )
 
 // somebodyWrote is for messages in outgoing that the account wrote itself: it did not write one
@@ -42,16 +43,25 @@ func (s *Store) trust(ctx context.Context, tx *sql.Tx, account uint64, author ad
 // rememberWrittenTo kept: one that sends that many has others who read the answers.
 const recentlySent = 10_000
 
-// trusts tells whether an account ever wrote to an address, or took mail from it out of Junk. It is
-// only asked for a message that would go there, so whoever sends mail does not have to wait for a
-// list to be kept.
+// trusts tells whether an account ever wrote to somebody at the domain of an address, or took
+// mail of somebody there out of Junk: the name of a colleague of somebody it knows is not known yet.
+// At a domain where anybody can have an address (freemail) it has to be the address itself. It is
+// only asked for a message that would go there, of an author that the domain sent, so whoever
+// sends mail does not have to wait for a list to be kept.
 func (s *Store) trusts(ctx context.Context, account uint64, a address.Address) (trusted bool, err error) {
-	addr := strings.ToLower(a.String())
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM written_to WHERE account_id = ? AND address = ?)
+	addr, domain := strings.ToLower(a.String()), strings.ToLower(a.Domain)
+	written, recipient := "address LIKE ?", ""
+	args := []any{account, "%@" + escapeLike(domain), account, recentlySent, domain}
+	if freemail.Is(domain) {
+		written = "address = ?"
+		recipient = s.dialect.StraightJoin() + " recipients r ON r.delivery_id = d.id AND " + s.dialect.Lower("r.address") + " = ?"
+		args = []any{account, addr, account, recentlySent, domain, addr}
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM written_to WHERE account_id = ? AND `+written+`)
 		OR EXISTS (SELECT 1 FROM (SELECT id FROM outgoing WHERE account_id = ? ORDER BY created_at DESC LIMIT ?) sent
 			`+s.dialect.StraightJoin()+` deliveries d ON d.outgoing_id = sent.id AND d.domain = ?
-			`+s.dialect.StraightJoin()+` recipients r ON r.delivery_id = d.id AND `+s.dialect.Lower("r.address")+` = ?
+			`+recipient+`
 			`+s.dialect.StraightJoin()+` outgoing o ON o.id = sent.id AND `+somebodyWrote+")",
-		account, addr, account, recentlySent, a.Domain, addr).Scan(&trusted)
+		args...).Scan(&trusted)
 	return trusted, err
 }

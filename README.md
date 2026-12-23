@@ -219,7 +219,8 @@ Spam is recognised while the sender is still on the line:
   messages of five of them, it finds 57% of the spam of the sixth and takes 0.03% of their other mail
   for spam.
 - Neither takes mail for spam from somebody that the account wrote to before, or whose message it took
-  out of Junk, when SPF or DKIM shows that they sent it.
+  out of Junk, when SPF or DKIM shows that they sent it. A colleague of theirs at the same domain
+  counts as well, unless anybody can have an address there, as at gmail.com or ziggo.nl.
 - Another program can look at every message, and say that it is spam or has to be refused. It has
   to speak the protocol of [rspamd](https://docs.rspamd.com/developers/protocol), so rspamd itself
   fits: give it the address of its controller, which also learns from what people move. When it does

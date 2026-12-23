@@ -284,9 +284,13 @@ func TestFilter(t *testing.T) {
 	if n := len(f.list(grace, f.mailbox(grace, RoleInbox))); n != 1 {
 		t.Errorf("another account, which learned nothing, has %d in its inbox", n)
 	}
-	// Somebody that this account wrote to can write what they like.
-	f.send(NewOutgoing{Account: f.account, Content: f.spool("hello"), Sender: "ada@example.com", Recipients: []NewRecipient{{Address: f.address("win100@prize.example")}}})
-	for author, junk := range map[string]int{"win100@prize.example": 0, "win101@prize.example": 1} {
+	// Somebody that this account wrote to can write what they like, and so can a colleague of theirs,
+	// but not at a domain where anybody can have an address.
+	f.send(NewOutgoing{Account: f.account, Content: f.spool("hello"), Sender: "ada@example.com",
+		Recipients: []NewRecipient{{Address: f.address("win100@prize.example")}, {Address: f.address("win100@gmail.com")}}})
+	for author, junk := range map[string]int{
+		"win100@prize.example": 0, "win101@prize.example": 0, "win101@prizes.example": 1, "win100@gmail.com": 0, "win101@gmail.com": 1,
+	} {
 		to.Author = f.address(author)
 		if a := f.arrive(to, spamText(100), out); len(a.Junk) != junk || len(a.Due) != 1-junk {
 			t.Errorf("from %s: %+v", author, a)
