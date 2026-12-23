@@ -31,6 +31,10 @@ type Seen struct{ Own, Others Counts }
 // not teach the filter enough. The scores of most messages are close to 0 or 1.
 const Spam, Sure = 0.95, 0.99
 
+// Young is how much less sure a filter has to be of mail from a domain that was registered a
+// short while ago: most of those that send mail are new for spam.
+const Young = 0.15
+
 const (
 	// unknown is how much the first messages with a word weigh against not knowing it.
 	unknown = 0.45

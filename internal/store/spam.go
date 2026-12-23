@@ -505,7 +505,7 @@ func (s *Store) judge(ctx context.Context, to Route, accounts []uint64, m *incom
 		if allow, _ := rules.says(to.Author); allow {
 			continue
 		}
-		spam, judged, score, err := s.score(ctx, account, shared, words, rules)
+		spam, judged, score, err := s.score(ctx, account, shared, words, rules, to.Young)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -535,9 +535,9 @@ func (s *Store) judge(ctx context.Context, to Route, accounts []uint64, m *incom
 }
 
 // score tells whether a message with these words is spam for an account, and how sure that is.
-// rules says how sure that has to be, or is nil for the default. judged is false when the filter
-// of the account did not learn enough to say anything.
-func (s *Store) score(ctx context.Context, account uint64, shared bool, words []uint64, rules *spamRules) (spam, judged bool, score float64, err error) {
+// rules says how sure that has to be, or is nil for the default, and young makes that less
+// (bayes.Young). judged is false when the filter of the account did not learn enough to say anything.
+func (s *Store) score(ctx context.Context, account uint64, shared bool, words []uint64, rules *spamRules, young bool) (spam, judged bool, score float64, err error) {
 	filters := []any{account}
 	if shared {
 		filters = append(filters, everybody)
@@ -569,6 +569,9 @@ func (s *Store) score(ctx context.Context, account uint64, shared bool, words []
 		return false, false, 0, nil
 	}
 	limit := rules.limit(total.Own.Enough())
+	if young {
+		limit -= bayes.Young
+	}
 	known := make([]bayes.Seen, 0, len(counts))
 	for _, word := range words {
 		if seen, ok := counts[word]; ok && word != 0 {

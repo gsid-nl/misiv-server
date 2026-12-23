@@ -20,6 +20,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/mailauth"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
+	"github.com/gsid-nl/misiv-server/internal/rdap"
 	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/smtpserver"
 	"github.com/gsid-nl/misiv-server/internal/stats"
@@ -54,6 +55,13 @@ type Options struct {
 	Listed func(context.Context, netip.Addr) []blocklist.Listing
 	// DomainsListed asks blocklists about the domains in a message. It is nil without any.
 	DomainsListed func(context.Context, []string) []blocklist.Listing
+	// Registered gives when a domain was registered, zero when that is not known. Mail from a
+	// domain younger than NewDomain is spam, and from one younger than YoungDomain the own filter
+	// needs less for it (bayes.Young). It is nil, or they are 0, when that is not looked at.
+	Registered             func(context.Context, string) time.Time
+	NewDomain, YoungDomain time.Duration
+	// Registries keeps what the registries said, also when the settings are read again.
+	Registries *rdap.Client
 	// Filter is another program that looks at every message, or nil. Then DNS is needed as well.
 	Filter *filter.Client
 	// Attachments is what happens to a message with an attachment that can harm a computer:

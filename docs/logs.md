@@ -163,7 +163,7 @@ Mail from other servers (`smtp-in`):
 
 | `msg` | | Fields |
 |---|---|---|
-| `message received` | the message is on the disk, and the other server heard yes | `ip`, `id`, `helo`, `from`, `to` (a list), `size`, `spf`, `dkim`, `dmarc`, `arc`. When there is one: `junk` why it went to Junk, `own_filter` the recipients whose own filter took it for spam, `spam_score` the score of the own filter of each recipient that has one (Junk from 0.95), `forwarded` where it went on to, `filter` what [another spam filter](configuration.md#receiving-and-spam) said, `trusted` when it came from `MISIV_TRUSTED_NETWORKS` |
+| `message received` | the message is on the disk, and the other server heard yes | `ip`, `id`, `helo`, `from`, `to` (a list), `size`, `spf`, `dkim`, `dmarc`, `arc`. When there is one: `junk` why it went to Junk, `own_filter` the recipients whose own filter took it for spam, `spam_score` the score of the own filter of each recipient that has one (Junk from 0.95), `young_domain` the domain of the sender or the author with its age, when it is younger than `MISIV_YOUNG_DOMAIN_DAYS` or `MISIV_NEW_DOMAIN_DAYS`, `forwarded` where it went on to, `filter` what [another spam filter](configuration.md#receiving-and-spam) said, `trusted` when it came from `MISIV_TRUSTED_NETWORKS` |
 | `message refused` | the whole message was refused, or has to be tried again | the same, and `reason` |
 | `recipient refused` | an address was not taken | `ip`, `from`, `to`, `reason` |
 | `the connection broke off in a message` | the other server went away before the end | `ip`, `id`, `from`, `to` |

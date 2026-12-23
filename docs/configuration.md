@@ -21,6 +21,7 @@ those that open after it get the new ones. These are the settings that change in
 
 - `MISIV_LOG_LEVEL`;
 - `MISIV_BLOCKLISTS`, `MISIV_JUNK_BLOCKLISTS` and `MISIV_DOMAIN_BLOCKLISTS`;
+- `MISIV_NEW_DOMAIN_DAYS` and `MISIV_YOUNG_DOMAIN_DAYS`;
 - `MISIV_TRUSTED_NETWORKS` and `MISIV_TRUSTED_ARC_SEALERS`;
 - `MISIV_ATTACHMENTS` and `MISIV_CLAMD`;
 - `MISIV_RECIPIENTS_PER_HOUR`, for an account that sent a moment ago within a minute;
@@ -136,9 +137,18 @@ An empty value turns a port off.
 | `MISIV_BLOCKLISTS` | | blocklists in DNS, such as `zen.spamhaus.org`, separated by commas: mail from a server on one of them is refused |
 | `MISIV_JUNK_BLOCKLISTS` | | the same, but the mail is accepted and goes to Junk |
 | `MISIV_DOMAIN_BLOCKLISTS` | | blocklists with domains, such as `dbl.spamhaus.org` and `multi.surbl.org`: mail from a domain on one of them, or with a link to it, goes to Junk |
+| `MISIV_NEW_DOMAIN_DAYS` | `0` | mail from a domain that was registered fewer days ago, such as `7`, goes to Junk. The sender and the author in `From` count, by the part that was registered (`example.co.uk`); domains of this server do not. `0` is off |
+| `MISIV_YOUNG_DOMAIN_DAYS` | `0` | for mail from a domain that was registered fewer days ago, such as `30`, the own spam filter needs a score 0.15 lower for Junk: 0.80 in place of 0.95. `0` is off |
 | `MISIV_FILTER_URL`, `MISIV_FILTER_PASSWORD` | | another spam filter that looks at every message, such as rspamd at `http://127.0.0.1:11334`, and its password |
 | `MISIV_ATTACHMENTS` | `refuse` | what happens to mail with an attachment that can harm a computer: `refuse`, `junk` or `accept` |
 | `MISIV_CLAMD` | | ClamAV, which looks at every message for a virus: the socket of clamd, such as `/run/clamav/clamd.ctl`, or `127.0.0.1:3310` |
+
+When a domain was registered, the server asks its registry over RDAP, the successor of whois: the
+list of IANA at `https://data.iana.org/rdap/dns.json` says which registry has a top level domain.
+That sends the domain of the sender to the registry. A date is kept a week, and the answer that
+there is none an hour; a top level domain without RDAP, such as many of countries, gives no date,
+and then the age does not count. A registry that does not answer within 3 seconds does not hold
+up the mail.
 
 Most blocklists have rules for who may use them: look at those first. Spamhaus, for one, only
 answers a DNS resolver of your own. A domain or an account can also have a

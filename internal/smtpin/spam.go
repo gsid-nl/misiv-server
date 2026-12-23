@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
@@ -110,22 +111,28 @@ func (s *session) noteBlocked(reason string, domains ...string) {
 // list, filter or attachment.
 func junkReason(why string) string {
 	kind, rest, _ := strings.Cut(why, " ")
-	if kind == "blocklist" {
+	switch kind {
+	case "blocklist":
 		list, _, _ := strings.Cut(rest, " ")
 		return "blocklist " + list
+	case "new":
+		return "new domain"
 	}
 	return strings.ToLower(kind)
 }
 
 // judge finds out whether a message is spam for everybody, and says why in s.junk. Or it gives
 // the answer that refuses it.
-func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, result mailauth.Result) error {
+func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, result mailauth.Result, author string) error {
 	if result.DMARC.Action == mailauth.Quarantine {
 		s.junk = append(s.junk, "DMARC")
 	}
 	s.sender.looking.Wait()
 	for _, l := range s.sender.listings {
 		s.junk = append(s.junk, "blocklist "+l.List)
+	}
+	if err := s.judgeAge(ctx, author); err != nil {
+		return err
 	}
 	// What is spam already does not become more so.
 	if s.DomainsListed != nil && len(s.junk) == 0 {
@@ -175,6 +182,53 @@ func (s *session) judge(ctx context.Context, id string, incoming *blob.Spool, re
 		return say(errSpamLater)
 	case verdict.Action == filter.Junk:
 		s.junk = append(s.junk, "filter")
+	}
+	return nil
+}
+
+// judgeAge looks at when the domains of the sender and of the author were registered. One that is
+// new makes the message spam; one that is young goes in s.young, so the own filter needs less.
+func (s *session) judgeAge(ctx context.Context, author string) error {
+	if s.Registered == nil || s.NewDomain <= 0 && s.YoungDomain <= 0 {
+		return nil
+	}
+	var domains []string
+	for _, name := range []string{s.from, author} {
+		d := blocklist.Registered(name[strings.LastIndexByte(name, '@')+1:])
+		if d == "" || slices.Contains(domains, d) {
+			continue
+		}
+		// Mail from here, also through another server, is not new for anybody.
+		if here, err := s.Store.HasDomain(ctx, d); err != nil {
+			return err
+		} else if !here {
+			domains = append(domains, d)
+		}
+	}
+	registered := make([]time.Time, len(domains))
+	var wg sync.WaitGroup
+	for i, d := range domains {
+		wg.Go(func() { registered[i] = s.Registered(ctx, d) })
+	}
+	wg.Wait()
+	now := time.Now()
+	youngest, at := "", time.Time{}
+	for i, r := range registered {
+		if !r.IsZero() && r.After(at) {
+			youngest, at = domains[i], r
+		}
+	}
+	if youngest == "" {
+		return nil
+	}
+	age := now.Sub(at)
+	said := fmt.Sprintf("%s (%d days)", youngest, int(age.Hours()/24))
+	switch {
+	case s.NewDomain > 0 && age < s.NewDomain:
+		s.junk = append(s.junk, "new domain "+said)
+		s.young = said
+	case s.YoungDomain > 0 && age < s.YoungDomain:
+		s.young = said
 	}
 	return nil
 }

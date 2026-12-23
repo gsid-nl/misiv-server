@@ -13,7 +13,9 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/bayes"
@@ -342,4 +344,75 @@ func TestNotReceiving(t *testing.T) {
 		t.Errorf("ada has %d, %d forwarded", len(f.messages(f.ada, store.RoleInbox)), len(q))
 	}
 	expectCounted(t, map[string]int64{"in.recipient_refused.closed/example.com": 1})
+}
+
+// Mail from a domain that was registered a few days ago goes to Junk, and from one of a few
+// weeks the own filter needs less for it.
+func TestYoungDomain(t *testing.T) {
+	day := 24 * time.Hour
+	registered := map[string]time.Time{}
+	var asked []string
+	var mu sync.Mutex
+	var log strings.Builder
+	f := newFixture(t, func(o *Options) {
+		// Both domains are asked at the same time.
+		o.Registered = func(ctx context.Context, domain string) time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			asked = append(asked, domain)
+			return registered[domain]
+		}
+		o.NewDomain, o.YoungDomain = 7*day, 30*day
+		o.Log = slog.New(slog.NewTextHandler(&log, nil))
+	})
+	c := f.connect()
+	tests := []struct {
+		age     time.Duration
+		author  string
+		junk    bool
+		asked   string
+		logged  string
+		message string
+	}{
+		{3 * day, "ada@example.org", true, "example.org", `junk="[new domain example.org (3 days)]"`, "a new domain"},
+		{20 * day, "ada@example.org", false, "example.org", `young_domain="example.org (20 days)"`, "a young domain"},
+		{400 * day, "ada@example.org", false, "example.org", "", "an old domain"},
+		{0, "ada@example.org", false, "example.org", "", "a domain without a date"},
+		// The author counts as well, with the part that was registered; a domain here does not.
+		{400 * day, "ada@mail.new.example", true, "example.org new.example", `junk="[new domain new.example (1 days)]"`, "a new author"},
+		{3 * day, "ada@example.com", true, "example.org", "", "a new sender with an author here"},
+	}
+	for _, test := range tests {
+		mu.Lock()
+		clear(registered)
+		if test.age > 0 {
+			registered["example.org"] = time.Now().Add(-test.age)
+		}
+		registered["new.example"] = time.Now().Add(-day - time.Hour)
+		asked = nil
+		mu.Unlock()
+		in, junk := len(f.messages(f.ada, store.RoleInbox)), len(f.messages(f.ada, store.RoleJunk))
+		c.send("From: Ada <"+test.author+">\r\nSubject: hello\r\n\r\nhello\r\n", "250", "ada@example.com")
+		if test.junk {
+			junk++
+		} else {
+			in++
+		}
+		if i, j := len(f.messages(f.ada, store.RoleInbox)), len(f.messages(f.ada, store.RoleJunk)); i != in || j != junk {
+			t.Errorf("%s: %d in the inbox and %d in junk, want %d and %d", test.message, i, j, in, junk)
+		}
+		mu.Lock()
+		slices.Sort(asked)
+		if got := strings.Join(asked, " "); got != test.asked {
+			t.Errorf("%s: asked %s", test.message, got)
+		}
+		mu.Unlock()
+	}
+	f.stop()
+	<-f.stopped
+	for _, test := range tests {
+		if test.logged != "" && !strings.Contains(log.String(), test.logged) {
+			t.Errorf("%s: the log does not say %s", test.message, test.logged)
+		}
+	}
 }

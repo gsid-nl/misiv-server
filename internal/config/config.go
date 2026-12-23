@@ -126,6 +126,9 @@ type Config struct {
 	Blocklists, JunkBlocklists, DomainBlocklists []string
 	// FilterURL is another spam filter, which speaks the protocol of rspamd. Empty is none.
 	FilterURL, FilterPassword string
+	// NewDomainDays: mail from a domain that was registered fewer days ago is spam. YoungDomainDays:
+	// for such mail the own filter needs less to take it for spam. 0 is not at all.
+	NewDomainDays, YoungDomainDays int
 	// Attachments is what happens to mail with an attachment that can harm a computer: refuse,
 	// junk or accept.
 	Attachments string
@@ -254,6 +257,8 @@ const (
 	domainBlocklists       = "MISIV_DOMAIN_BLOCKLISTS"
 	filterURL              = "MISIV_FILTER_URL"
 	filterPassword         = "MISIV_FILTER_PASSWORD"
+	newDomainDays          = "MISIV_NEW_DOMAIN_DAYS"
+	youngDomainDays        = "MISIV_YOUNG_DOMAIN_DAYS"
 	attachments            = "MISIV_ATTACHMENTS"
 	clamdAddr              = "MISIV_CLAMD"
 	roles                  = "MISIV_ROLES"
@@ -346,6 +351,8 @@ var defaults = map[string]string{
 	junkBlocklists:         "",
 	filterURL:              "",
 	filterPassword:         "",
+	newDomainDays:          "0",
+	youngDomainDays:        "0",
 	attachments:            "refuse",
 	clamdAddr:              "",
 	roles:                  "all",
@@ -474,6 +481,8 @@ func parse(values map[string]string) (Config, error) {
 		{imapMaxConnections, 1, &c.IMAPMaxConnections},
 		{imapMaxPerIP, 1, &c.IMAPMaxConnectionsPerIP},
 		{recipientsPerHour, 0, &c.RecipientsPerHour},
+		{newDomainDays, 0, &c.NewDomainDays},
+		{youngDomainDays, 0, &c.YoungDomainDays},
 		{deliveriesAtOnce, 1, &c.DeliveriesAtOnce},
 		{perDestination, 1, &c.ConnectionsPerDestination},
 	} {

@@ -116,7 +116,7 @@ func TestSharedFilterIsStrict(t *testing.T) {
 	for word := range uint64(12) {
 		words = append(words, word+1)
 	}
-	doubt := 0
+	doubt, younger := 0, 0
 	for spam := 80; spam < 200; spam += 5 {
 		for _, account := range []uint64{everybody, taught} {
 			for _, word := range words {
@@ -130,17 +130,28 @@ func TestSharedFilterIsStrict(t *testing.T) {
 			}
 		}
 		for account, limit := range map[uint64]float64{f.account: bayes.Sure, taught: bayes.Spam} {
-			is, _, score, err := f.score(f.ctx, account, true, words, nil)
+			is, _, score, err := f.score(f.ctx, account, true, words, nil, false)
 			if err != nil || is != (score >= limit) {
 				t.Errorf("%d of 200 spam: account %d has %f: %v, %v", spam, account, score, is, err)
 			}
 			if score >= bayes.Spam && score < bayes.Sure {
 				doubt++
 			}
+			// From a young domain it needs less.
+			young, _, same, err := f.score(f.ctx, account, true, words, nil, true)
+			if err != nil || same != score || young != (score >= limit-bayes.Young) {
+				t.Errorf("%d of 200 spam, from a young domain: account %d has %f: %v, %v", spam, account, same, young, err)
+			}
+			if young && !is {
+				younger++
+			}
 		}
 	}
 	if doubt < 2 {
 		t.Error("no score was in between")
+	}
+	if younger == 0 {
+		t.Error("no message was spam only for coming from a young domain")
 	}
 }
 

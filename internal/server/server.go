@@ -52,6 +52,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/queue"
 	"github.com/gsid-nl/misiv-server/internal/queuedir"
 	"github.com/gsid-nl/misiv-server/internal/queueworker"
+	"github.com/gsid-nl/misiv-server/internal/rdap"
 	"github.com/gsid-nl/misiv-server/internal/segstore"
 	"github.com/gsid-nl/misiv-server/internal/sievefilter"
 	"github.com/gsid-nl/misiv-server/internal/smtpin"
@@ -237,6 +238,14 @@ func receive(o *smtpin.Options, c config.Config) error {
 	}
 	if len(lists.Domains) > 0 {
 		o.DomainsListed = checker.LookDomains
+	}
+	day := 24 * time.Hour
+	o.Registered, o.NewDomain, o.YoungDomain = nil, time.Duration(c.NewDomainDays)*day, time.Duration(c.YoungDomainDays)*day
+	if c.NewDomainDays > 0 || c.YoungDomainDays > 0 {
+		if o.Registries == nil {
+			o.Registries = rdap.New(o.Log)
+		}
+		o.Registered = o.Registries.Registered
 	}
 	o.Attachments, o.Clamd = c.Attachments, nil
 	if c.Clamd != "" {

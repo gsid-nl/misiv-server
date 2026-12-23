@@ -51,6 +51,9 @@ type Route struct {
 	// Skipped says which destinations get nothing, and why. Others do get it. It does not go in
 	// the queue folder.
 	Skipped []error `json:"-"`
+	// Young: the domain of the sender was registered a short while ago, so a filter needs less
+	// to take it for spam (bayes.Young). It does not go in the queue folder either.
+	Young bool `json:"-"`
 	// rules has what the accounts with a spam policy do with spam, for while it comes in.
 	rules map[uint64]*spamRules
 }

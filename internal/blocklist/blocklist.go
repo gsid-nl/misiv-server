@@ -86,7 +86,7 @@ func (c *Checker) LookDomains(ctx context.Context, names []string) []Listing {
 	var questions []question
 	var asked []string
 	for _, name := range names {
-		domain := registered(name)
+		domain := Registered(name)
 		if domain == "" || slices.Contains(asked, domain) {
 			continue
 		}
@@ -104,8 +104,8 @@ func (c *Checker) LookDomains(ctx context.Context, names []string) []Listing {
 // in links.
 var lenient = idna.New(idna.MapForLookup(), idna.StrictDomainName(false))
 
-// registered gives the part of a name that somebody registered, or nothing when there is none.
-func registered(name string) string {
+// Registered gives the part of a name that somebody registered, or nothing when there is none.
+func Registered(name string) string {
 	name, err := lenient.ToASCII(strings.Trim(name, "."))
 	if err != nil {
 		return ""

@@ -76,6 +76,8 @@ type session struct {
 	// scores is how sure the own filter of each recipient that has one is that it is spam, for
 	// the log: also when that is not enough for Junk.
 	scores []string
+	// young is the domain of the sender, with its age, when it was registered a short while ago.
+	young string
 	// spam: the message is refused as spam, for the statistics.
 	spam bool
 	// allowed: a recipient takes everything from the author, so it is not refused as spam.
@@ -90,7 +92,7 @@ type session struct {
 func (s *session) Reset() {
 	s.from, s.size, s.utf8, s.recipients, s.forwarded = "", 0, false, nil, nil
 	s.junk, s.verdict, s.junkHere, s.spam, s.allowed, s.refusedFor, s.noted = nil, "", nil, false, false, "", nil
-	s.scores = nil
+	s.scores, s.young = nil, ""
 }
 
 func (s *session) Mail(from string, o smtpserver.MailOptions) error {
@@ -217,6 +219,9 @@ func (s *session) Data(content *smtpserver.Content) (string, error) {
 	}
 	if len(s.scores) > 0 {
 		log = log.With("spam_score", s.scores)
+	}
+	if s.young != "" {
+		log = log.With("young_domain", s.young)
 	}
 	domains := make([]string, len(s.recipients))
 	for i, r := range s.recipients {
@@ -401,9 +406,10 @@ func (s *session) receive(content *smtpserver.Content, id string) (*mailauth.Res
 	allowed := route.Allowed()
 	s.allowed = len(allowed) > 0
 	if !s.trusted {
-		if err := s.judge(ctx, id, incoming, result); err != nil {
+		if err := s.judge(ctx, id, incoming, result, author); err != nil {
 			return &result, size, err
 		}
+		route.Young = s.young != "" && len(s.junk) == 0
 	}
 	if err := s.keepSpam(&route, allowed); err != nil {
 		return &result, size, err
