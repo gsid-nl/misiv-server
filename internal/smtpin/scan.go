@@ -4,10 +4,12 @@
 package smtpin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 
 	"github.com/gsid-nl/misiv-server/internal/address"
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
@@ -39,7 +41,9 @@ type ScanResult struct {
 	Answer  string
 	Author  string
 	Auth    mailauth.Result
-	// Servers are the blocklists that the server is on.
+	// Host is the name of the server in DNS, unknown when it has none that leads back to it, or
+	// empty without IP. Servers are the blocklists that it is on.
+	Host    string
 	Servers []blocklist.Listing
 	// Young is the domain of the sender or the author with its age, when it was registered a short
 	// while ago.
@@ -104,9 +108,14 @@ func (o *Options) Scan(ctx context.Context, r ScanRequest) (ScanResult, error) {
 	m := mailauth.Message{Author: author, Header: header, Content: incoming.Reader(), BodyStart: bodyStart}
 	if r.IP.IsValid() {
 		m.IP, m.Helo, m.MailFrom = r.IP.Unmap(), r.Helo, r.MailFrom
+		var looking sync.WaitGroup
+		if o.DNS != nil {
+			looking.Go(func() { res.Host = nameOf(ctx, o.DNS, m.IP) })
+		}
 		if o.Listed != nil {
 			res.Servers = o.Listed(ctx, m.IP)
 		}
+		looking.Wait()
 	}
 	for _, l := range res.Servers {
 		if l.Refuse {
@@ -156,7 +165,7 @@ func (o *Options) Scan(ctx context.Context, r ScanRequest) (ScanResult, error) {
 	}
 	allowed := len(route.Allowed()) > 0
 	if o.Filter != nil {
-		f := filter.Message{ID: "scan", IP: m.IP, Name: "unknown", Helo: m.Helo, From: m.MailFrom, Results: o.Hostname + "; " + res.Auth.Results(),
+		f := filter.Message{ID: "scan", IP: m.IP, Name: cmp.Or(res.Host, "unknown"), Helo: m.Helo, From: m.MailFrom, Results: o.Hostname + "; " + res.Auth.Results(),
 			Content: incoming.Reader(), Size: incoming.Size()}
 		if r.To != "" {
 			f.To = []string{to.String()}

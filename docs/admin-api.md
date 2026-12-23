@@ -577,7 +577,8 @@ The body is a message as it came in, with its headers, up to 25 MB. Lines may en
 Nothing is delivered and nothing is noted in the history: a scan only says what would happen. With
 `to` the policy and the filter of that recipient count too, and `own` is the score of the filter of
 its account; `to` has to be a recipient here. Without `ip` there is no SPF and no blocklist of
-servers.
+servers; with it `host` is the name of the server in DNS, `unknown` when it has none that leads back
+to it.
 
 ```json
 {"outcome": "junk", "reasons": ["blocklist bl.spamcop.net", "own filter"], "answer": null, "author": "ada@example.org",
@@ -585,7 +586,7 @@ servers.
  "dkim": [{"domain": "example.org", "result": "pass", "reason": null}],
  "dmarc": {"result": "pass", "domain": "example.org", "forwarded": false},
  "arc": {"result": "none", "reason": null},
- "servers": [{"list": "bl.spamcop.net", "reason": null, "refuse": false}],
+ "host": "mail.example.org", "servers": [{"list": "bl.spamcop.net", "reason": null, "refuse": false}],
  "young": "example.org (20 days)", "filter": null,
  "shared": {"judged": true, "score": 0.997, "limit": 0.95, "spam": 4120, "ham": 9300}, "own": 0.997}
 ```

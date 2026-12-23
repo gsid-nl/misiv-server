@@ -49,12 +49,12 @@ func (s *session) look() {
 	if s.Listed != nil {
 		s.sender.looking.Go(func() { s.sender.listings = s.Listed(s.ctx, s.ip) })
 	}
-	if s.Filter != nil {
+	if s.Filter != nil || s.SpamHistory && s.DNS != nil {
 		s.sender.looking.Go(func() { s.sender.name = nameOf(s.ctx, s.DNS, s.ip) })
 	}
 }
 
-// nameTimeout is for the name of the server, which is only for the other filter.
+// nameTimeout is for the name of the server, which is for the other filter and the spam history.
 const nameTimeout = 5 * time.Second
 
 func nameOf(ctx context.Context, dns mailauth.Resolver, ip netip.Addr) string {

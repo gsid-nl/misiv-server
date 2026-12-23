@@ -54,6 +54,7 @@ type scanResult struct {
 		Result string  `json:"result"`
 		Reason *string `json:"reason"`
 	} `json:"arc"`
+	Host    *string       `json:"host"`
 	Servers []scanListing `json:"servers"`
 	Young   *string       `json:"young"`
 	Filter  *string       `json:"filter"`
@@ -122,6 +123,7 @@ func (h *handler) spamScan(r *http.Request) (answer, error) {
 	}
 	out.DMARC.Result, out.DMARC.Domain, out.DMARC.Forwarded = orNone(res.Auth.DMARC.Result), optional(res.Auth.DMARC.Domain), res.Auth.DMARC.Forwarded
 	out.ARC.Result, out.ARC.Reason = orNone(res.Auth.ARC.Result), optional(res.Auth.ARC.Reason)
+	out.Host = optional(res.Host)
 	out.Servers = make([]scanListing, len(res.Servers))
 	for i, l := range res.Servers {
 		out.Servers[i] = scanListing{l.List, optional(l.Reason), l.Refuse}

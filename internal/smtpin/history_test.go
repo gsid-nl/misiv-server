@@ -11,6 +11,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/blocklist"
 	"github.com/gsid-nl/misiv-server/internal/spamhistory"
 	"github.com/gsid-nl/misiv-server/internal/store"
+	"github.com/gsid-nl/misiv-server/internal/testdns"
 )
 
 // history gives what the spam history has, one line per message.
@@ -32,6 +33,7 @@ func TestSpamHistory(t *testing.T) {
 	f := newFixture(t, func(o *Options) {
 		listed(blocklist.Listing{List: "junk.example"})(o)
 		o.SpamHistory = true
+		o.DNS = withNames{testdns.Records{"mail.example.org": {"127.0.0.1"}}, map[string][]string{"127.0.0.1": {"mail.example.org."}}}
 	})
 	c := f.connect()
 	c.send(hello, "250", "ada@example.com", "grace@example.com")
@@ -40,7 +42,7 @@ func TestSpamHistory(t *testing.T) {
 		t.Fatalf("%d in the spam history", len(list))
 	}
 	h := list[0]
-	if h.LogID == "" || h.Duration <= 0 || h.Size == 0 || h.SPF == "" || h.TLS != "" {
+	if h.LogID == "" || h.Duration <= 0 || h.Size == 0 || h.SPF == "" || h.TLS != "" || h.Host != "mail.example.org" {
 		t.Errorf("got %+v", h)
 	}
 	spamhistory.Note(h)

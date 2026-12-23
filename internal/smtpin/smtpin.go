@@ -62,7 +62,8 @@ type Options struct {
 	NewDomain, YoungDomain time.Duration
 	// Registries keeps what the registries said, also when the settings are read again.
 	Registries *rdap.Client
-	// Filter is another program that looks at every message, or nil. Then DNS is needed as well.
+	// Filter is another program that looks at every message, or nil. Then DNS is needed as well,
+	// as it is for SpamHistory: both have the name of the server in DNS.
 	Filter *filter.Client
 	// Attachments is what happens to a message with an attachment that can harm a computer:
 	// MalwareRefuse (also when it is empty), MalwareJunk or MalwareAccept.
