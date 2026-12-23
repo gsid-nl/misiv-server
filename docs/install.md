@@ -18,18 +18,25 @@ You need:
 
 ## 1. The package
 
-Until the first release you make it yourself, on any machine with Go 1.26, and copy it to the server:
+The package comes from the signed repository at `apt.misiv.dev`, which also has LessorMQ. Add it
+once, and every new release comes along with `apt upgrade`:
 
 ```sh
-git clone https://github.com/gsid-nl/misiv-server && cd misiv-server && scripts/build-deb.sh
+curl -fsSL https://apt.misiv.dev/misiv.sources -o /etc/apt/sources.list.d/misiv.sources
 ```
+
+The key is in that file. Its fingerprint is `81B5 9995 93F5 E15E CD88 ECA0 EAD0 6B1F F31D 749A`.
 
 Install it. MariaDB comes along; add `--no-install-recommends` when the database is on another
 machine.
 
 ```sh
-apt update && apt install ./misiv-server_*.deb
+apt update && apt install misiv-server
 ```
+
+Every release is also on [GitHub](https://github.com/gsid-nl/misiv-server/releases) as a `.deb`,
+for a machine without the repository: `apt install ./misiv-server_*.deb`. `scripts/build-deb.sh`
+makes one from the source, with Go 1.26.
 
 The server does not run yet. First it needs the next three steps.
 
