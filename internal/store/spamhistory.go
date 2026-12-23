@@ -149,6 +149,8 @@ func (s *Store) AddSpamHistory(ctx context.Context, list []SpamHistory) error {
 type SpamHistoryFilter struct {
 	Domain, IP, Sender, Outcome, Search string
 	Before                              uint64
+	// Since and Until, when they are not zero, are the time: from Since, and before Until.
+	Since, Until time.Time
 }
 
 // where gives the condition of the filter, without the outcome when that is not wanted.
@@ -176,6 +178,12 @@ func (f SpamHistoryFilter) where(s *Store, outcome bool) (string, []any) {
 	}
 	if f.Before != 0 {
 		where, args = append(where, "h.id < ?"), append(args, f.Before)
+	}
+	if !f.Since.IsZero() {
+		where, args = append(where, "h.at >= ?"), append(args, f.Since.UTC())
+	}
+	if !f.Until.IsZero() {
+		where, args = append(where, "h.at < ?"), append(args, f.Until.UTC())
 	}
 	if len(where) == 0 {
 		return "TRUE", args
@@ -317,6 +325,83 @@ func (s *Store) SpamHistoryMinutes(ctx context.Context, f SpamHistoryFilter, fro
 			return fmt.Errorf("a minute of the spam history: %w", err)
 		}
 		list = append(list, m)
+		return nil
+	})
+	return list, err
+}
+
+// SpamHistoryTop is a server, a sender domain or a domain here with many messages in the spam
+// history.
+type SpamHistoryTop struct {
+	Value string
+	// Host is the name of a server in DNS, as it was last.
+	Host   string
+	Total  int64
+	Counts map[string]int64
+}
+
+// SpamHistoryTops gives those with the most messages of the filter, whatever its outcome, at most
+// limit: by ip (the server), sender (the domain of the envelope sender) or domain (of the
+// recipients, each counted with its own outcome).
+func (s *Store) SpamHistoryTops(ctx context.Context, f SpamHistoryFilter, by string, limit int) ([]SpamHistoryTop, error) {
+	f.Before, f.Outcome = 0, ""
+	from, column, outcome := "spam_history h", "", "h.outcome"
+	switch by {
+	case "ip":
+		column = "h.ip"
+	case "sender":
+		column = "h.from_domain"
+	case "domain":
+		from, column, outcome = "spam_history_to t JOIN spam_history h ON h.id = t.history_id", "t.domain", "t.outcome"
+	default:
+		return nil, fmt.Errorf("the spam history has no top by %q", by)
+	}
+	where, args := f.where(s, false)
+	host := ""
+	if by == "ip" {
+		host = ", MAX(h.host)"
+	}
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("SELECT %s, COUNT(*)%s FROM %s WHERE %s GROUP BY %s ORDER BY COUNT(*) DESC, %s LIMIT %d",
+		column, host, from, where, column, column, max(limit, 1)), args...)
+	if err != nil {
+		return nil, err
+	}
+	var list []SpamHistoryTop
+	index := map[string]int{}
+	err = scanAll(rows, func() error {
+		t := SpamHistoryTop{Counts: map[string]int64{}}
+		dest := []any{&t.Value, &t.Total}
+		if host != "" {
+			dest = append(dest, &t.Host)
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return err
+		}
+		index[t.Value] = len(list)
+		list = append(list, t)
+		return nil
+	})
+	if err != nil || len(list) == 0 {
+		return list, err
+	}
+	values := make([]any, len(list))
+	for i, t := range list {
+		values[i] = t.Value
+	}
+	rows, err = s.db.QueryContext(ctx, fmt.Sprintf("SELECT %s, %s, COUNT(*) FROM %s WHERE %s AND %s IN (%s) GROUP BY 1, 2",
+		column, outcome, from, where, column, marks(len(values), "?")), append(args, values...)...)
+	if err != nil {
+		return nil, err
+	}
+	err = scanAll(rows, func() error {
+		var value, o string
+		var n int64
+		if err := rows.Scan(&value, &o, &n); err != nil {
+			return err
+		}
+		if i, ok := index[value]; ok {
+			list[i].Counts[o] = n
+		}
 		return nil
 	})
 	return list, err

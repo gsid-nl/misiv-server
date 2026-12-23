@@ -127,6 +127,47 @@ func TestSpamHistory(t *testing.T) {
 		t.Errorf("minutes of a domain: %v, %v", minutes, err)
 	}
 
+	since := SpamHistoryFilter{Since: f.clock.Add(-2 * time.Hour), Until: f.clock}
+	if counts, err := f.SpamHistoryCounts(f.ctx, since); err != nil || !maps.Equal(counts, map[string]int64{"junk": 1, "refused": 1}) {
+		t.Errorf("counts of two hours: %v, %v", counts, err)
+	}
+	tops := func(filter SpamHistoryFilter, by string, limit int) string {
+		t.Helper()
+		list, err := f.SpamHistoryTops(f.ctx, filter, by, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, top := range list {
+			keys := slices.Sorted(maps.Keys(top.Counts))
+			var counts []string
+			for _, k := range keys {
+				counts = append(counts, fmt.Sprintf("%s=%d", k, top.Counts[k]))
+			}
+			got = append(got, fmt.Sprintf("%s %s %d [%s]", top.Value, top.Host, top.Total, strings.Join(counts, " ")))
+		}
+		return strings.Join(got, "; ")
+	}
+	for _, c := range []struct {
+		filter SpamHistoryFilter
+		by     string
+		limit  int
+		want   string
+	}{
+		{SpamHistoryFilter{}, "ip", 10, "192.0.2.1 unknown 2 [inbox=1 junk=1]; 192.0.2.9  1 [inbox=1]; 2001:db8::1  1 [refused=1]"},
+		{SpamHistoryFilter{Outcome: "junk"}, "ip", 1, "192.0.2.1 unknown 2 [inbox=1 junk=1]"},
+		{since, "sender", 10, "  1 [refused=1]; bank.example  1 [junk=1]"},
+		{SpamHistoryFilter{}, "domain", 10, "example.com  3 [inbox=1 junk=1 refused=1]; other.example  1 [forwarded=1]"},
+		{SpamHistoryFilter{IP: "192.0.2.1"}, "domain", 10, "example.com  2 [inbox=1 junk=1]; other.example  1 [forwarded=1]"},
+	} {
+		if got := tops(c.filter, c.by, c.limit); got != c.want {
+			t.Errorf("%+v by %s: got %q, expected %q", c.filter, c.by, got, c.want)
+		}
+	}
+	if _, err := f.SpamHistoryTops(f.ctx, SpamHistoryFilter{}, "subject", 10); err == nil {
+		t.Error("a top by subject")
+	}
+
 	if err := f.RemoveOldSpamHistory(f.ctx, 7*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}

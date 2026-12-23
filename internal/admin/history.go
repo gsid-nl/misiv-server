@@ -208,6 +208,65 @@ func (h *handler) spamThroughput(r *http.Request) (answer, error) {
 	}}, nil
 }
 
+// mostTop is how many servers, senders and domains the status of the spam history has.
+const mostTop = 25
+
+// spamStatus tells of the spam history from from up to to, by default the last 24 hours: how many
+// messages had each outcome, and the servers, sender domains and domains here with the most, with
+// the filters of spamHistory but the outcome.
+func (h *handler) spamStatus(r *http.Request) (answer, error) {
+	f, err := h.historyFilter(r)
+	if err != nil {
+		return answer{}, err
+	}
+	q := r.URL.Query()
+	f.Until = time.Now().UTC()
+	if text := q.Get("to"); text != "" {
+		if f.Until, err = time.Parse(time.RFC3339, text); err != nil {
+			return answer{}, invalid("to is a time, such as 2026-12-31T12:00:00Z")
+		}
+	}
+	f.Since = f.Until.Add(-24 * time.Hour)
+	if text := q.Get("from"); text != "" {
+		if f.Since, err = time.Parse(time.RFC3339, text); err != nil {
+			return answer{}, invalid("from is a time, such as 2026-12-31T12:00:00Z")
+		}
+	}
+	if !f.Since.Before(f.Until) {
+		return answer{}, invalid("from is before to")
+	}
+	counts, err := h.Store.SpamHistoryCounts(r.Context(), f)
+	if err != nil {
+		return answer{}, err
+	}
+	for _, o := range historyOutcomes {
+		counts[o] += 0
+	}
+	type top struct {
+		Value  string           `json:"value"`
+		Host   *string          `json:"host,omitempty"`
+		Total  int64            `json:"total"`
+		Counts map[string]int64 `json:"counts"`
+	}
+	out := map[string]any{"from": f.Since.UTC(), "to": f.Until.UTC(), "domain": optional(f.Domain), "ip": optional(f.IP), "sender": optional(f.Sender),
+		"q": optional(f.Search), "counts": counts}
+	for _, g := range []struct{ name, by string }{{"servers", "ip"}, {"senders", "sender"}, {"domains", "domain"}} {
+		list, err := h.Store.SpamHistoryTops(r.Context(), f, g.by, mostTop)
+		if err != nil {
+			return answer{}, err
+		}
+		tops := make([]top, len(list))
+		for i, t := range list {
+			tops[i] = top{Value: t.Value, Total: t.Total, Counts: t.Counts}
+			if g.by == "ip" {
+				tops[i].Host = optional(t.Host)
+			}
+		}
+		out[g.name] = tops
+	}
+	return answer{http.StatusOK, out}, nil
+}
+
 // showSpamHistory gives one message of the spam history.
 func (h *handler) showSpamHistory(r *http.Request) (answer, error) {
 	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)

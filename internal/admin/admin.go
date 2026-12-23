@@ -119,6 +119,7 @@ func New(o Options) http.Handler {
 		"GET /v1/spam/history":               h.spamHistory,
 		"GET /v1/spam/history/{id}":          h.showSpamHistory,
 		"GET /v1/spam/throughput":            h.spamThroughput,
+		"GET /v1/spam/status":                h.spamStatus,
 		"GET /v1/accounts/{address}/clients": h.accountClients,
 
 		"GET /v1/openpgp/{address}":    h.showOpenPGPKey,

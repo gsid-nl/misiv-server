@@ -545,6 +545,25 @@ The throughput counts the same messages per outcome over time, with the same `do
 `from` and `to` become whole steps, and the last step is the one with `to` in it. Each list has a
 number for every step from `from`.
 
+The status says how many of those messages had each outcome in a time, and which servers, sender
+domains and domains here had the most, again with `domain`, `ip`, `sender` and `q`:
+
+| | |
+|---|---|
+| `GET /v1/spam/status` | the last 24 hours |
+| `GET /v1/spam/status?from=2026-12-23T09:00:00Z&to=2026-12-23T10:00:00Z` | of that time |
+
+```json
+{"from": "2026-12-22T10:00:00Z", "to": "2026-12-23T10:00:00Z", "domain": null, "ip": null, "sender": null, "q": null,
+ "counts": {"inbox": 830, "junk": 41, "refused": 2210, "deferred": 3},
+ "servers": [{"value": "192.0.2.1", "host": "mail.bank.example", "total": 310, "counts": {"refused": 310}}],
+ "senders": [{"value": "spam.example", "total": 280, "counts": {"refused": 270, "junk": 10}}],
+ "domains": [{"value": "example.com", "total": 1900, "counts": {"inbox": 610, "junk": 30, "forwarded": 12, "refused": 1248}}]}
+```
+
+Each list has the 25 with the most. A server and a sender count messages, by their outcome; a
+domain counts its recipients, each with its own outcome. The sender of a bounce is `""`.
+
 ## DKIM keys
 
 A domain gets an RSA and an Ed25519 key when it is added, and its mail is signed with both.
