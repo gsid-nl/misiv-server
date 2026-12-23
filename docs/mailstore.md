@@ -292,7 +292,23 @@ segments can come later, when it suits.
   and every file in a maildir is a hard link to one of those: no message is on the disk twice.
   That needs `MISIV_DATA_DIR` on the same file system as the maildirs, and the maildirs owned by
   the user Misiv server runs as (Linux only lets a user link files of its own); the server checks
-  both when it starts. To go back to Dovecot, Dovecot runs as that user too.
+  both when it starts, with a link to be sure. To go back to Dovecot, Dovecot runs as that user too.
+- **Under systemd:** the package keeps `MISIV_DATA_DIR` in `/var/lib/misiv-server`, its
+  `StateDirectory`, and systemd makes that a mount of its own, as it does with every directory in
+  `ReadWritePaths`. A link between two such mounts fails, also on one file system (`invalid
+  cross-device link`). Then give both services a drop-in that makes one directory with both in it
+  writable, such as `/var` for `/var/lib/misiv-server` and `/var/vmail`:
+
+  ```sh
+  for unit in misiv-server misiv-queue; do
+    mkdir -p /etc/systemd/system/$unit.service.d
+    printf '[Service]\nStateDirectory=\nReadWritePaths=/var\n' > /etc/systemd/system/$unit.service.d/maildir.conf
+  done
+  systemctl daemon-reload && systemctl restart misiv-server
+  ```
+
+  Without `StateDirectory`, `/var/lib/misiv-server` must belong to `misiv-server` already, as the
+  package leaves it. Once the mail is in segments the drop-in can go.
 - **Taking over:** `import:maildir --in-place` reads the folders, UIDs, flags, keywords and
   subscriptions as `import:maildir` does now, but links the files instead of copying them.
 - **Writing as Dovecot does:** a new message is linked into `new/` (or into `cur/` once it has

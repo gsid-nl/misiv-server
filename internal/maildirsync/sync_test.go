@@ -61,6 +61,12 @@ func newFixture(t *testing.T) *fixture {
 	if err := Check(disk, template); err != nil {
 		t.Fatal(err)
 	}
+	// The link it tried is gone again, on both sides.
+	for _, d := range []string{disk.Dir(), filepath.Join(dir, "vmail")} {
+		if left, _ := filepath.Glob(filepath.Join(d, ".link-check-*")); len(left) > 0 {
+			t.Fatalf("Check left %v", left)
+		}
+	}
 	return &fixture{t: t, ctx: ctx, store: s, disk: disk, spooler: spooler, account: account, root: filepath.Join(dir, "vmail", "example.com", "ada"),
 		sync: &Sync{Store: s, Blobs: disk, Template: template, Host: "mx", Log: slog.New(slog.DiscardHandler)}}
 }

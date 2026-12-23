@@ -51,7 +51,9 @@ const failPause = time.Minute
 
 // Check tells whether maildirs by a template can share the files of the blobs: the directory
 // where they start must be on the same file system, and belong to the user the server runs as,
-// as Linux only lets a user link files of its own.
+// as Linux only lets a user link files of its own. It makes a link to be sure: under systemd every
+// StateDirectory and ReadWritePaths is a mount of its own, and a link between two of those fails
+// also on one file system.
 func Check(blobs *blob.Disk, template string) error {
 	top := top(template)
 	info, err := os.Stat(top)
@@ -72,7 +74,28 @@ func Check(blobs *blob.Disk, template string) error {
 	if uid := os.Geteuid(); uid != 0 && int(stat.Uid) != uid {
 		return fmt.Errorf("%s belongs to user %d, and the server runs as %d: the maildirs must be its own", top, stat.Uid, uid)
 	}
-	return nil
+	return tryLink(blobs.Dir(), top)
+}
+
+// tryLink links a file of from into to, and takes both away again.
+func tryLink(from, to string) error {
+	f, err := os.CreateTemp(from, ".link-check-")
+	if err != nil {
+		return fmt.Errorf("the maildirs: %w", err)
+	}
+	source := f.Name()
+	f.Close()
+	defer os.Remove(source)
+	target := filepath.Join(to, filepath.Base(source))
+	err = os.Link(source, target)
+	switch {
+	case errors.Is(err, syscall.EXDEV):
+		return fmt.Errorf("a link from %s to %s fails (invalid cross-device link): under systemd they are two mounts. "+
+			"Give misiv-server and misiv-queue a drop-in with StateDirectory= and ReadWritePaths= a directory with both in it, see docs/mailstore.md", from, to)
+	case err != nil:
+		return fmt.Errorf("a link from %s to %s: %w", from, to, err)
+	}
+	return os.Remove(target)
 }
 
 // top is the directory where the maildirs of a template start.
