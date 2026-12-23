@@ -59,13 +59,13 @@ func (s *Store) Domain(ctx context.Context, name string) (Domain, error) {
 
 // HasDomain tells whether mail for a domain comes here, or for one below it.
 func (s *Store) HasDomain(ctx context.Context, name string) (has bool, err error) {
-	err = s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM domains WHERE name = ? OR name LIKE CONCAT('%.', ?))", name, name).Scan(&has)
+	err = s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM domains WHERE name = ? OR name LIKE ?)", name, "%."+name).Scan(&has)
 	return has, err
 }
 
 func (s *Store) domains(ctx context.Context, where string, args ...any) ([]Domain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(IF(a.is_primary, c.used_bytes, 0)), 0),
-			COALESCE((SELECT CONCAT(p.local_part, '@', n.name) FROM addresses p JOIN domains n ON n.id = p.domain_id WHERE p.account_id = d.catch_all_account_id AND p.is_primary LIMIT 1), ''),
+	rows, err := s.db.QueryContext(ctx, `SELECT d.name, d.created_at, COALESCE(SUM(a.is_primary), 0), COUNT(a.local_part), COALESCE(SUM(CASE WHEN a.is_primary = 1 THEN c.used_bytes ELSE 0 END), 0),
+			COALESCE((SELECT CONCAT(p.local_part, '@', n.name) FROM addresses p JOIN domains n ON n.id = p.domain_id WHERE p.account_id = d.catch_all_account_id AND p.is_primary = 1 LIMIT 1), ''),
 			d.from_directory, COALESCE((SELECT t.name FROM domains t WHERE t.id = d.alias_of_domain_id), '')
 		FROM (SELECT id, name, created_at, catch_all_account_id, from_directory, alias_of_domain_id FROM domains WHERE `+where+`) d
 		LEFT JOIN addresses a ON a.domain_id = d.id LEFT JOIN accounts c ON c.id = a.account_id
@@ -561,7 +561,7 @@ func (s *Store) emptyAccount(ctx context.Context, tx *sql.Tx, account uint64) (m
 	// These can have many rows for each message.
 	const most = 10_000
 	for _, table := range []string{"word_segments", "spam_lessons", "spam_learned", "spam_words", "spam_shares", "written_to", "thread_refs", "destroyed"} {
-		result, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id = ? LIMIT ?", account, most)
+		result, err := tx.ExecContext(ctx, s.dialect.DeleteSome(table, "account_id = ?", "?"), account, most)
 		if err != nil {
 			return false, err
 		}
@@ -604,8 +604,8 @@ func (s *Store) SetForwards(ctx context.Context, a address.Address, to []address
 		if len(list) == 0 || len(list) > maxForwards {
 			return fmt.Errorf("%s forwards to %d addresses, and it has to be 1 to %d: %w", a, len(list), maxForwards, ErrInvalid)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, has_forwards, created_at) VALUES (?, ?, NULL, 1, ?)
-			ON DUPLICATE KEY UPDATE has_forwards = 1`, domain, a.Local, s.now()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, has_forwards, created_at) VALUES (?, ?, NULL, 1, ?)`+
+			s.dialect.OnDuplicate("domain_id, local_part", "has_forwards = 1"), domain, a.Local, s.now()); err != nil {
 			return err
 		}
 		var account sql.NullInt64
@@ -677,7 +677,7 @@ func (s *Store) AddAPIKey(ctx context.Context, name string) (string, error) {
 	key := apiKeyPrefix + strings.ToLower(rand.Text()+rand.Text())
 	hash := sha256.Sum256([]byte(key))
 	return key, s.transaction(ctx, func(tx *sql.Tx) error {
-		if _, err := insert(ctx, tx, "INSERT INTO api_keys (name, hash, created_at) VALUES (?, ?, ?)", name, hash[:], s.now()); err != nil {
+		if _, err := s.insert(ctx, tx, "INSERT INTO api_keys (name, hash, created_at) VALUES (?, ?, ?)", name, hash[:], s.now()); err != nil {
 			return fmt.Errorf("key %s: %w", name, err)
 		}
 		return nil

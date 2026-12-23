@@ -68,7 +68,7 @@ func (s *Store) AddBlocked(ctx context.Context, day time.Time, list []Blocked) e
 			args = append(args, date, b.ToDomain, b.Reason, b.IP, b.FromDomain, b.Count)
 		}
 		if _, err := s.exec(ctx, "INSERT INTO blocked_days (day, to_domain, reason, ip, from_domain, count) VALUES "+
-			marks(len(part), "(?, ?, ?, ?, ?, ?)")+" ON DUPLICATE KEY UPDATE count = count + VALUES(count)", args...); err != nil {
+			marks(len(part), "(?, ?, ?, ?, ?, ?)")+s.dialect.OnDuplicate("day, to_domain, reason, ip, from_domain", "count = blocked_days.count + VALUES(count)"), args...); err != nil {
 			return err
 		}
 	}
@@ -115,7 +115,7 @@ func (s *Store) BlockedCounts(ctx context.Context, f BlockedFilter, by string, l
 		return nil, fmt.Errorf("blocked mail cannot be counted by %q", by)
 	}
 	where, args := f.where()
-	query := "SELECT " + column + ", SUM(count), GROUP_CONCAT(DISTINCT reason ORDER BY reason SEPARATOR '\\n') FROM blocked_days WHERE " + where +
+	query := "SELECT " + column + ", SUM(count), " + s.dialect.GroupConcat("reason", "reason", "\n", true) + " FROM blocked_days WHERE " + where +
 		" GROUP BY " + column + " ORDER BY SUM(count) DESC, " + column
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
@@ -141,7 +141,7 @@ func (s *Store) BlockedCounts(ctx context.Context, f BlockedFilter, by string, l
 // BlockedDays counts the blocked mail per day (YYYY-MM-DD) and reason.
 func (s *Store) BlockedDays(ctx context.Context, f BlockedFilter) (map[string]map[string]int64, error) {
 	where, args := f.where()
-	rows, err := s.db.QueryContext(ctx, "SELECT DATE_FORMAT(day, '%Y-%m-%d'), reason, SUM(count) FROM blocked_days WHERE "+where+" GROUP BY day, reason", args...)
+	rows, err := s.db.QueryContext(ctx, "SELECT CAST(day AS CHAR(10)), reason, SUM(count) FROM blocked_days WHERE "+where+" GROUP BY day, reason", args...)
 	if err != nil {
 		return nil, err
 	}

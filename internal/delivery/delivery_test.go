@@ -565,8 +565,9 @@ func TestTryAgain(t *testing.T) {
 		}
 	}
 	f.eventually("the first attempt", attempts(1))
-	var wait float64
-	if err := f.db.QueryRow("SELECT TIMESTAMPDIFF(SECOND, o.created_at, d.next_attempt_at) FROM deliveries d JOIN outgoing o ON o.id = d.outgoing_id").Scan(&wait); err != nil || wait < 100 || wait > 140 {
+	var created, next time.Time
+	err := f.db.QueryRow("SELECT o.created_at, d.next_attempt_at FROM deliveries d JOIN outgoing o ON o.id = d.outgoing_id").Scan(&created, &next)
+	if wait := next.Sub(created).Seconds(); err != nil || wait < 100 || wait > 140 {
 		t.Errorf("again after %v seconds, %v", wait, err)
 	}
 	f.hurry()
@@ -824,7 +825,7 @@ func TestCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Sent long ago, so it is on the disk.
-	if _, err := f.db.Exec("UPDATE outgoing SET created_at = created_at - INTERVAL 1 DAY"); err != nil {
+	if _, err := f.db.Exec("UPDATE outgoing SET created_at = ?", time.Now().Add(-24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := f.MovePendingBlobs(t.Context(), 1<<62); err != nil || n != 1 {

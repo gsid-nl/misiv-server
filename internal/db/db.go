@@ -18,17 +18,13 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-// Open connects to the database at a mysql:// URL. Times are UTC on both sides.
+// Open connects to the database at a mysql:// (MariaDB or MySQL) or postgres:// URL. Times are
+// UTC on both sides.
 func Open(ctx context.Context, databaseURL string, maxConnections int) (*sql.DB, error) {
-	cfg, err := ParseURL(databaseURL)
+	database, err := open(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	connector, err := mysql.NewConnector(cfg)
-	if err != nil {
-		return nil, err
-	}
-	database := sql.OpenDB(readCommitted{connector})
 	database.SetMaxOpenConns(maxConnections)
 	database.SetMaxIdleConns(maxConnections / 2)
 	database.SetConnMaxLifetime(5 * time.Minute)
@@ -39,6 +35,33 @@ func Open(ctx context.Context, databaseURL string, maxConnections int) (*sql.DB,
 		return nil, fmt.Errorf("database: %w", err)
 	}
 	return database, nil
+}
+
+// open makes the pool of connections for a mysql:// or a postgres:// URL.
+func open(databaseURL string) (*sql.DB, error) {
+	if strings.HasPrefix(databaseURL, "postgres://") || strings.HasPrefix(databaseURL, "postgresql://") {
+		return openPostgres(databaseURL)
+	}
+	cfg, err := ParseURL(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(readCommitted{connector}), nil
+}
+
+// DialectOf tells which kind of database a pool that Open made is for.
+func DialectOf(database *sql.DB) Dialect {
+	if database == nil {
+		return Dialect{Name: "mysql"}
+	}
+	if _, ok := database.Driver().(pgDriver); ok {
+		return Dialect{Name: "postgres"}
+	}
+	return Dialect{Name: "mysql"}
 }
 
 // readCommitted sets the isolation level of every connection. The store locks the row of an
@@ -107,19 +130,21 @@ func ParseURL(databaseURL string) (*mysql.Config, error) {
 }
 
 // IsDuplicate tells whether err is a violation of a unique key.
-func IsDuplicate(err error) bool { return isError(err, 1062) }
+func IsDuplicate(err error) bool { return isError(err, 1062) || pgCode(err) == "23505" }
 
 // IsConflict tells whether err means that the database broke off the transaction because of
 // another one, and that it can be run again: a deadlock, or a row that changed meanwhile.
-func IsConflict(err error) bool { return isError(err, 1213) || isError(err, 1020) }
+func IsConflict(err error) bool {
+	return isError(err, 1213) || isError(err, 1020) || pgCode(err) == "40001" || pgCode(err) == "40P01"
+}
 
 // IsReferenced tells whether err means that a row was not deleted because another table
 // refers to it.
-func IsReferenced(err error) bool { return isError(err, 1451) }
+func IsReferenced(err error) bool { return isError(err, 1451) || pgCode(err) == "23503" }
 
 // IsMissingParent tells whether a statement failed because the row a foreign key points to is
 // not there.
-func IsMissingParent(err error) bool { return isError(err, 1452) }
+func IsMissingParent(err error) bool { return isError(err, 1452) || pgCode(err) == "23503" }
 
 func isError(err error, number uint16) bool {
 	var e *mysql.MySQLError

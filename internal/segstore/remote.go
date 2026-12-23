@@ -149,7 +149,7 @@ func (s *Store) evict(ctx context.Context) error {
 // between copying and noting that leaves one.
 func (s *Store) forget(ctx context.Context, tx *sql.Tx, id uint64) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO segment_removals (segment_id, account_id, removed_at)
-		SELECT id, account_id, ? FROM segments WHERE id = ? AND (remote_at IS NOT NULL OR ?)`, s.now(), id, s.remote != nil)
+		SELECT id, account_id, ? FROM segments WHERE id = ? AND (remote_at IS NOT NULL OR ? = 1)`, s.now(), id, s.remote != nil)
 	return err
 }
 

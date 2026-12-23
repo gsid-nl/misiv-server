@@ -95,7 +95,7 @@ func (s *Store) AddPushSubscription(ctx context.Context, p PushSubscription, pas
 			return ErrTooManyPushSubscriptions
 		}
 		// It hears of everything from now on, also what changes before it gave its code back.
-		id, err = insert(ctx, tx, `INSERT INTO push_subscriptions (account_id, device_client_id, url, public_key, secret, types, code, told_modseq, next_at, expires_at, created_at)
+		id, err = s.insert(ctx, tx, `INSERT INTO push_subscriptions (account_id, device_client_id, url, public_key, secret, types, code, told_modseq, next_at, expires_at, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.Account, p.DeviceClientID, p.URL, p.Keys.Public, p.Keys.Secret, formatTypes(p.Types), p.Code, modseq, now, p.ExpiresAt, now)
 		return err
 	})
@@ -116,7 +116,7 @@ func (s *Store) PushSubscriptions(ctx context.Context, account uint64) ([]PushSu
 func (s *Store) UpdatePushSubscription(ctx context.Context, p PushSubscription) error {
 	// Who just gave the code back hears at once what changed meanwhile: the first assignment sees
 	// is_verified as it was.
-	result, err := s.exec(ctx, "UPDATE push_subscriptions SET next_at = IF(is_verified, next_at, ?), is_verified = is_verified OR ?, types = ?, expires_at = ? WHERE id = ? AND account_id = ?",
+	result, err := s.exec(ctx, "UPDATE push_subscriptions SET next_at = CASE WHEN is_verified = 1 THEN next_at ELSE ? END, is_verified = CASE WHEN ? = 1 THEN 1 ELSE is_verified END, types = ?, expires_at = ? WHERE id = ? AND account_id = ?",
 		s.now(), p.Verified, formatTypes(p.Types), p.ExpiresAt, p.ID, p.Account)
 	if err != nil {
 		return err
@@ -147,7 +147,7 @@ func (s *Store) DestroyPushSubscription(ctx context.Context, account, id uint64)
 func (s *Store) TakePushSubscriptions(ctx context.Context, limit int, lease time.Duration) ([]PushSubscription, error) {
 	now := s.now()
 	rows, err := s.db.QueryContext(ctx, `SELECT p.id FROM push_subscriptions p JOIN accounts a ON a.id = p.account_id
-		WHERE p.next_at <= ? AND p.expires_at > ? AND IF(p.is_verified, a.modseq > p.told_modseq, NOT p.is_code_sent) ORDER BY p.next_at LIMIT ?`, now, now, limit)
+		WHERE p.next_at <= ? AND p.expires_at > ? AND CASE WHEN p.is_verified = 1 THEN a.modseq > p.told_modseq ELSE p.is_code_sent = 0 END ORDER BY p.next_at LIMIT ?`, now, now, limit)
 	if err != nil {
 		return nil, err
 	}

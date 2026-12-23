@@ -106,7 +106,7 @@ func parseFilter(raw json.RawMessage, depth int, left *int) (store.Filter, error
 	if e.InMailbox != nil {
 		id, ok := parseID(mailboxPrefix, *e.InMailbox)
 		if !ok {
-			id = math.MaxUint64 // no message is in it
+			id = math.MaxInt64 // no message is in it
 		}
 		c.Mailbox = id
 	}

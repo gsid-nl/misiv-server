@@ -86,7 +86,7 @@ func (s *Store) WaitingMessages(ctx context.Context, f WaitingFilter, after uint
 	}
 	where, args := f.deliveries()
 	rows, err := s.db.QueryContext(ctx, `SELECT o.id, COALESCE((SELECT CONCAT(a.local_part, '@', n.name) FROM addresses a JOIN domains n ON n.id = a.domain_id
-				WHERE a.account_id = o.account_id AND a.is_primary LIMIT 1), ''),
+				WHERE a.account_id = o.account_id AND a.is_primary = 1 LIMIT 1), ''),
 			o.sender, o.forwarded_for, o.size, o.created_at, o.send_at, d.domain, d.attempts, d.next_attempt_at, r.id, r.address, r.notify, r.original, r.reply, r.server
 		FROM outgoing o JOIN deliveries d ON d.outgoing_id = o.id JOIN recipients r ON r.delivery_id = d.id
 		WHERE o.id IN (`+marks(len(ids), "?")+") AND r.state = 0 AND "+where+" ORDER BY o.id, d.id, r.id", append(values(ids), args...)...)
@@ -137,7 +137,7 @@ func (s *Store) WaitingTotals(ctx context.Context, limit int) (messages int, acc
 	}{
 		{`SELECT CONCAT(a.local_part, '@', n.name), w.messages, w.oldest
 			FROM (SELECT account_id, COUNT(*) AS messages, MIN(created_at) AS oldest FROM outgoing WHERE finished_at IS NULL AND account_id IS NOT NULL GROUP BY account_id) w
-			JOIN addresses a ON a.account_id = w.account_id AND a.is_primary JOIN domains n ON n.id = a.domain_id ORDER BY 2 DESC, 1 LIMIT ?`, &accounts},
+			JOIN addresses a ON a.account_id = w.account_id AND a.is_primary = 1 JOIN domains n ON n.id = a.domain_id ORDER BY 2 DESC, 1 LIMIT ?`, &accounts},
 		{`SELECT d.domain, COUNT(*), MIN(o.created_at) FROM outgoing o JOIN deliveries d ON d.outgoing_id = o.id
 			WHERE o.finished_at IS NULL AND d.next_attempt_at IS NOT NULL GROUP BY d.domain ORDER BY 2 DESC, 1 LIMIT ?`, &domains},
 	} {
@@ -226,8 +226,8 @@ func (s *Store) removeWaiting(ctx context.Context, f WaitingFilter, ids []uint64
 			query string
 			args  []any
 		}{
-			{"UPDATE recipients r JOIN deliveries d ON d.id = r.delivery_id SET r.state = ?, r.reply = ?, r.server = '' WHERE r.state = 0 AND " + where, append([]any{Failed, removedReply}, args...)},
-			{"UPDATE deliveries d SET d.next_attempt_at = NULL, d.check_at = NULL WHERE " + where, args},
+			{s.dialect.UpdateJoin("recipients r", "deliveries d", "d.id = r.delivery_id", "r.state = ?, r.reply = ?, r.server = ''", "r.state = 0 AND "+where), append([]any{Failed, removedReply}, args...)},
+			{"UPDATE deliveries d SET next_attempt_at = NULL, check_at = NULL WHERE " + where, args},
 		} {
 			if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
 				return err
@@ -236,7 +236,7 @@ func (s *Store) removeWaiting(ctx context.Context, f WaitingFilter, ids []uint64
 		if err := s.finishOutgoing(ctx, tx, ids, hashes); err != nil {
 			return err
 		}
-		changed, err = submissionsChanged(ctx, tx, ids)
+		changed, err = s.submissionsChanged(ctx, tx, ids)
 		return err
 	})
 	if err != nil {

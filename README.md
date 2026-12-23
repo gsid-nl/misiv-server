@@ -23,7 +23,7 @@ administrator or a control panel needs to do.
 
 - **Protocols:** SMTP (incoming and outgoing), IMAP for every mail client, and JMAP first, for
   web and mobile clients. No POP3.
-- **Mailboxes** (folders, UIDs, flags, accounts and domains) in MariaDB or MySQL.
+- **Mailboxes** (folders, UIDs, flags, accounts and domains) in MariaDB, MySQL or PostgreSQL.
 - **Messages** on local disk, in S3 (MinIO, Garage, Ceph, AWS), or in WarrenFS, GSID's
   replicated file store (to be published). They are moving to segments per account, for fast
   backups per account and domain: see [docs/mailstore.md](docs/mailstore.md).
@@ -55,8 +55,8 @@ aliases, mail and Sieve scripts: see [docs/migrate.md](docs/migrate.md).
 
 ## Development
 
-Misiv server needs Go 1.26 and MariaDB (10.11 or newer) or MySQL (8.4). To run the tests, with
-a database in Docker (see [CONTRIBUTING.md](CONTRIBUTING.md)):
+Misiv server needs Go 1.26 and MariaDB (10.11 or newer), MySQL (8.4) or PostgreSQL (17). To run
+the tests, with a database in Docker (see [CONTRIBUTING.md](CONTRIBUTING.md)):
 
 ```sh
 scripts/check.sh

@@ -32,8 +32,8 @@ const DefaultFile = "/etc/misiv-server/misiv-server.conf"
 
 // Config is the configuration of one server.
 type Config struct {
-	// DatabaseURL is the MariaDB or MySQL database:
-	// mysql://user:password@host:3306/name, or with ?socket=/run/mysqld/mysqld.sock.
+	// DatabaseURL is the MariaDB or MySQL database: mysql://user:password@host:3306/name, or
+	// with ?socket=/run/mysqld/mysqld.sock. Or PostgreSQL: postgres://user:password@host/name.
 	DatabaseURL string
 	// DatabaseMaxConnections bounds the connection pool.
 	DatabaseMaxConnections int

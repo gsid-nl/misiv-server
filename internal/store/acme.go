@@ -14,7 +14,7 @@ func (s *Store) ACMEFile(ctx context.Context, name string) ([]byte, error) {
 
 // PutACMEFile keeps something for ACMEFile, in the place of what had that name.
 func (s *Store) PutACMEFile(ctx context.Context, name string, content []byte) error {
-	_, err := s.exec(ctx, "REPLACE INTO acme_files (name, content, changed_at) VALUES (?, ?, ?)", name, content, s.now())
+	_, err := s.exec(ctx, "INSERT INTO acme_files (name, content, changed_at) VALUES (?, ?, ?)"+s.dialect.OnDuplicate("name", "content = VALUES(content), changed_at = VALUES(changed_at)"), name, content, s.now())
 	return err
 }
 

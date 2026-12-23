@@ -57,27 +57,28 @@ func values[T any](list []T) []any {
 // select, and its arguments. NULL is a new thread. When there are more it is the newest.
 func threadExpression(account uint64, refs [][]byte) (string, []any) {
 	if len(refs) == 0 {
-		return "NULL", nil
+		// NULL, but with a type, which PostgreSQL needs to know what a value next to it is.
+		return "(SELECT MAX(thread_id) FROM thread_refs WHERE FALSE)", nil
 	}
 	return "(SELECT MAX(r.thread_id) FROM thread_refs r WHERE r.account_id = ? AND r.ref IN (" + marks(len(refs), "?") + "))",
 		append([]any{account}, values(refs)...)
 }
 
-func addThreadRefs(ctx context.Context, tx *sql.Tx, account, thread uint64, refs [][]byte) error {
+func (s *Store) addThreadRefs(ctx context.Context, tx *sql.Tx, account, thread uint64, refs [][]byte) error {
 	var args []any
 	for _, ref := range refs {
 		args = append(args, account, ref, thread)
 	}
-	return insertThreadRefs(ctx, tx, args)
+	return s.insertThreadRefs(ctx, tx, args)
 }
 
 // insertThreadRefs takes an account, a reference and a thread for each row.
-func insertThreadRefs(ctx context.Context, tx *sql.Tx, args []any) error {
+func (s *Store) insertThreadRefs(ctx context.Context, tx *sql.Tx, args []any) error {
 	if len(args) == 0 {
 		return nil
 	}
 	_, err := tx.ExecContext(ctx, "INSERT INTO thread_refs (account_id, ref, thread_id) VALUES "+marks(len(args)/3, "(?, ?, ?)")+
-		" ON DUPLICATE KEY UPDATE thread_id = VALUES(thread_id)", args...)
+		s.dialect.OnDuplicate("account_id, ref, thread_id", "thread_id = VALUES(thread_id)"), args...)
 	return err
 }
 

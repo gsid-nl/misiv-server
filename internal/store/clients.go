@@ -75,7 +75,7 @@ func (s *Store) AddClients(ctx context.Context, day time.Time, list []ClientLogi
 			args = append(args, date, l.Account, l.Protocol, l.Program, l.Version, l.OS, l.OSVersion, l.Security, l.TLSVersion, l.IPVersion, l.Logins)
 		}
 		if _, err := s.exec(ctx, "INSERT INTO client_days (day, account_id, protocol, program, version, os, os_version, security, tls_version, ip_version, logins) VALUES "+
-			marks(len(part), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")+" ON DUPLICATE KEY UPDATE logins = logins + VALUES(logins)", args...); err != nil {
+			marks(len(part), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")+s.dialect.OnDuplicate("day, account_id, protocol, program, version, os, os_version, security, tls_version, ip_version", "logins = client_days.logins + VALUES(logins)"), args...); err != nil {
 			return err
 		}
 	}
@@ -102,7 +102,7 @@ func (s *Store) ClientCounts(ctx context.Context, domain string, from, to time.T
 		if !slices.Contains(ClientColumns, name) {
 			return nil, fmt.Errorf("clients cannot be counted by %q", name)
 		}
-		columns[i] = "CAST(c." + name + " AS CHAR)"
+		columns[i] = "CONCAT(c." + name + ", '')"
 	}
 	query := "SELECT " + strings.Join(append(slices.Clone(columns), "COUNT(DISTINCT c.account_id)", "COALESCE(SUM(c.logins), 0)"), ", ") + " FROM client_days c"
 	args := []any{}
@@ -147,7 +147,7 @@ type AccountClient struct {
 // the one used last first.
 func (s *Store) AccountClients(ctx context.Context, account uint64, from, to time.Time) ([]AccountClient, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT protocol, program, version, os, os_version, security, tls_version, ip_version,
-			DATE_FORMAT(MIN(day), '%Y-%m-%d'), DATE_FORMAT(MAX(day), '%Y-%m-%d'), SUM(logins)
+			CAST(MIN(day) AS CHAR(10)), CAST(MAX(day) AS CHAR(10)), SUM(logins)
 		FROM client_days WHERE account_id = ? AND day BETWEEN ? AND ?
 		GROUP BY protocol, program, version, os, os_version, security, tls_version, ip_version
 		ORDER BY MAX(day) DESC, SUM(logins) DESC, protocol, program, version`,

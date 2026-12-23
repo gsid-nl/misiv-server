@@ -144,7 +144,7 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 		}
 		for i, m := range list {
 			size := m.ref.Size
-			modseq, err := next(ctx, tx, `UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ?
+			modseq, err := s.next(ctx, tx, `UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ?
 				WHERE id = ? AND (quota_bytes IS NULL OR used_bytes + ? <= quota_bytes)`, size, account, size)
 			if errors.Is(err, ErrNotFound) {
 				var one int
@@ -166,7 +166,7 @@ func (s *Store) AddMessages(ctx context.Context, account uint64, messages []NewM
 					return err
 				}
 			}
-			id, uid, err := insertMessage(ctx, tx, account, modseq, thread, m.incoming, messages[i].ReceivedAt, messages[i].Flags, m.keywords, m.mailboxes)
+			id, uid, err := s.insertMessage(ctx, tx, account, modseq, thread, m.incoming, messages[i].ReceivedAt, messages[i].Flags, m.keywords, m.mailboxes)
 			if err != nil {
 				return err
 			}
@@ -237,7 +237,7 @@ func (s *Store) readBlob(ctx context.Context, ref blob.Ref) (*incoming, error) {
 
 // insertMessage adds the rows of a message that was checked and counted. uid is the one in
 // the last of its mailboxes.
-func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint64, m *incoming, receivedAt time.Time,
+func (s *Store) insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint64, m *incoming, receivedAt time.Time,
 	flags Flags, keywords string, mailboxes []uint64) (id uint64, uid uint32, err error) {
 	receivedAt = receivedAt.UTC().Truncate(time.Millisecond)
 	var before threads
@@ -246,7 +246,7 @@ func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint
 			return 0, 0, err
 		}
 	}
-	id, err = insert(ctx, tx, "INSERT INTO messages (account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id, "+
+	id, err = s.insert(ctx, tx, "INSERT INTO messages (account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id, "+
 		strings.Join(textColumns, ", ")+") VALUES ("+marks(9+len(textColumns), "?")+")",
 		append([]any{account, m.ref.ID[:], m.ref.Size, receivedAt, flags, keywords, modseq, modseq, thread}, m.texts...)...)
 	if err != nil {
@@ -263,12 +263,12 @@ func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint
 	for _, mailbox := range mailboxes {
 		c := changes[mailbox]
 		delete(changes, mailbox)
-		given, err := next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + 1, "+countsUpdate+" WHERE id = ? AND account_id = ?",
+		given, err := s.next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext + 1), "+countsUpdate+" WHERE id = ? AND account_id = ?",
 			append(c.values(modseq), mailbox, account)...)
 		if err != nil {
 			return 0, 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
 		}
-		uid = uint32(given)
+		uid = uint32(given - 1)
 		if _, err := tx.ExecContext(ctx, insertMailboxMessage+"(?, ?, ?, ?, ?, ?, ?, ?)", mailbox, uid, id, modseq, thread, receivedAt, flags, keywords); err != nil {
 			return 0, 0, err
 		}
@@ -277,7 +277,7 @@ func insertMessage(ctx context.Context, tx *sql.Tx, account, modseq, thread uint
 	if err := changes.apply(ctx, tx, modseq); err != nil {
 		return 0, 0, err
 	}
-	return id, uid, addThreadRefs(ctx, tx, account, thread, m.refs)
+	return id, uid, s.addThreadRefs(ctx, tx, account, thread, m.refs)
 }
 
 // Arrival is what Deliver did.
@@ -386,19 +386,19 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 			plain = slices.DeleteFunc(slices.Clone(accounts), func(account uint64) bool { _, placed := to.Places[account]; return placed })
 			for _, account := range accounts {
 				if p, placed := to.Places[account]; placed && !p.Discard {
-					if err := placeFor(ctx, tx, account, p, message, receivedAt, roleOf(account)); err != nil {
+					if err := s.placeFor(ctx, tx, account, p, message, receivedAt, roleOf(account)); err != nil {
 						return err
 					}
 				}
 			}
 		}
 		if len(plain) > 1 {
-			if err := insertForAll(ctx, tx, plain, roleOf, message, receivedAt); err != nil {
+			if err := s.insertForAll(ctx, tx, plain, roleOf, message, receivedAt); err != nil {
 				return err
 			}
 		} else if len(plain) == 1 {
 			account := plain[0]
-			modseq, err := next(ctx, tx,
+			modseq, err := s.next(ctx, tx,
 				"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ? AND removed_at IS NULL", message.ref.Size, account)
 			if err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
@@ -410,7 +410,7 @@ func (s *Store) deliver(ctx context.Context, to Route, role string, content *blo
 				ORDER BY role = ? DESC LIMIT 1`, append(args, modseq, account, role, role)...).Scan(&mailbox, &thread); err != nil {
 				return fmt.Errorf("account %d: mailbox %s: %w", account, role, notFound(err))
 			}
-			if _, _, err := insertMessage(ctx, tx, account, modseq, thread, message, receivedAt, 0, "", []uint64{mailbox}); err != nil {
+			if _, _, err := s.insertMessage(ctx, tx, account, modseq, thread, message, receivedAt, 0, "", []uint64{mailbox}); err != nil {
 				return fmt.Errorf("account %d: %w", account, err)
 			}
 		}

@@ -5,6 +5,7 @@ package db_test
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"strings"
 	"testing"
@@ -40,6 +41,7 @@ func TestParseURL(t *testing.T) {
 // DDL commits by itself, so a server that stops during a migration leaves half of it.
 func TestMigrateAfterHalf(t *testing.T) {
 	database := testdb.New(t)
+	mysqlHistory(t, database)
 	for _, statement := range []string{
 		"DELETE FROM schema_migrations WHERE version >= 3", "DROP TABLE uploads", "ALTER TABLE destroyed DROP COLUMN thread_id",
 	} {
@@ -63,7 +65,7 @@ func TestMigrateAgain(t *testing.T) {
 	if err := db.Migrate(ctx, database, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.Exec("INSERT INTO schema_migrations (version, name, applied_at) VALUES (9999, 'newer', NOW(3))"); err != nil {
+	if _, err := database.Exec("INSERT INTO schema_migrations (version, name, applied_at) VALUES (9999, 'newer', CURRENT_TIMESTAMP)"); err != nil {
 		t.Fatal(err)
 	}
 	err := db.Migrate(ctx, database, slog.New(slog.DiscardHandler))
@@ -75,12 +77,13 @@ func TestMigrateAgain(t *testing.T) {
 // An account of before version 6 gets an identity for each address, the primary one first.
 func TestMigrateIdentities(t *testing.T) {
 	database := testdb.New(t)
+	mysqlHistory(t, database)
 	for _, statement := range []string{
 		"DELETE FROM schema_migrations WHERE version >= 6", "DROP TABLE submissions", "DROP TABLE identities",
-		"INSERT INTO domains (name, created_at) VALUES ('example.com', NOW(3))",
-		"INSERT INTO accounts (name, password_hash, created_at) VALUES ('Ada', '', NOW(3)), ('', '', NOW(3))",
+		"INSERT INTO domains (name, created_at) VALUES ('example.com', CURRENT_TIMESTAMP(3))",
+		"INSERT INTO accounts (name, password_hash, created_at) VALUES ('Ada', '', CURRENT_TIMESTAMP(3)), ('', '', CURRENT_TIMESTAMP(3))",
 		`INSERT INTO addresses (domain_id, local_part, account_id, is_primary, created_at)
-			SELECT d.id, x.local_part, (SELECT MIN(id) + x.account FROM accounts), x.is_primary, NOW(3) FROM domains d
+			SELECT d.id, x.local_part, (SELECT MIN(id) + x.account FROM accounts), x.is_primary, CURRENT_TIMESTAMP(3) FROM domains d
 			JOIN (SELECT 'info' AS local_part, 0 AS account, 0 AS is_primary UNION ALL SELECT 'ada', 0, 1 UNION ALL SELECT 'bob', 1, 1) x`,
 	} {
 		if _, err := database.Exec(statement); err != nil {
@@ -96,5 +99,13 @@ func TestMigrateIdentities(t *testing.T) {
 	}
 	if want := "Ada<ada@example.com>,Ada<info@example.com>,<bob@example.com>"; got != want {
 		t.Errorf("got %s", got)
+	}
+}
+
+// mysqlHistory skips a test of the migrations of MariaDB: PostgreSQL starts at the schema of
+// version 40, in one migration.
+func mysqlHistory(t *testing.T, database *sql.DB) {
+	if db.DialectOf(database).Name != "mysql" {
+		t.Skip("PostgreSQL has no migrations before version 40")
 	}
 }

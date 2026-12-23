@@ -126,7 +126,7 @@ func TestWaiting(t *testing.T) {
 		t.Errorf("%d removed again, %v", n, err)
 	}
 	var states string
-	if err := f.db.QueryRow("SELECT GROUP_CONCAT(state, ' ', LEFT(reply, 9) ORDER BY id SEPARATOR ', ') FROM recipients").Scan(&states); err != nil ||
+	if err := f.db.QueryRow("SELECT " + f.dialect.GroupConcat("CONCAT(state, ' ', LEFT(reply, 9))", "id", ", ", false) + " FROM recipients").Scan(&states); err != nil ||
 		states != "2 550 5.7.1, 1 250 ok, 2 550 5.7.1, 2 550 5.7.1, 0 , 1 250 ok, 2 550 5.7.1" {
 		t.Errorf("the recipients: %s, %v", states, err)
 	}

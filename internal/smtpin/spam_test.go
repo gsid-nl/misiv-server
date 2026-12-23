@@ -161,7 +161,7 @@ func TestKnownSender(t *testing.T) {
 		if word == 0 {
 			ham = 100
 		}
-		if _, err := f.db.Exec("INSERT INTO spam_words (account_id, word, spam, ham, learned_on) VALUES (?, ?, 100, ?, NOW())", f.ada, word, ham); err != nil {
+		if _, err := f.db.Exec("INSERT INTO spam_words (account_id, word, spam, ham, learned_on) VALUES (?, ?, 100, ?, CURRENT_DATE)", f.ada, word, ham); err != nil {
 			t.Fatal(err)
 		}
 	}

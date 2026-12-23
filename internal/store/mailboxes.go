@@ -113,7 +113,7 @@ func (s *Store) addMailbox(ctx context.Context, tx *sql.Tx, account, modseq uint
 	}
 	// The time, so a mailbox that is made again under the same name never gets the
 	// UIDVALIDITY it had; one higher when two are made within a second.
-	uidvalidity, err := next(ctx, tx,
+	uidvalidity, err := s.next(ctx, tx,
 		"UPDATE accounts SET last_uidvalidity = LAST_INSERT_ID(GREATEST(last_uidvalidity + 1, ?)) WHERE id = ?",
 		max(s.now().Unix(), int64(m.uidvalidity)), account)
 	if err != nil {
@@ -122,7 +122,7 @@ func (s *Store) addMailbox(ctx context.Context, tx *sql.Tx, account, modseq uint
 	if m.uidvalidity != 0 {
 		uidvalidity = uint64(m.uidvalidity)
 	}
-	id, err := insert(ctx, tx,
+	id, err := s.insert(ctx, tx,
 		`INSERT INTO mailboxes (account_id, parent_id, name, role, uidvalidity, created_modseq, modseq, counts_modseq, sort_order, is_subscribed)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		account, m.Parent, name, sql.NullString{String: m.Role, Valid: m.Role != ""}, uidvalidity, modseq, modseq, modseq, m.SortOrder, !m.NotSubscribed)

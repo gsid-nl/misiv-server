@@ -40,7 +40,7 @@ func (s *Store) AddTLSResults(ctx context.Context, list []TLSResult) error {
 			args = append(args, r.Day.Format(time.DateOnly), r.Domain, hash[:], r.Detail, r.Sessions, r.SendAt.UTC())
 		}
 		if _, err := s.exec(ctx, "INSERT INTO tls_results (day, domain, detail_hash, detail, sessions, send_at) VALUES "+marks(len(part), "(?, ?, ?, ?, ?, ?)")+
-			" ON DUPLICATE KEY UPDATE sessions = sessions + VALUES(sessions)", args...); err != nil {
+			s.dialect.OnDuplicate("day, domain, detail_hash", "sessions = tls_results.sessions + VALUES(sessions)"), args...); err != nil {
 			return err
 		}
 	}
@@ -55,7 +55,7 @@ func (s *Store) TakeTLSResults(ctx context.Context) (list []TLSResult, err error
 		list = nil
 		var day, domain string
 		now := s.now()
-		if err := tx.QueryRowContext(ctx, "SELECT DATE_FORMAT(day, '%Y-%m-%d'), domain FROM tls_results WHERE send_at <= ? ORDER BY send_at LIMIT 1 FOR UPDATE", now).Scan(&day, &domain); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT CAST(day AS CHAR(10)), domain FROM tls_results WHERE send_at <= ? ORDER BY send_at LIMIT 1 FOR UPDATE", now).Scan(&day, &domain); err != nil {
 			return notFound(err)
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE tls_results SET send_at = ? WHERE day = ? AND domain = ?", now.Add(tlsReportAgain), day, domain); err != nil {

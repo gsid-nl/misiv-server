@@ -31,7 +31,7 @@ type place struct {
 
 // insertForAll adds a message to accounts, which are in order, each time to the mailbox with the
 // role that roleOf gives.
-func insertForAll(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf func(account uint64) string, m *incoming, receivedAt time.Time) error {
+func (s *Store) insertForAll(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf func(account uint64) string, m *incoming, receivedAt time.Time) error {
 	texts := 200
 	for _, text := range m.texts {
 		if text, ok := text.(string); ok {
@@ -40,7 +40,7 @@ func insertForAll(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf fun
 	}
 	count := max(1, min(togetherMax, togetherRefs/max(1, len(m.refs)), togetherBytes/texts))
 	for part := range slices.Chunk(accounts, count) {
-		places, err := placesOf(ctx, tx, part, roleOf, m)
+		places, err := s.placesOf(ctx, tx, part, roleOf, m)
 		if err != nil {
 			return err
 		}
@@ -48,12 +48,12 @@ func insertForAll(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf fun
 		for _, p := range places {
 			if p.thread == p.modseq {
 				first = append(first, p)
-			} else if _, _, err := insertMessage(ctx, tx, p.account, p.modseq, p.thread, m, receivedAt, 0, "", []uint64{p.mailbox}); err != nil {
+			} else if _, _, err := s.insertMessage(ctx, tx, p.account, p.modseq, p.thread, m, receivedAt, 0, "", []uint64{p.mailbox}); err != nil {
 				return fmt.Errorf("account %d: %w", p.account, err)
 			}
 		}
 		if len(first) > 0 {
-			if err := insertFirst(ctx, tx, first, m, receivedAt); err != nil {
+			if err := s.insertFirst(ctx, tx, first, m, receivedAt); err != nil {
 				return err
 			}
 		}
@@ -62,10 +62,20 @@ func insertForAll(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf fun
 }
 
 // placesOf locks accounts, counts the message for them, and gives where it goes.
-func placesOf(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf func(account uint64) string, m *incoming) ([]place, error) {
+func (s *Store) placesOf(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf func(account uint64) string, m *incoming) ([]place, error) {
 	in, ids := "("+marks(len(accounts), "?")+")", values(accounts)
-	// In the order of the index, so two deliveries never wait for each other.
-	result, err := tx.ExecContext(ctx, "UPDATE accounts FORCE INDEX (PRIMARY) SET modseq = modseq + 1, used_bytes = used_bytes + ? WHERE id IN "+in+" AND removed_at IS NULL",
+	// In the order of the index, so two deliveries never wait for each other. PostgreSQL takes
+	// the rows of an UPDATE in any order, so there they are locked first.
+	if s.dialect.Postgres() {
+		rows, err := tx.QueryContext(ctx, "SELECT id FROM accounts WHERE id IN "+in+" ORDER BY id FOR UPDATE", ids...)
+		if err != nil {
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE accounts"+s.dialect.ForceIndex("PRIMARY")+" SET modseq = modseq + 1, used_bytes = used_bytes + ? WHERE id IN "+in+" AND removed_at IS NULL",
 		append([]any{m.ref.Size}, ids...)...)
 	if err != nil {
 		return nil, err
@@ -126,7 +136,7 @@ func placesOf(ctx context.Context, tx *sql.Tx, accounts []uint64, roleOf func(ac
 
 // insertFirst does what insertMessage does, for a message that is the first of its thread in all of
 // these accounts. Then the counts of every mailbox change in the same way.
-func insertFirst(ctx context.Context, tx *sql.Tx, places []place, m *incoming, receivedAt time.Time) error {
+func (s *Store) insertFirst(ctx context.Context, tx *sql.Tx, places []place, m *incoming, receivedAt time.Time) error {
 	receivedAt = receivedAt.UTC().Truncate(time.Millisecond)
 	accounts, mailboxes := make([]any, len(places)), make([]any, len(places))
 	at, in := make(map[uint64]*place, len(places)), make(map[uint64]*place, len(places))
@@ -137,7 +147,7 @@ func insertFirst(ctx context.Context, tx *sql.Tx, places []place, m *incoming, r
 		args = append(append(args, p.account, m.ref.ID[:], m.ref.Size, receivedAt, 0, "", p.modseq, p.modseq, p.thread), m.texts...)
 	}
 	list := "(" + marks(len(places), "?") + ")"
-	first, err := insert(ctx, tx, "INSERT INTO messages (account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id, "+
+	first, err := s.insert(ctx, tx, "INSERT INTO messages (account_id, blob_hash, size, received_at, flags, keywords, created_modseq, modseq, thread_id, "+
 		strings.Join(textColumns, ", ")+") VALUES "+marks(len(places), "("+marks(9+len(textColumns), "?")+")"), args...)
 	if err != nil {
 		return err
@@ -164,7 +174,7 @@ func insertFirst(ctx context.Context, tx *sql.Tx, places []place, m *incoming, r
 	after.add(0, 0, true)
 	changes.addThreads(before, after)
 	sums := changes[0].values(0)
-	if _, err := tx.ExecContext(ctx, "UPDATE mailboxes FORCE INDEX (PRIMARY) SET uidnext = uidnext + 1, "+countsSums+"(SELECT a.modseq FROM accounts a WHERE a.id = account_id) WHERE id IN "+list,
+	if _, err := tx.ExecContext(ctx, "UPDATE mailboxes"+s.dialect.ForceIndex("PRIMARY")+" SET uidnext = uidnext + 1, "+countsSums+"(SELECT a.modseq FROM accounts a WHERE a.id = account_id) WHERE id IN "+list,
 		append(sums[:len(sums)-1], mailboxes...)...); err != nil {
 		return err
 	}
@@ -196,5 +206,5 @@ func insertFirst(ctx context.Context, tx *sql.Tx, places []place, m *incoming, r
 	if _, err := tx.ExecContext(ctx, insertMailboxMessage+marks(len(places), "(?, ?, ?, ?, ?, ?, ?, ?)"), entries...); err != nil {
 		return err
 	}
-	return insertThreadRefs(ctx, tx, refs)
+	return s.insertThreadRefs(ctx, tx, refs)
 }

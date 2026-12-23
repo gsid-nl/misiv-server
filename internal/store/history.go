@@ -105,7 +105,7 @@ var changeQueries = map[Kind]string{
 	// A thread changes when a message is added to it or goes from it. Its ID is the MODSEQ it
 	// was made with.
 	KindThread: `SELECT c.thread_id AS id, MAX(c.changed) AS changed,
-			IF(EXISTS (SELECT 1 FROM messages m WHERE m.account_id = c.account_id AND m.thread_id = c.thread_id), c.thread_id, 0) AS created, 0 AS own
+			CASE WHEN EXISTS (SELECT 1 FROM messages m WHERE m.account_id = c.account_id AND m.thread_id = c.thread_id) THEN c.thread_id ELSE 0 END AS created, 0 AS own
 		FROM (SELECT account_id, thread_id, created_modseq AS changed FROM messages WHERE account_id = ? AND modseq > ?
 			UNION ALL SELECT account_id, thread_id, modseq FROM destroyed WHERE account_id = ? AND modseq > ? AND kind = 'message') c
 		GROUP BY c.account_id, c.thread_id`,
@@ -250,7 +250,7 @@ func (s *Store) login(ctx context.Context, local, domain string) (Credentials, e
 func (s *Store) loginAs(ctx context.Context, local, domain string) (Credentials, error) {
 	var c Credentials
 	var hash sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT c.id, IF(c.is_suspended OR c.directory_gone_at IS NOT NULL, NULL, c.password_hash), c.no_sending, c.no_reading
+	err := s.db.QueryRowContext(ctx, `SELECT c.id, CASE WHEN c.is_suspended = 1 OR c.directory_gone_at IS NOT NULL THEN NULL ELSE c.password_hash END, c.no_sending, c.no_reading
 		FROM domains d JOIN addresses a ON a.domain_id = d.id JOIN accounts c ON c.id = a.account_id
 		WHERE d.name = ? AND a.local_part = ?`, domain, local).Scan(&c.Account, &hash, &c.NoSending, &c.NoReading)
 	c.PasswordHash = hash.String

@@ -173,10 +173,11 @@ func (s *Store) MailboxChanges(ctx context.Context, account, mailbox, since uint
 		return c, notFound(err)
 	}
 	// One statement sees one state, so a message is in only one of them.
-	rows, err := s.db.QueryContext(ctx, `SELECT 0 AS place, uid, flags, keywords, modseq FROM mailbox_messages WHERE mailbox_id = ? AND modseq > ?
-		UNION ALL SELECT 1, uid, flags, keywords, modseq FROM deleted_messages WHERE mailbox_id = ? AND modseq > ?
-		UNION ALL SELECT 2, uid, 0, '', modseq FROM expunged_uids WHERE mailbox_id = ? AND modseq > ?
-		UNION ALL SELECT 3, 0, 0, uids, modseq FROM expunged_sets WHERE mailbox_id = ? AND modseq > ?`, mailbox, since, mailbox, since, mailbox, since, mailbox, since)
+	// The sets come first, which gives the column of their uids its type in PostgreSQL.
+	rows, err := s.db.QueryContext(ctx, `SELECT 3 AS place, 0 AS uid, 0 AS flags, '' AS keywords, uids, modseq FROM expunged_sets WHERE mailbox_id = ? AND modseq > ?
+		UNION ALL SELECT 0, uid, flags, keywords, '', modseq FROM mailbox_messages WHERE mailbox_id = ? AND modseq > ?
+		UNION ALL SELECT 1, uid, flags, keywords, '', modseq FROM deleted_messages WHERE mailbox_id = ? AND modseq > ?
+		UNION ALL SELECT 2, uid, 0, '', '', modseq FROM expunged_uids WHERE mailbox_id = ? AND modseq > ?`, mailbox, since, mailbox, since, mailbox, since, mailbox, since)
 	if err != nil {
 		return c, err
 	}
@@ -185,7 +186,8 @@ func (s *Store) MailboxChanges(ctx context.Context, account, mailbox, since uint
 		var place int
 		var m MailboxMessage
 		var keywords string
-		if err := rows.Scan(&place, &m.UID, &m.Flags, &keywords, &m.ModSeq); err != nil {
+		var uids []byte
+		if err := rows.Scan(&place, &m.UID, &m.Flags, &keywords, &uids, &m.ModSeq); err != nil {
 			return err
 		}
 		switch place {
@@ -193,7 +195,7 @@ func (s *Store) MailboxChanges(ctx context.Context, account, mailbox, since uint
 			expunged = append(expunged, uidset.Range{First: m.UID, Last: m.UID})
 			return nil
 		case 3:
-			old, err := uidset.Unpack([]byte(keywords))
+			old, err := uidset.Unpack(uids)
 			expunged = append(expunged, old...)
 			return err
 		}
@@ -659,7 +661,7 @@ func (s *Store) insertAgain(ctx context.Context, tx *sql.Tx, account, modseq uin
 	r.thread = uint64(thread.Int64)
 	if !thread.Valid {
 		// Not modseq, because this change can bring back more than one thread.
-		if r.thread, err = next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account); err != nil {
+		if r.thread, err = s.next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account); err != nil {
 			return nil, err
 		}
 	}
@@ -669,13 +671,13 @@ func (s *Store) insertAgain(ctx context.Context, tx *sql.Tx, account, modseq uin
 		if _, err := tx.ExecContext(ctx, "DELETE FROM destroyed WHERE account_id = ? AND kind = 'message' AND object_id = ?", account, r.id); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO destroyed (account_id, kind, object_id, modseq, thread_id) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE modseq = ?, thread_id = ?",
+		if _, err := tx.ExecContext(ctx, "INSERT INTO destroyed (account_id, kind, object_id, modseq, thread_id) VALUES (?, ?, ?, ?, ?)"+s.dialect.OnDuplicate("account_id, kind, object_id", "modseq = ?, thread_id = ?"),
 			account, kindReturned, r.id, modseq, before, modseq, before); err != nil {
 			return nil, err
 		}
 		columns, args = "id, "+columns, append([]any{r.id}, args...)
 	}
-	id, err := insert(ctx, tx, "INSERT INTO messages ("+columns+") VALUES ("+marks(len(args), "?")+")", args...)
+	id, err := s.insert(ctx, tx, "INSERT INTO messages ("+columns+") VALUES ("+marks(len(args), "?")+")", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -683,7 +685,7 @@ func (s *Store) insertAgain(ctx context.Context, tx *sql.Tx, account, modseq uin
 		r.id = id
 	}
 	r.state = state{flags: r.flags, keywords: r.keywords, mailboxes: map[uint64]uint32{}}
-	return &r, addThreadRefs(ctx, tx, account, r.thread, refs)
+	return &r, s.addThreadRefs(ctx, tx, account, r.thread, refs)
 }
 
 // Copied is what CopyMessages did: the message with a UID in From has the UID at the same
@@ -765,7 +767,7 @@ func (s *Store) CopyMessages(ctx context.Context, account, from uint64, uids uid
 			updates[m.id] = after
 		}
 		if more > 0 {
-			if _, err := next(ctx, tx, `UPDATE accounts SET id = LAST_INSERT_ID(id), used_bytes = used_bytes + ?
+			if _, err := s.next(ctx, tx, `UPDATE accounts SET id = LAST_INSERT_ID(id), used_bytes = used_bytes + ?
 				WHERE id = ? AND (quota_bytes IS NULL OR used_bytes + ? <= quota_bytes)`, more, account, more); err != nil {
 				if errors.Is(err, ErrNotFound) {
 					err = ErrOverQuota

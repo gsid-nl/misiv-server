@@ -927,3 +927,17 @@ func TestOften(t *testing.T) {
 		t.Errorf("messages of somebody else: %+v, %v", list, err)
 	}
 }
+
+// PostgreSQL gets back what LAST_INSERT_ID would give with RETURNING.
+func TestReturning(t *testing.T) {
+	for query, want := range map[string]string{
+		"UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ?": "modseq|UPDATE accounts SET modseq = modseq + 1, used_bytes = used_bytes + ? WHERE id = ?",
+		"UPDATE a SET v = LAST_INSERT_ID(GREATEST(v + 1, ?)) WHERE id = ?":                                  "v|UPDATE a SET v = GREATEST(v + 1, ?) WHERE id = ?",
+		"UPDATE m SET uidnext = LAST_INSERT_ID(uidnext) + 1 WHERE id = ?":                                   "",
+	} {
+		query, column, err := returning(query)
+		if got := column + "|" + query; err != nil && want != "" || err == nil && got != want {
+			t.Errorf("got %q, %v", got, err)
+		}
+	}
+}

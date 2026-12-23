@@ -186,7 +186,7 @@ func (s *Store) addOutgoingRows(ctx context.Context, tx *sql.Tx, o NewOutgoing, 
 	if id = o.ID; id == 0 {
 		return 0, nil, fmt.Errorf("a message to send without a number: %w", ErrInvalid)
 	}
-	_, err = insert(ctx, tx, `INSERT INTO outgoing (id, account_id, blob_hash, blob_offset, size, header, sender, forwarded_for, flags, envelope_id, created_at, send_at)
+	_, err = s.insert(ctx, tx, `INSERT INTO outgoing (id, account_id, blob_hash, blob_offset, size, header, sender, forwarded_for, flags, envelope_id, created_at, send_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, sql.NullInt64{Int64: int64(o.Account), Valid: o.Account != 0}, ref.ID[:], o.Offset,
 		int64(len(o.Header))+ref.Size-o.Offset, []byte(o.Header), o.Sender, o.ForwardedFor, o.Flags, o.EnvelopeID, now, sendAt)
 	if err != nil {
@@ -201,7 +201,7 @@ func (s *Store) addOutgoingRows(ctx context.Context, tx *sql.Tx, o NewOutgoing, 
 		byDomain[r.Address.Domain] = append(byDomain[r.Address.Domain], r)
 	}
 	for _, domain := range domains {
-		delivery, err := insert(ctx, tx, "INSERT INTO deliveries (outgoing_id, domain, next_attempt_at, check_at) VALUES (?, ?, ?, ?)",
+		delivery, err := s.insert(ctx, tx, "INSERT INTO deliveries (outgoing_id, domain, next_attempt_at, check_at) VALUES (?, ?, ?, ?)",
 			id, domain, sendAt, sendAt.Add(checkAfter))
 		if err != nil {
 			return 0, nil, err
@@ -223,7 +223,7 @@ func (s *Store) addOutgoingRows(ctx context.Context, tx *sql.Tx, o NewOutgoing, 
 // about itself is not read.
 func (s *Store) addOutgoingBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored func() error, err error) {
 	if m.content != nil {
-		if err := holdBlob(ctx, tx, "INSERT INTO blobs (hash, size) VALUES (?, ?)", m.ref.ID[:], m.ref.Size); err != nil {
+		if err := s.holdBlob(ctx, tx, "blobs", "hash, size", m.ref.ID[:], m.ref.Size); err != nil {
 			return nil, err
 		}
 	}
@@ -380,7 +380,7 @@ func (s *Store) FinishAttempts(ctx context.Context, attempts []Attempt) (due []D
 			}
 			due, rest = append(due, more...), after
 		}
-		changed, err = submissionsChanged(ctx, tx, ids)
+		changed, err = s.submissionsChanged(ctx, tx, ids)
 		return err
 	})
 	if err != nil {
@@ -459,9 +459,16 @@ func (s *Store) finishTogether(ctx context.Context, tx *sql.Tx, list []finishing
 	}
 	const each = 5
 	for part := range slices.Chunk(results, 200*each) {
-		if _, err := tx.ExecContext(ctx, `UPDATE (SELECT ? AS id, ? AS delivery_id, ? AS state, ? AS reply, ? AS server`+strings.Repeat(" UNION ALL SELECT ?, ?, ?, ?, ?", len(part)/each-1)+`) n
+		query := `UPDATE (SELECT ? AS id, ? AS delivery_id, ? AS state, ? AS reply, ? AS server` + strings.Repeat(" UNION ALL SELECT ?, ?, ?, ?, ?", len(part)/each-1) + `) n
 			STRAIGHT_JOIN recipients r ON r.id = n.id AND r.delivery_id = n.delivery_id
-			SET r.state = n.state, r.reply = n.reply, r.server = n.server WHERE r.state = 0`, part...); err != nil {
+			SET r.state = n.state, r.reply = n.reply, r.server = n.server WHERE r.state = 0`
+		if s.dialect.Postgres() {
+			// The values have no type of their own there.
+			row := "(CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS SMALLINT), CAST(? AS TEXT), CAST(? AS TEXT))"
+			query = "UPDATE recipients r SET state = n.state, reply = n.reply, server = n.server FROM (VALUES " + row + strings.Repeat(", "+row, len(part)/each-1) +
+				") n (id, delivery_id, state, reply, server) WHERE r.id = n.id AND r.delivery_id = n.delivery_id AND r.state = 0"
+		}
+		if _, err := tx.ExecContext(ctx, query, part...); err != nil {
 			return nil, err
 		}
 	}
@@ -519,7 +526,7 @@ func (s *Store) letGo(ctx context.Context, tx *sql.Tx, hashes [][]byte) error {
 	// Most messages are gone before their bytes were moved to the disk: then that is not
 	// needed any more. When check_after is not NULL, somebody stored the same bytes and is
 	// about to use them.
-	result, err := tx.ExecContext(ctx, "DELETE FROM blobs WHERE hash IN ("+marks(len(hashes), "?")+`) AND check_after IS NULL
+	result, err := s.mayFail(ctx, tx, "DELETE FROM blobs WHERE hash IN ("+marks(len(hashes), "?")+`) AND check_after IS NULL
 		AND EXISTS (SELECT 1 FROM pending_blobs WHERE pending_blobs.hash = blobs.hash)
 		AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.hash = blobs.hash)`+andUnused, values(hashes)...)
 	if db.IsReferenced(err) {
@@ -608,7 +615,7 @@ func (s *Store) RemoveOldOutgoing(ctx context.Context, before time.Time) (int, e
 			}); err != nil || len(ids) == 0 {
 				return err
 			}
-			if err := rememberWrittenTo(ctx, tx, ids); err != nil {
+			if err := s.rememberWrittenTo(ctx, tx, ids); err != nil {
 				return err
 			}
 			_, err = tx.ExecContext(ctx, "DELETE FROM outgoing WHERE id IN ("+marks(len(ids), "?")+")", ids...)
@@ -646,7 +653,7 @@ func (s *Store) addDKIMKey(ctx context.Context, tx *sql.Tx, domain uint64, key a
 	if err != nil {
 		return err
 	}
-	if _, err := insert(ctx, tx, "INSERT INTO dkim_keys (domain_id, selector, private_key, signs, created_at) VALUES (?, ?, ?, ?, ?)",
+	if _, err := s.insert(ctx, tx, "INSERT INTO dkim_keys (domain_id, selector, private_key, signs, created_at) VALUES (?, ?, ?, ?, ?)",
 		domain, key.Selector, der, signs, s.now()); err != nil {
 		return fmt.Errorf("key %s of %s: %w", key.Selector, key.Domain, err)
 	}
@@ -669,7 +676,7 @@ func (s *Store) SetDKIMKeySigns(ctx context.Context, domain, selector string, si
 
 // RemoveDKIMKey removes a key of a domain.
 func (s *Store) RemoveDKIMKey(ctx context.Context, domain, selector string) error {
-	if err := one(s.exec(ctx, "DELETE k FROM dkim_keys k JOIN domains d ON d.id = k.domain_id WHERE d.name = ? AND k.selector = ?", domain, selector)); err != nil {
+	if err := one(s.exec(ctx, "DELETE FROM dkim_keys WHERE domain_id = (SELECT id FROM domains WHERE name = ?) AND selector = ?", domain, selector)); err != nil {
 		return fmt.Errorf("key %s of %s: %w", selector, domain, err)
 	}
 	return nil

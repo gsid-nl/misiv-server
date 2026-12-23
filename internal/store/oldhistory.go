@@ -56,7 +56,7 @@ func (s *Store) MarkHistory(ctx context.Context) error {
 			return err
 		}
 		// IGNORE is for an account that was removed just now, and for another server.
-		if _, err := s.exec(ctx, "INSERT IGNORE INTO history_marks (account_id, modseq, marked_at) VALUES "+marks(len(args)/3, "(?, ?, ?)"), args...); err != nil {
+		if _, err := s.exec(ctx, s.dialect.Ignore("INSERT IGNORE INTO history_marks (account_id, modseq, marked_at) VALUES "+marks(len(args)/3, "(?, ?, ?)")), args...); err != nil {
 			return err
 		}
 	}
@@ -122,7 +122,7 @@ func (s *Store) forget(ctx context.Context, account, until uint64) error {
 		})
 	}
 	for {
-		result, err := s.exec(ctx, "DELETE FROM destroyed WHERE account_id = ? AND modseq <= ? LIMIT ?", account, min(until, from), forgetTogether)
+		result, err := s.exec(ctx, s.dialect.DeleteSome("destroyed", "account_id = ? AND modseq <= ?", "?"), account, min(until, from), forgetTogether)
 		if err != nil {
 			return err
 		}
@@ -189,7 +189,7 @@ func (s *Store) foldExpunged(ctx context.Context, tx *sql.Tx, mailbox, until uin
 		return false, err
 	}
 	all := uidset.Of(slices.Concat(old.uids, ranges)...)
-	if _, err := tx.ExecContext(ctx, "INSERT INTO expunged_sets (mailbox_id, modseq, uids) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE modseq = VALUES(modseq), uids = VALUES(uids)",
+	if _, err := tx.ExecContext(ctx, "INSERT INTO expunged_sets (mailbox_id, modseq, uids) VALUES (?, ?, ?)"+s.dialect.OnDuplicate("mailbox_id", "modseq = VALUES(modseq), uids = VALUES(uids)"),
 		mailbox, max(old.modseq, last), all.Pack()); err != nil {
 		return false, err
 	}

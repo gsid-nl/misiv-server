@@ -6,6 +6,7 @@ package store
 import (
 	"fmt"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -83,6 +84,9 @@ func TestDeliverTogether(t *testing.T) {
 				FROM messages m JOIN mailbox_messages i ON i.message_id = m.id JOIN mailboxes b ON b.id = i.mailbox_id WHERE m.account_id = ? ORDER BY m.id`,
 			"SELECT CONCAT_WS(' ', HEX(ref), thread_id) FROM thread_refs WHERE account_id = ? ORDER BY ref, thread_id",
 		} {
+			if f.dialect.Postgres() {
+				query = regexp.MustCompile(`HEX\(([\w.]+)\)`).ReplaceAllString(query, "ENCODE($1, 'hex')")
+			}
 			rows, err := f.db.Query(query, account)
 			if err != nil {
 				t.Fatal(err)

@@ -29,18 +29,18 @@ You need Go 1.26 and Docker, for the databases:
 ```sh
 git config core.hooksPath scripts/hooks   # once: every commit with Go in it runs scripts/check.sh
 scripts/check.sh                          # gofmt, go vet and every test, on MariaDB 11.8
-scripts/check.sh --all                    # also MariaDB 10.11, MySQL 8.4 and the mail in segments
+scripts/check.sh --all                    # also MariaDB 10.11, MySQL 8.4, PostgreSQL 17 and the mail in segments
 ```
 
-- All tests pass on those three databases. The tests with a database run on the machine that makes
+- All tests pass on those four databases. The tests with a database run on the machine that makes
   the change, before the commit. CI runs for a pull request: the tests without a database (they
   skip the others) and the package. A version tag only builds, tests and publishes the package.
   Run `--all` before a release.
 - A change comes with a test that fails without it.
 - Code is formatted with `gofmt`, and each Go file starts with the two lines about the copyright and
   the license that the others have.
-- Migrations in `internal/db/migrations` are never changed or removed. A change to the tables is a new
-  file with the next number.
+- Migrations in `internal/db/migrations` (MariaDB and MySQL) and `internal/db/migrations_postgres`
+  are never changed or removed. A change to the tables is a new file with the next number in both.
 - Comments, messages and documentation are in plain English. They say why, not what the code says
   already.
 - `scripts/build-deb.sh` makes the package. `scripts/test-deb.sh` follows the whole guide of

@@ -109,7 +109,7 @@ func (s *Store) AddSieveScript(ctx context.Context, account uint64, name string,
 		if count >= MaxSieveScripts {
 			return ErrTooManyScripts
 		}
-		id, err = insert(ctx, tx, "INSERT INTO sieve_scripts (account_id, name, hash, content, created_modseq, modseq) VALUES (?, ?, ?, ?, ?, ?)",
+		id, err = s.insert(ctx, tx, "INSERT INTO sieve_scripts (account_id, name, hash, content, created_modseq, modseq) VALUES (?, ?, ?, ?, ?, ?)",
 			account, name, hash[:], content, modseq, modseq)
 		return err
 	})
@@ -166,7 +166,7 @@ func (s *Store) ActivateSieveScript(ctx context.Context, account, id uint64) err
 				return errUnchanged
 			}
 		}
-		result, err := tx.ExecContext(ctx, "UPDATE sieve_scripts SET is_active = (id = ?), modseq = ? WHERE account_id = ? AND (is_active = 1 OR id = ?)", id, modseq, account, id)
+		result, err := tx.ExecContext(ctx, "UPDATE sieve_scripts SET is_active = CASE WHEN id = ? THEN 1 ELSE 0 END, modseq = ? WHERE account_id = ? AND (is_active = 1 OR id = ?)", id, modseq, account, id)
 		if err != nil {
 			return err
 		}
@@ -223,8 +223,8 @@ func (s *Store) SieveSeenBefore(ctx context.Context, account uint64, hash blob.I
 // yet: a sender who had an answer while away does not get another one.
 func (s *Store) FirstSieve(ctx context.Context, account uint64, hash blob.ID, until time.Time) (bool, error) {
 	now := s.now().UTC()
-	result, err := s.exec(ctx, "INSERT INTO sieve_seen (account_id, hash, expires_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE expires_at = IF(expires_at <= ?, ?, expires_at)",
-		account, hash[:], until.UTC(), now, until.UTC())
+	result, err := s.exec(ctx, "INSERT INTO sieve_seen (account_id, hash, expires_at) VALUES (?, ?, ?)"+
+		s.dialect.OnDuplicateIf("account_id, hash", "sieve_seen", "expires_at", "sieve_seen.expires_at <= ?"), account, hash[:], until.UTC(), now)
 	if err != nil {
 		return false, err
 	}
@@ -254,8 +254,8 @@ func (s *Store) addSieved(ctx context.Context, tx *sql.Tx, to Route, hash blob.I
 		}
 	}
 	for _, seen := range to.Seen {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO sieve_seen (account_id, hash, expires_at) VALUES (?, ?, ?)
-			ON DUPLICATE KEY UPDATE expires_at = IF(? OR expires_at <= ?, VALUES(expires_at), expires_at)`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sieve_seen (account_id, hash, expires_at) VALUES (?, ?, ?)`+
+			s.dialect.OnDuplicateIf("account_id, hash", "sieve_seen", "expires_at", "? = 1 OR sieve_seen.expires_at <= ?"),
 			seen.Account, seen.Hash[:], seen.Until.UTC(), seen.Refresh, now); err != nil {
 			return err
 		}
@@ -264,8 +264,8 @@ func (s *Store) addSieved(ctx context.Context, tx *sql.Tx, to Route, hash blob.I
 }
 
 // placeFor adds a message to an account where its script wants it. role is the mailbox for Keep.
-func placeFor(ctx context.Context, tx *sql.Tx, account uint64, p Placement, m *incoming, receivedAt time.Time, role string) error {
-	modseq, err := next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ? AND removed_at IS NULL", m.ref.Size, account)
+func (s *Store) placeFor(ctx context.Context, tx *sql.Tx, account uint64, p Placement, m *incoming, receivedAt time.Time, role string) error {
+	modseq, err := s.next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1), used_bytes = used_bytes + ? WHERE id = ? AND removed_at IS NULL", m.ref.Size, account)
 	if err != nil {
 		return fmt.Errorf("account %d: %w", account, err)
 	}
@@ -325,7 +325,7 @@ func placeFor(ctx context.Context, tx *sql.Tx, account uint64, p Placement, m *i
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE("+expression+", ?)", append(args, modseq)...).Scan(&thread); err != nil {
 		return err
 	}
-	if _, _, err := insertMessage(ctx, tx, account, modseq, thread, m, receivedAt, p.Flags&allFlags, keywords, mailboxes); err != nil {
+	if _, _, err := s.insertMessage(ctx, tx, account, modseq, thread, m, receivedAt, p.Flags&allFlags, keywords, mailboxes); err != nil {
 		return fmt.Errorf("account %d: %w", account, err)
 	}
 	return nil

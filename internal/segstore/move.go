@@ -409,7 +409,7 @@ func (m *mover) flush(ctx context.Context) error {
 		args = append(args, p.id[:], p.segment, p.at.Offset, p.at.Length, p.size)
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO blob_locations (hash, segment_id, position, length, size) VALUES "+
-		strings.Repeat("(?, ?, ?, ?, ?), ", len(m.batch)-1)+"(?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE hash = hash", args...); err != nil {
+		strings.Repeat("(?, ?, ?, ?, ?), ", len(m.batch)-1)+"(?, ?, ?, ?, ?)"+m.s.dialect.OnDuplicate("hash", ""), args...); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE segments SET dead = size - ? - (SELECT COALESCE(SUM(length), 0) FROM blob_locations WHERE segment_id = ?) WHERE id = ?",

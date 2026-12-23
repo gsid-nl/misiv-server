@@ -64,7 +64,7 @@ func (f *fixture) finish(attempts ...Attempt) []Due {
 
 func (f *fixture) blobRow(id blob.ID) (there, checked bool) {
 	f.t.Helper()
-	err := f.db.QueryRowContext(f.ctx, "SELECT COUNT(*) > 0, COALESCE(MAX(check_after IS NOT NULL), 0) FROM blobs WHERE hash = ?", id[:]).Scan(&there, &checked)
+	err := f.db.QueryRowContext(f.ctx, "SELECT COUNT(*) > 0, COALESCE(MAX(CASE WHEN check_after IS NOT NULL THEN 1 ELSE 0 END), 0) FROM blobs WHERE hash = ?", id[:]).Scan(&there, &checked)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -182,7 +182,8 @@ func TestFinishMany(t *testing.T) {
 		t.Errorf("%d deliveries of reports, expected one", len(due))
 	}
 
-	rows, err := f.db.Query("SELECT CONCAT_WS(' ', r.address, r.state, r.reply, r.server, d.attempts, d.next_attempt_at IS NULL, o.finished_at IS NULL) FROM recipients r " +
+	rows, err := f.db.Query("SELECT CONCAT_WS(' ', r.address, r.state, r.reply, r.server, d.attempts, CASE WHEN d.next_attempt_at IS NULL THEN 1 ELSE 0 END, " +
+		"CASE WHEN o.finished_at IS NULL THEN 1 ELSE 0 END) FROM recipients r " +
 		"JOIN deliveries d ON d.id = r.delivery_id JOIN outgoing o ON o.id = d.outgoing_id ORDER BY r.id")
 	if err != nil {
 		t.Fatal(err)
@@ -479,12 +480,16 @@ func TestFinishWhileUsed(t *testing.T) {
 	// The database looks at them in this order, and knows the others are free when it comes to
 	// the last.
 	slices.SortFunc(refs, func(a, b blob.Ref) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+	id, err := f.OutgoingID(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tx, err := f.db.BeginTx(f.ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("INSERT INTO outgoing (blob_hash, size, header, sender, created_at, send_at) VALUES (?, 1, '', '', ?, ?)", refs[2].ID[:], f.clock, f.clock); err != nil {
+	if _, err := tx.Exec("INSERT INTO outgoing (id, blob_hash, size, header, sender, created_at, send_at) VALUES (?, ?, 1, '', '', ?, ?)", id, refs[2].ID[:], f.clock, f.clock); err != nil {
 		t.Fatal(err)
 	}
 	time.AfterFunc(300*time.Millisecond, func() { tx.Commit() })

@@ -134,7 +134,7 @@ func TestSync(t *testing.T) {
 	if list, _ := f.store.MaildirAccounts(ctx, 0, 10); len(list) != 1 || list[0].Synced != 0 {
 		t.Fatalf("synced without the message: %+v", list)
 	}
-	if _, err := f.store.MovePendingBlobs(ctx, ^uint64(0)); err != nil {
+	if _, err := f.store.MovePendingBlobs(ctx, 1<<62); err != nil {
 		t.Fatal(err)
 	}
 	f.run()
@@ -286,7 +286,7 @@ func TestRefuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.MovePendingBlobs(ctx, ^uint64(0)); err != nil {
+	if _, err := f.store.MovePendingBlobs(ctx, 1<<62); err != nil {
 		t.Fatal(err)
 	}
 	f.run()

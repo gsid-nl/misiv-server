@@ -53,7 +53,7 @@ func (s *Store) PrimaryAddress(ctx context.Context, account uint64) (local, doma
 
 // SetMaildir says where the maildir of an account is. It keeps how far the maildir is.
 func (s *Store) SetMaildir(ctx context.Context, account uint64, path string) error {
-	_, err := s.exec(ctx, "INSERT INTO maildirs (account_id, path) VALUES (?, ?) ON DUPLICATE KEY UPDATE path = VALUES(path)", account, path)
+	_, err := s.exec(ctx, "INSERT INTO maildirs (account_id, path) VALUES (?, ?)"+s.dialect.OnDuplicate("account_id", "path = VALUES(path)"), account, path)
 	if db.IsMissingParent(err) {
 		return fmt.Errorf("account %d: %w", account, ErrNotFound)
 	}
@@ -131,7 +131,7 @@ func (s *Store) SetMaildirFolder(ctx context.Context, account, mailbox uint64, d
 	if gone {
 		_, err = s.exec(ctx, "DELETE FROM maildir_folders WHERE mailbox_id = ? AND account_id = ?", mailbox, account)
 	} else {
-		_, err = s.exec(ctx, "INSERT INTO maildir_folders (mailbox_id, account_id, dir) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE dir = VALUES(dir)",
+		_, err = s.exec(ctx, "INSERT INTO maildir_folders (mailbox_id, account_id, dir) VALUES (?, ?, ?)"+s.dialect.OnDuplicate("mailbox_id", "dir = VALUES(dir)"),
 			mailbox, account, dir)
 	}
 	return err

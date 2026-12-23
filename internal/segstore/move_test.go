@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/db"
 )
 
 // files is a store of a file per blob, as before segments.
@@ -50,7 +51,7 @@ func (o *files) put(data []byte) blob.ID {
 		o.t.Fatal(err)
 	}
 	id := blob.ID(sha256.Sum256(data))
-	o.exec("INSERT IGNORE INTO blobs (hash, size) VALUES (?, ?)", id[:], len(data))
+	o.exec(db.DialectOf(o.db).Ignore("INSERT IGNORE INTO blobs (hash, size) VALUES (?, ?)"), id[:], len(data))
 	return id
 }
 
@@ -62,7 +63,7 @@ func (f *fixture) exec(query string, args ...any) {
 }
 
 func (f *fixture) account(id uint64) {
-	f.exec("INSERT INTO accounts (id, created_at) VALUES (?, NOW(3))", id)
+	f.exec("INSERT INTO accounts (id, created_at) VALUES (?, CURRENT_TIMESTAMP(3))", id)
 }
 
 func (f *fixture) message(account uint64, id blob.ID, size int, received time.Time) {
@@ -126,7 +127,7 @@ func TestMove(t *testing.T) {
 	// Account 2: an upload, a message that is in a segment already as well, and one whose file
 	// does not have the bytes of its name.
 	upload := keep(message(1500, 200))
-	f.exec("INSERT INTO uploads (account_id, hash, created_at) VALUES (2, ?, NOW(3))", upload[:])
+	f.exec("INSERT INTO uploads (account_id, hash, created_at) VALUES (2, ?, CURRENT_TIMESTAMP(3))", upload[:])
 	twice := keep(message(1700, 201))
 	f.put(2, content[twice])
 	f.message(2, twice, 1700, start)

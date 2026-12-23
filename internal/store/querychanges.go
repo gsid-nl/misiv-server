@@ -155,7 +155,7 @@ func (s *Store) touched(ctx context.Context, account, since uint64, updates, thr
 	}
 	// One more than is allowed, so it shows.
 	const most = MaxQueryChanges + 1
-	rows, err := s.find(ctx, true, `(SELECT id, created_modseq <= ? AS known, 1 AS here, thread_id FROM messages WHERE account_id = ? AND modseq > ? AND created_modseq > ? LIMIT ?)
+	rows, err := s.find(ctx, true, `(SELECT id, CASE WHEN created_modseq <= ? THEN 1 ELSE 0 END AS known, 1 AS here, thread_id FROM messages WHERE account_id = ? AND modseq > ? AND created_modseq > ? LIMIT ?)
 		UNION ALL (SELECT object_id, 1, 0, COALESCE(thread_id, 0) FROM destroyed WHERE account_id = ? AND modseq > ? AND kind IN (?, ?) LIMIT ?)`,
 		since, account, since, after, most, account, since, KindMessage, kindReturned, most)
 	if err != nil {

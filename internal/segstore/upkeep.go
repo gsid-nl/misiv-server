@@ -224,16 +224,12 @@ func (s *Store) compactOne(ctx context.Context, src source, t *target) (*target,
 // active segment, and its lock from another compaction.
 func (s *Store) newTarget(ctx context.Context, account uint64, generation int) (*target, error) {
 	created := s.now()
-	res, err := s.db.ExecContext(ctx, "INSERT INTO segments (account_id, server, size, created_at, generation) VALUES (?, ?, ?, ?, ?)",
+	id, err := s.dialect.Insert(ctx, s.db, "INSERT INTO segments (account_id, server, size, created_at, generation) VALUES (?, ?, ?, ?, ?)",
 		account, s.server, segment.HeaderSize, created, generation)
 	if err != nil {
 		return nil, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	t := &target{id: uint64(id), account: account, generation: generation, path: s.path(account, uint64(id))}
+	t := &target{id: id, account: account, generation: generation, path: s.path(account, id)}
 	if t.w, err = segment.Create(t.path, segment.Info{ID: t.id, Account: account, Created: created.UnixNano()}); err != nil {
 		s.db.ExecContext(ctx, "UPDATE segments SET sealed = 1 WHERE id = ?", t.id)
 		return nil, err
@@ -271,8 +267,8 @@ func (s *Store) move(ctx context.Context, src source, t *target, live []location
 		if len(in) == 0 {
 			continue
 		}
-		query := "UPDATE blob_locations SET segment_id = ?, position = CASE hash" + positions.String() + " END, length = CASE hash" + lengths.String() +
-			" END WHERE segment_id = ? AND hash IN (" + marks(len(in)) + ")"
+		query := "UPDATE blob_locations SET segment_id = ?, position = CASE hash" + positions.String() + " ELSE position END, length = CASE hash" + lengths.String() +
+			" ELSE length END WHERE segment_id = ? AND hash IN (" + marks(len(in)) + ")"
 		if _, err := tx.ExecContext(ctx, query, append(append(append(append([]any{t.id}, args...), more...), src.id), in...)...); err != nil {
 			return err
 		}

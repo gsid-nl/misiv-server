@@ -26,6 +26,7 @@ import (
 	"github.com/gsid-nl/misiv-server/internal/arc"
 	"github.com/gsid-nl/misiv-server/internal/blob"
 	"github.com/gsid-nl/misiv-server/internal/changes"
+	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/message"
 	"github.com/gsid-nl/misiv-server/internal/mx"
 	"github.com/gsid-nl/misiv-server/internal/outbox"
@@ -251,7 +252,7 @@ func TestReporter(t *testing.T) {
 	// left is what is still to be reported.
 	left := func() (domains string) {
 		t.Helper()
-		if err := database.QueryRow("SELECT COALESCE(GROUP_CONCAT(DISTINCT domain ORDER BY domain), '') FROM tls_results").Scan(&domains); err != nil {
+		if err := database.QueryRow("SELECT COALESCE(" + db.DialectOf(database).GroupConcat("domain", "domain", ",", true) + ", '') FROM tls_results").Scan(&domains); err != nil {
 			t.Fatal(err)
 		}
 		return domains
@@ -270,7 +271,7 @@ func TestReporter(t *testing.T) {
 	}
 	outgoing := func() (list []string) {
 		t.Helper()
-		rows, err := database.Query("SELECT CONCAT(sender, '|', flags, '|', (SELECT GROUP_CONCAT(r.address ORDER BY r.id) FROM recipients r JOIN deliveries d ON d.id = r.delivery_id WHERE d.outgoing_id = o.id)), header, blob_hash FROM outgoing o ORDER BY id")
+		rows, err := database.Query("SELECT CONCAT(sender, '|', flags, '|', (SELECT " + db.DialectOf(database).GroupConcat("r.address", "r.id", ",", false) + " FROM recipients r JOIN deliveries d ON d.id = r.delivery_id WHERE d.outgoing_id = o.id)), header, blob_hash FROM outgoing o ORDER BY id")
 		if err != nil {
 			t.Fatal(err)
 		}

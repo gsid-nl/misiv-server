@@ -342,7 +342,7 @@ func (s *Store) look(ctx context.Context, a address.Address, ask bool) (found, e
 	var f found
 	var catchAll sql.NullInt64
 	var aliasOf string
-	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, COALESCE((SELECT t.name FROM domains t WHERE t.id = d.alias_of_domain_id), ''), a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0), COALESCE(c.no_receiving OR c.directory_gone_at IS NOT NULL, 0),
+	err := s.db.QueryRowContext(ctx, `SELECT d.id, d.catch_all_account_id, COALESCE((SELECT t.name FROM domains t WHERE t.id = d.alias_of_domain_id), ''), a.local_part, COALESCE(a.keep_mail, 0), COALESCE(a.has_forwards, 0), COALESCE(c.id, 0), c.used_bytes, c.quota_bytes, COALESCE(c.filters_spam, 0), COALESCE(c.is_away, 0), COALESCE(c.has_sieve, 0), COALESCE(c.no_receiving = 1 OR c.directory_gone_at IS NOT NULL, FALSE),
 		EXISTS (SELECT 1 FROM spam_policies p WHERE p.domain_id = d.id OR p.account_id = c.id)
 		FROM domains d
 		LEFT JOIN addresses a ON a.domain_id = d.id AND a.local_part IN (?, ?)
@@ -401,7 +401,7 @@ func (s *Store) look(ctx context.Context, a address.Address, ask bool) (found, e
 // away, which would tell who sends spam that somebody reads it.
 func (s *Store) caught(ctx context.Context, a address.Address, domain uint64, account int64) (found, error) {
 	f := found{address: a, keep: true, domain: domain}
-	err := s.db.QueryRowContext(ctx, `SELECT id, used_bytes, quota_bytes, filters_spam, has_sieve, no_receiving OR directory_gone_at IS NOT NULL,
+	err := s.db.QueryRowContext(ctx, `SELECT id, used_bytes, quota_bytes, filters_spam, has_sieve, no_receiving = 1 OR directory_gone_at IS NOT NULL,
 		EXISTS (SELECT 1 FROM spam_policies p WHERE p.domain_id = ? OR p.account_id = accounts.id)
 		FROM accounts WHERE id = ?`, domain, account).Scan(&f.account, &f.used, &f.quota, &f.filters, &f.sieve, &f.closed, &f.policy)
 	return f, notFound(err)
@@ -439,8 +439,8 @@ func (s *Store) AddForward(ctx context.Context, a, to address.Address) error {
 			return fmt.Errorf("%s: %w", a, ErrLoop)
 		}
 		// This also locks the row, so the count stays right.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, has_forwards, created_at) VALUES (?, ?, NULL, 1, ?)
-			ON DUPLICATE KEY UPDATE has_forwards = 1`, domain, a.Local, s.now()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO addresses (domain_id, local_part, account_id, has_forwards, created_at) VALUES (?, ?, NULL, 1, ?)`+
+			s.dialect.OnDuplicate("domain_id, local_part", "has_forwards = 1"), domain, a.Local, s.now()); err != nil {
 			return err
 		}
 		var count int
@@ -450,7 +450,7 @@ func (s *Store) AddForward(ctx context.Context, a, to address.Address) error {
 		if count >= maxForwards {
 			return fmt.Errorf("%s forwards to %d addresses, which is the most one can have: %w", a, count, ErrInvalid)
 		}
-		if _, err := insert(ctx, tx, "INSERT INTO forwards (domain_id, local_part, destination, destination_domain, created_at) VALUES (?, ?, ?, ?, ?)",
+		if err := addRow(ctx, tx, "INSERT INTO forwards (domain_id, local_part, destination, destination_domain, created_at) VALUES (?, ?, ?, ?, ?)",
 			domain, a.Local, to.String(), to.Domain, s.now()); err != nil {
 			return fmt.Errorf("%s to %s: %w", a, to, err)
 		}
@@ -508,7 +508,7 @@ func (s *Store) KeepForwarded(ctx context.Context, a address.Address, keep bool)
 		if !forwards {
 			return fmt.Errorf("%s does not forward its mail: %w", a, ErrInvalid)
 		}
-		_, err := tx.ExecContext(ctx, "UPDATE addresses a JOIN domains d ON d.id = a.domain_id SET a.keep_mail = ? WHERE d.name = ? AND a.local_part = ?",
+		_, err := tx.ExecContext(ctx, "UPDATE addresses SET keep_mail = ? WHERE domain_id = (SELECT id FROM domains WHERE name = ?) AND local_part = ?",
 			keep, a.Domain, a.Local)
 		return err
 	})

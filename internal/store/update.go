@@ -354,11 +354,11 @@ func (s *Store) apply(ctx context.Context, tx *sql.Tx, account, modseq uint64, o
 
 // reserveUIDs takes the next n UIDs of a mailbox, and gives the first.
 func (s *Store) reserveUIDs(ctx context.Context, tx *sql.Tx, account, mailbox uint64, n int) (uint32, error) {
-	first, err := next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext) + ? WHERE id = ? AND account_id = ?", n, mailbox, account)
+	first, err := s.next(ctx, tx, "UPDATE mailboxes SET uidnext = LAST_INSERT_ID(uidnext + ?) WHERE id = ? AND account_id = ?", n, mailbox, account)
 	if err != nil {
 		return 0, fmt.Errorf("mailbox %d: %w", mailbox, err)
 	}
-	return uint32(first), nil
+	return uint32(first) - uint32(n), nil
 }
 
 // addExpunged remembers the UIDs that are gone from a mailbox.

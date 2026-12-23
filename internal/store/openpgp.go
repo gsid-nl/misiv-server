@@ -30,7 +30,8 @@ func (s *Store) SetOpenPGPKey(ctx context.Context, account uint64, a address.Add
 			WHERE d.name = ? AND a.local_part = ? AND a.account_id = ? FOR UPDATE`, a.Domain, a.Local, account).Scan(&domain); err != nil {
 			return fmt.Errorf("address %s: %w", a, notFound(err))
 		}
-		_, err := tx.ExecContext(ctx, "REPLACE INTO openpgp_keys (domain_id, local_part, hash, content, fingerprint, changed_at) VALUES (?, ?, ?, ?, ?, ?)",
+		_, err := tx.ExecContext(ctx, "INSERT INTO openpgp_keys (domain_id, local_part, hash, content, fingerprint, changed_at) VALUES (?, ?, ?, ?, ?, ?)"+
+			s.dialect.OnDuplicate("domain_id, local_part", "hash = VALUES(hash), content = VALUES(content), fingerprint = VALUES(fingerprint), changed_at = VALUES(changed_at)"),
 			domain, a.Local, openpgp.Hash(a), key.Content, key.Fingerprint, s.now())
 		return err
 	})
@@ -57,9 +58,8 @@ func (s *Store) OpenPGPKeyByHash(ctx context.Context, domain string, hash []byte
 
 // RemoveOpenPGPKey stops publishing the key of an address of an account, or returns ErrNotFound.
 func (s *Store) RemoveOpenPGPKey(ctx context.Context, account uint64, a address.Address) error {
-	result, err := s.exec(ctx, `DELETE k FROM openpgp_keys k JOIN domains d ON d.id = k.domain_id
-		JOIN addresses a ON a.domain_id = k.domain_id AND a.local_part = k.local_part
-		WHERE d.name = ? AND k.local_part = ? AND a.account_id = ?`, a.Domain, a.Local, account)
+	result, err := s.exec(ctx, `DELETE FROM openpgp_keys WHERE domain_id = (SELECT id FROM domains WHERE name = ?) AND local_part = ?
+		AND EXISTS (SELECT 1 FROM addresses a WHERE a.domain_id = openpgp_keys.domain_id AND a.local_part = openpgp_keys.local_part AND a.account_id = ?)`, a.Domain, a.Local, account)
 	if err != nil {
 		return err
 	}

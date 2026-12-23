@@ -17,8 +17,8 @@ func (s *Store) MTASTSPolicy(ctx context.Context, domain string) (id, policy str
 
 // SaveMTASTSPolicy keeps the policy of a domain until it expires.
 func (s *Store) SaveMTASTSPolicy(ctx context.Context, domain, id, policy string, expires time.Time) error {
-	_, err := s.exec(ctx, `INSERT INTO mta_sts_policies (domain, policy_id, policy, expires_at) VALUES (?, ?, ?, ?)
-		ON DUPLICATE KEY UPDATE policy_id = VALUES(policy_id), policy = VALUES(policy), expires_at = VALUES(expires_at)`, domain, id, policy, expires.UTC())
+	_, err := s.exec(ctx, `INSERT INTO mta_sts_policies (domain, policy_id, policy, expires_at) VALUES (?, ?, ?, ?)`+
+		s.dialect.OnDuplicate("domain", "policy_id = VALUES(policy_id), policy = VALUES(policy), expires_at = VALUES(expires_at)"), domain, id, policy, expires.UTC())
 	return err
 }
 

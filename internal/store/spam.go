@@ -197,7 +197,7 @@ func (s *Store) learn(ctx context.Context, tx *sql.Tx, l *lesson) (total bayes.C
 		return total, err
 	}
 	if !l.example {
-		if err := trust(ctx, tx, l.account, l.author, !l.spam); err != nil {
+		if err := s.trust(ctx, tx, l.account, l.author, !l.spam); err != nil {
 			return total, err
 		}
 	}
@@ -222,14 +222,14 @@ func (s *Store) learnForEverybody(ctx context.Context, tx *sql.Tx, l *lesson) er
 	if _, learned, err := s.count(ctx, tx, everybody, l); err != nil || !learned {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO spam_shares (account_id, "+kind+") VALUES (?, 1) ON DUPLICATE KEY UPDATE "+kind+" = "+kind+" + 1", l.account); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO spam_shares (account_id, "+kind+") VALUES (?, 1)"+s.dialect.OnDuplicate("account_id", kind+" = spam_shares."+kind+" + 1"), l.account); err != nil {
 		return err
 	}
 	if all+1 < mostShared {
 		return nil
 	}
 	for _, query := range []string{
-		"UPDATE spam_words SET " + kind + " = " + kind + " DIV 2 WHERE account_id = ? AND " + kind + " > 0",
+		"UPDATE spam_words SET " + kind + " = FLOOR(" + kind + " / 2) WHERE account_id = ? AND " + kind + " > 0",
 		"DELETE FROM spam_words WHERE account_id = ? AND spam = 0 AND ham = 0",
 		// What is not exact any more cannot be taken back exactly either.
 		"DELETE FROM spam_learned WHERE account_id = ?",
@@ -238,7 +238,7 @@ func (s *Store) learnForEverybody(ctx context.Context, tx *sql.Tx, l *lesson) er
 			return err
 		}
 	}
-	_, err := tx.ExecContext(ctx, "UPDATE spam_shares SET "+kind+" = "+kind+" DIV 2")
+	_, err := tx.ExecContext(ctx, "UPDATE spam_shares SET "+kind+" = FLOOR("+kind+" / 2)")
 	return err
 }
 
@@ -286,11 +286,11 @@ func (s *Store) count(ctx context.Context, tx *sql.Tx, account uint64, l *lesson
 			args = append(args, account, word, l.spam, !l.spam, s.now())
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO spam_words (account_id, word, spam, ham, learned_on) VALUES "+marks(len(part), "(?, ?, ?, ?, ?)")+
-			" ON DUPLICATE KEY UPDATE spam = spam + VALUES(spam), ham = ham + VALUES(ham), learned_on = VALUES(learned_on)", args...); err != nil {
+			s.dialect.OnDuplicate("account_id, word", "spam = spam_words.spam + VALUES(spam), ham = spam_words.ham + VALUES(ham), learned_on = VALUES(learned_on)"), args...); err != nil {
 			return total, false, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO spam_learned (account_id, blob_hash, is_spam) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE is_spam = VALUES(is_spam)",
+	if _, err := tx.ExecContext(ctx, "INSERT INTO spam_learned (account_id, blob_hash, is_spam) VALUES (?, ?, ?)"+s.dialect.OnDuplicate("account_id, blob_hash", "is_spam = VALUES(is_spam)"),
 		account, l.hash[:], l.spam); err != nil {
 		return total, false, err
 	}

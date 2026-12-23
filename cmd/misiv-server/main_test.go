@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/testdb"
 )
 
@@ -26,7 +27,11 @@ import (
 func TestServer(t *testing.T) {
 	database := testdb.New(t)
 	var name string
-	if err := database.QueryRow("SELECT DATABASE()").Scan(&name); err != nil {
+	query := "SELECT DATABASE()"
+	if db.DialectOf(database).Postgres() {
+		query = "SELECT current_database()"
+	}
+	if err := database.QueryRow(query).Scan(&name); err != nil {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(os.Getenv("MISIV_TEST_DATABASE_URL"))

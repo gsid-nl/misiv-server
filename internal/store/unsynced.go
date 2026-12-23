@@ -52,7 +52,7 @@ func (s *Store) placeBlob(ctx context.Context, tx *sql.Tx, placer blob.Placer, m
 	at := s.now().Truncate(time.Millisecond)
 	// When the row is there already, the message that added it waits for this sync too, or it is
 	// of before a crash, and CheckUnsynced looks at it.
-	if err := holdBlob(ctx, tx, "INSERT INTO unsynced_blobs (hash, boot, created_at) VALUES (?, ?, ?)", m.ref.ID[:], s.boot, at); err != nil {
+	if err := s.holdBlob(ctx, tx, "unsynced_blobs", "hash, boot, created_at", m.ref.ID[:], s.boot, at); err != nil {
 		return nil, err
 	}
 	place, sync := make(chan error, 1), make(chan error, 1)

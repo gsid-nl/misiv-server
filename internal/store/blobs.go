@@ -34,8 +34,8 @@ func (s *Store) PutBlob(ctx context.Context, spool *blob.Spool) (blob.Ref, error
 	if err != nil {
 		return blob.Ref{}, err
 	}
-	if _, err := s.exec(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
-		ON DUPLICATE KEY UPDATE check_after = VALUES(check_after)`, ref.ID[:], ref.Size, s.now().Add(blobGrace)); err != nil {
+	if _, err := s.exec(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)`+
+		s.dialect.OnDuplicate("hash", "check_after = VALUES(check_after)"), ref.ID[:], ref.Size, s.now().Add(blobGrace)); err != nil {
 		return blob.Ref{}, err
 	}
 	if err := s.blobs.Put(ctx, spool); err != nil {
@@ -54,7 +54,7 @@ func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored fu
 	if m.content == nil {
 		return s.storeBlob(ctx, tx, m)
 	}
-	if err := holdBlob(ctx, tx, "INSERT INTO blobs (hash, size, content_version, content) VALUES (?, ?, ?, ?)",
+	if err := s.holdBlob(ctx, tx, "blobs", "hash, size, content_version, content",
 		m.ref.ID[:], m.ref.Size, message.ContentVersion, m.details); err != nil {
 		return nil, err
 	}
@@ -68,12 +68,29 @@ func (s *Store) addBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored fu
 // It may not be a lock of its own, as ON DUPLICATE KEY UPDATE takes. This transaction waits for
 // the account next, and who has that can be giving another message the same blob. Who is
 // removing one does not wait for the blob at all, see checkLater.
-func holdBlob(ctx context.Context, tx *sql.Tx, insert string, args ...any) error {
-	_, err := tx.ExecContext(ctx, insert, args...)
-	if db.IsDuplicate(err) {
-		return nil
+//
+// PostgreSQL ends a transaction at an error, so there the row that is there already is left
+// out, and then read with a shared lock. When it was removed in between, the row is added
+// after all. The hash is the first of the columns.
+func (s *Store) holdBlob(ctx context.Context, tx *sql.Tx, table, columns string, args ...any) error {
+	insert := "INSERT INTO " + table + " (" + columns + ") VALUES (" + marks(len(args), "?") + ")"
+	if !s.dialect.Postgres() {
+		_, err := tx.ExecContext(ctx, insert, args...)
+		if db.IsDuplicate(err) {
+			return nil
+		}
+		return err
 	}
-	return err
+	for {
+		if err := one(tx.ExecContext(ctx, insert+" ON CONFLICT (hash) DO NOTHING", args...)); !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		var held int
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM "+table+" WHERE hash = ? FOR SHARE", args[0]).Scan(&held)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
 }
 
 // checkLater has RemoveUnusedBlobs look at blobs that lost a message. It leaves out those that
@@ -82,7 +99,7 @@ func holdBlob(ctx context.Context, tx *sql.Tx, insert string, args ...any) error
 func (s *Store) checkLater(ctx context.Context, tx *sql.Tx, hashes []any) error {
 	// Without the index the database can choose to look at every row of a small table, and wait
 	// for those of others.
-	const where = " FORCE INDEX (PRIMARY) %s WHERE hash IN (%s)"
+	where := s.dialect.ForceIndex("PRIMARY") + " %s WHERE hash IN (%s)"
 	rows, err := tx.QueryContext(ctx, "SELECT hash FROM blobs"+fmt.Sprintf(where, "", marks(len(hashes), "?"))+" FOR UPDATE SKIP LOCKED", hashes...)
 	if err != nil {
 		return err
@@ -110,7 +127,7 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 		// The same lock as of holdBlob. When the blob was removed meanwhile, the foreign key of the
 		// message says so.
 		var one int
-		err := tx.QueryRowContext(ctx, "SELECT 1 FROM blobs WHERE hash = ? LOCK IN SHARE MODE", m.ref.ID[:]).Scan(&one)
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM blobs WHERE hash = ?"+s.dialect.ForShare(), m.ref.ID[:]).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
 			err = nil
 		}
@@ -136,7 +153,7 @@ func (s *Store) storeBlob(ctx context.Context, tx *sql.Tx, m *incoming) (stored 
 	}
 	// Also when the blob was there already: a server that stopped in PutBlob leaves the row
 	// without the file.
-	_, err = tx.ExecContext(ctx, "INSERT INTO pending_blobs (hash, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE hash = hash", m.ref.ID[:], data)
+	_, err = tx.ExecContext(ctx, "INSERT INTO pending_blobs (hash, data) VALUES (?, ?)"+s.dialect.OnDuplicate("hash", ""), m.ref.ID[:], data)
 	return done, err
 }
 
@@ -179,7 +196,7 @@ func (s *Store) MovePendingBlobs(ctx context.Context, last uint64) (int, error) 
 		// The locks keep others from removing one while its file is written. Whoever removes a
 		// blob finds these rows by their hash, so that is the way to lock them here too: by
 		// their id, two of them can wait for each other.
-		rows, err := tx.QueryContext(ctx, "SELECT id, hash, data FROM pending_blobs FORCE INDEX (pending_blobs_hash) WHERE hash IN ("+
+		rows, err := tx.QueryContext(ctx, "SELECT id, hash, data FROM pending_blobs"+s.dialect.ForceIndex("pending_blobs_hash")+" WHERE hash IN ("+
 			marks(len(hashes), "?")+") FOR UPDATE SKIP LOCKED", hashes...)
 		if err != nil {
 			return err
@@ -397,8 +414,8 @@ func (s *Store) Upload(ctx context.Context, account uint64, content *blob.Spool)
 	if err != nil {
 		return blob.Ref{}, err
 	}
-	_, err = s.exec(ctx, `INSERT INTO uploads (account_id, hash, created_at) VALUES (?, ?, ?)
-		ON DUPLICATE KEY UPDATE created_at = VALUES(created_at)`, account, ref.ID[:], s.now())
+	_, err = s.exec(ctx, `INSERT INTO uploads (account_id, hash, created_at) VALUES (?, ?, ?)`+
+		s.dialect.OnDuplicate("account_id, hash", "created_at = VALUES(created_at)"), account, ref.ID[:], s.now())
 	return ref, err
 }
 
@@ -426,8 +443,7 @@ func (s *Store) AdoptBlobs(ctx context.Context, part byte) (int, error) {
 			continue
 		}
 		// It can have been added since, or be added right now.
-		res, err := s.exec(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)
-			ON DUPLICATE KEY UPDATE hash = hash`, ref.ID[:], ref.Size, s.now().Add(blobGrace))
+		res, err := s.exec(ctx, `INSERT INTO blobs (hash, size, check_after) VALUES (?, ?, ?)`+s.dialect.OnDuplicate("hash", ""), ref.ID[:], ref.Size, s.now().Add(blobGrace))
 		if err != nil {
 			return adopted, err
 		}
@@ -514,7 +530,7 @@ func (s *Store) blobsToCheck(ctx context.Context, cutoff time.Time) ([]blob.ID, 
 func (s *Store) removeIfUnused(ctx context.Context, id blob.ID, cutoff time.Time) (bool, error) {
 	var gone bool
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, "DELETE FROM blobs WHERE hash = ? AND check_after <= ?"+andUnused, id[:], cutoff)
+		res, err := s.mayFail(ctx, tx, "DELETE FROM blobs WHERE hash = ? AND check_after <= ?"+andUnused, id[:], cutoff)
 		var n int64
 		// A message that was added meanwhile holds the row with its foreign key.
 		if err == nil {

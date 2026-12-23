@@ -16,7 +16,7 @@ import (
 // from it is signed with the keys.
 func (s *Store) AddDomain(ctx context.Context, name string, keys ...arc.Key) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		id, err := insert(ctx, tx, "INSERT INTO domains (name, created_at) VALUES (?, ?)", name, s.now())
+		id, err := s.insert(ctx, tx, "INSERT INTO domains (name, created_at) VALUES (?, ?)", name, s.now())
 		if err != nil {
 			return fmt.Errorf("domain %s: %w", name, err)
 		}
@@ -57,7 +57,7 @@ func (s *Store) AddAccount(ctx context.Context, a NewAccount) (uint64, error) {
 	var account uint64
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		var err error
-		account, err = insert(ctx, tx,
+		account, err = s.insert(ctx, tx,
 			"INSERT INTO accounts (name, password_hash, quota_bytes, modseq, created_at) VALUES (?, ?, ?, 1, ?)",
 			a.Name, sql.NullString{String: a.PasswordHash, Valid: a.PasswordHash != ""},
 			sql.NullInt64{Int64: a.Quota, Valid: a.Quota != 0}, s.now())
@@ -68,7 +68,7 @@ func (s *Store) AddAccount(ctx context.Context, a NewAccount) (uint64, error) {
 			if err := s.addAddress(ctx, tx, account, one, i == 0); err != nil {
 				return err
 			}
-			if _, err := addIdentity(ctx, tx, account, 1, Identity{Name: a.Name, Email: one.String()}); err != nil {
+			if _, err := s.addIdentity(ctx, tx, account, 1, Identity{Name: a.Name, Email: one.String()}); err != nil {
 				return err
 			}
 		}
@@ -92,7 +92,7 @@ func (s *Store) AddAddress(ctx context.Context, account uint64, a address.Addres
 		if err := tx.QueryRowContext(ctx, "SELECT name FROM accounts WHERE id = ?", account).Scan(&name); err != nil {
 			return err
 		}
-		_, err := addIdentity(ctx, tx, account, modseq, Identity{Name: name, Email: a.String()})
+		_, err := s.addIdentity(ctx, tx, account, modseq, Identity{Name: name, Email: a.String()})
 		return err
 	})
 }
@@ -111,8 +111,7 @@ func (s *Store) addAddress(ctx context.Context, tx *sql.Tx, account uint64, a ad
 	if n, err := result.RowsAffected(); err != nil || n == 1 {
 		return err
 	}
-	if _, err := insert(ctx, tx,
-		"INSERT INTO addresses (domain_id, local_part, account_id, is_primary, created_at) VALUES (?, ?, ?, ?, ?)",
+	if err := addRow(ctx, tx, "INSERT INTO addresses (domain_id, local_part, account_id, is_primary, created_at) VALUES (?, ?, ?, ?, ?)",
 		domain, a.Local, account, primary, s.now()); err != nil {
 		return fmt.Errorf("address %s: %w", a, err)
 	}

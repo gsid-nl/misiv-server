@@ -29,7 +29,7 @@ func (s *Store) OutgoingID(ctx context.Context) (uint64, error) {
 	if s.ids.next == s.ids.end {
 		var end uint64
 		err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
-			end, err = next(ctx, tx, "UPDATE sequences SET next = LAST_INSERT_ID(next + ?) WHERE name = 'outgoing'", idBlock)
+			end, err = s.next(ctx, tx, "UPDATE sequences SET next = LAST_INSERT_ID(next + ?) WHERE name = 'outgoing'", idBlock)
 			return err
 		})
 		if err != nil {
@@ -89,7 +89,7 @@ const keepTaken = 7 * 24 * time.Hour
 
 // RemoveOldTaken forgets the names of queue files that were taken in long ago.
 func (s *Store) RemoveOldTaken(ctx context.Context) error {
-	_, err := s.exec(ctx, "DELETE FROM queue_taken WHERE taken_at < ? LIMIT 10000", time.Now().Add(-keepTaken))
+	_, err := s.exec(ctx, s.dialect.DeleteSome("queue_taken", "taken_at < ?", "10000"), time.Now().Add(-keepTaken))
 	return err
 }
 
@@ -205,6 +205,16 @@ func (s *Store) SyncAdopted() error {
 // Durable tells how long after a commit the database has it on its disk at the latest: 0 when
 // every commit waits for that.
 func (s *Store) Durable(ctx context.Context) (time.Duration, error) {
+	if s.dialect.Postgres() {
+		// Without synchronous_commit the WAL writer has it there after three of its delays.
+		var commit string
+		var delay int
+		err := s.db.QueryRowContext(ctx, "SELECT current_setting('synchronous_commit'), (SELECT CAST(setting AS INT) FROM pg_settings WHERE name = 'wal_writer_delay')").Scan(&commit, &delay)
+		if err != nil || commit != "off" {
+			return 0, err
+		}
+		return time.Duration(3*delay)*time.Millisecond + time.Second, nil
+	}
 	var each, timeout int
 	err := s.db.QueryRowContext(ctx, "SELECT @@innodb_flush_log_at_trx_commit, @@innodb_flush_log_at_timeout").Scan(&each, &timeout)
 	if err != nil || each == 1 || each == 3 {

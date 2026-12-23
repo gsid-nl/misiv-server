@@ -52,8 +52,8 @@ func (s *Store) SetVacation(ctx context.Context, account uint64, v Vacation) err
 	}
 	return s.change(ctx, account, func(tx *sql.Tx, modseq uint64) error {
 		row := []any{v.Enabled, date(v.From), date(v.To), v.Subject, v.Text, v.HTML, modseq}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO vacations (account_id, is_enabled, from_date, to_date, subject, text_body, html_body, modseq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			ON DUPLICATE KEY UPDATE is_enabled = ?, from_date = ?, to_date = ?, subject = ?, text_body = ?, html_body = ?, modseq = ?`, append(append([]any{account}, row...), row...)...); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vacations (account_id, is_enabled, from_date, to_date, subject, text_body, html_body, modseq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`+
+			s.dialect.OnDuplicate("account_id", "is_enabled = ?, from_date = ?, to_date = ?, subject = ?, text_body = ?, html_body = ?, modseq = ?"), append(append([]any{account}, row...), row...)...); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE accounts SET is_away = ? WHERE id = ?", v.Enabled, account); err != nil {
@@ -117,8 +117,8 @@ func (s *Store) AnswerOne(ctx context.Context, answer func(MessageWhileAway) err
 // have it now. It is true once in 7 days.
 func (s *Store) FirstAnswer(ctx context.Context, account uint64, sender string) (bool, error) {
 	now := s.now().UTC()
-	result, err := s.exec(ctx, "INSERT INTO vacation_answers (account_id, sender, answered_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE answered_at = IF(answered_at <= ?, ?, answered_at)",
-		account, sender, now, now.Add(-answerAgain), now)
+	result, err := s.exec(ctx, "INSERT INTO vacation_answers (account_id, sender, answered_at) VALUES (?, ?, ?)"+
+		s.dialect.OnDuplicateIf("account_id, sender", "vacation_answers", "answered_at", "vacation_answers.answered_at <= ?"), account, sender, now, now.Add(-answerAgain))
 	if err != nil {
 		return false, err
 	}

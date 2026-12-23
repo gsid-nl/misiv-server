@@ -1,9 +1,9 @@
 # Installing Misiv server
 
 This sets up one machine with Debian 12 or 13, or Ubuntu 24.04, that receives and sends the mail of
-your domains. MariaDB (10.11 or newer) keeps the mailboxes, or MySQL (8.4) if you have that, and
-[LessorMQ](https://lessormq.dev) the queue for outgoing mail. PostgreSQL and SQLite do not hold the
-mailboxes; the server only reads accounts from them, from the database of a control panel (see
+your domains. MariaDB (10.11 or newer) keeps the mailboxes, or MySQL (8.4) or PostgreSQL (17) if you
+have that, and [LessorMQ](https://lessormq.dev) the queue for outgoing mail. SQLite does not hold the
+mailboxes; the server only reads accounts from it, from the database of a control panel (see
 [Accounts from another database](directory.md)). Give all commands as root. [Configuring Misiv server](configuration.md) has all the
 settings, and [The logs](logs.md) tells how to find what the server did.
 
@@ -52,6 +52,14 @@ SQL
 
 There is no password: MariaDB sees that it is the user `misiv-server` of this machine. A database on
 another machine does need one, in `MISIV_DATABASE_URL`. The server makes its tables itself.
+
+With PostgreSQL instead, install it before the package, with `apt install postgresql`, so that
+MariaDB does not come along. Make the user and the database, and put
+`MISIV_DATABASE_URL=postgres:///misiv_server?host=/run/postgresql` in the settings of step 4:
+
+```sh
+su postgres -c 'createuser misiv-server && createdb -O misiv-server misiv_server'
+```
 
 MariaDB keeps 128 MB of its tables in memory, which is little. With enough for the mailboxes that
 people use, a quarter of the memory of the machine for a start, opening and searching them does not
@@ -234,7 +242,8 @@ wrong password, so nobody is blocked for that.
   `misiv-server key:add NAME`.
 - **OpenPGP keys** of the addresses can be [published here](openpgp.md), so that others can send them
   encrypted mail.
-- **Backup:** first the database, with `mariadb-dump --single-transaction misiv_server`, then
+- **Backup:** first the database, with `mariadb-dump --single-transaction misiv_server` (or
+  `pg_dump misiv_server`), then
   `/var/lib/misiv-server/blobs`, where the messages are, and `/etc/misiv-server`.
 - **DNS:** each message takes several lookups, so a resolver on the same machine, such as unbound,
   helps. Blocklists as those of Spamhaus only answer to a resolver of your own, and DANE needs one

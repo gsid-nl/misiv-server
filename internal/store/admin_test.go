@@ -273,7 +273,11 @@ func TestRemoveAccount(t *testing.T) {
 			t.Fatal("it never ends")
 		}
 	}
-	rows, err := f.db.Query("SELECT table_name FROM information_schema.columns WHERE table_schema = DATABASE() AND column_name = 'account_id'")
+	schema := "DATABASE()"
+	if f.dialect.Postgres() {
+		schema = "current_schema()"
+	}
+	rows, err := f.db.Query("SELECT table_name FROM information_schema.columns WHERE table_schema = " + schema + " AND column_name = 'account_id'")
 	if err != nil {
 		t.Fatal(err)
 	}

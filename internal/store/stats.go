@@ -54,7 +54,7 @@ func (s *Store) AddStats(ctx context.Context, minute time.Time, list []Stat) err
 			args = append(args, minute, st.Name, st.Count)
 		}
 		if _, err := s.exec(ctx, "INSERT INTO stat_minutes (minute, name, count) VALUES "+marks(len(part), "(?, ?, ?)")+
-			" ON DUPLICATE KEY UPDATE count = count + VALUES(count)", args...); err != nil {
+			s.dialect.OnDuplicate("minute, name", "count = stat_minutes.count + VALUES(count)"), args...); err != nil {
 			return err
 		}
 	}
@@ -64,7 +64,7 @@ func (s *Store) AddStats(ctx context.Context, minute time.Time, list []Stat) err
 			args = append(args, day, st.Domain, st.Name, st.Count)
 		}
 		if _, err := s.exec(ctx, "INSERT INTO stat_days (day, domain, name, count) VALUES "+marks(len(part), "(?, ?, ?, ?)")+
-			" ON DUPLICATE KEY UPDATE count = count + VALUES(count)", args...); err != nil {
+			s.dialect.OnDuplicate("day, domain, name", "count = stat_days.count + VALUES(count)"), args...); err != nil {
 			return err
 		}
 	}
@@ -108,7 +108,7 @@ type StatDay struct {
 // StatDays gives the days from from up to and with to on which something was counted, for a
 // domain, or for all of them together when domain is empty.
 func (s *Store) StatDays(ctx context.Context, domain string, from, to time.Time) ([]StatDay, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT DATE_FORMAT(day, '%Y-%m-%d'), name, count FROM stat_days WHERE domain = ? AND day BETWEEN ? AND ? ORDER BY day, name",
+	rows, err := s.db.QueryContext(ctx, "SELECT CAST(day AS CHAR(10)), name, count FROM stat_days WHERE domain = ? AND day BETWEEN ? AND ? ORDER BY day, name",
 		domain, from.UTC().Format(time.DateOnly), to.UTC().Format(time.DateOnly))
 	if err != nil {
 		return nil, err
@@ -201,10 +201,10 @@ func (s *Store) RemoveOldStats(ctx context.Context) error {
 		query string
 		until any
 	}{
-		{"DELETE FROM stat_minutes WHERE minute < ? LIMIT 10000", now.Add(-keepStatMinutes).UTC()},
-		{"DELETE FROM stat_days WHERE day < ? LIMIT 10000", now.Add(-keepStatDays).UTC().Format(time.DateOnly)},
-		{"DELETE FROM client_days WHERE day < ? LIMIT 10000", now.Add(-keepStatDays).UTC().Format(time.DateOnly)},
-		{"DELETE FROM blocked_days WHERE day < ? LIMIT 10000", now.Add(-keepBlocked).UTC().Format(time.DateOnly)},
+		{s.dialect.DeleteSome("stat_minutes", "minute < ?", "10000"), now.Add(-keepStatMinutes).UTC()},
+		{s.dialect.DeleteSome("stat_days", "day < ?", "10000"), now.Add(-keepStatDays).UTC().Format(time.DateOnly)},
+		{s.dialect.DeleteSome("client_days", "day < ?", "10000"), now.Add(-keepStatDays).UTC().Format(time.DateOnly)},
+		{s.dialect.DeleteSome("blocked_days", "day < ?", "10000"), now.Add(-keepBlocked).UTC().Format(time.DateOnly)},
 	} {
 		for {
 			result, err := s.exec(ctx, remove.query, remove.until)

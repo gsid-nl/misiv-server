@@ -210,7 +210,7 @@ func (s *Store) ReadOldMessages(ctx context.Context, after blob.ID) (last blob.I
 	if len(ids) > 0 {
 		return after, false, nil
 	}
-	_, err = s.exec(ctx, "INSERT INTO finished_work (name, version) VALUES (?, ?) ON DUPLICATE KEY UPDATE version = VALUES(version)",
+	_, err = s.exec(ctx, "INSERT INTO finished_work (name, version) VALUES (?, ?)"+s.dialect.OnDuplicate("name", "version = VALUES(version)"),
 		contentWork, message.ContentVersion)
 	return after, err == nil, err
 }

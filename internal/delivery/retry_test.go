@@ -97,7 +97,7 @@ func TestRetryNotNow(t *testing.T) {
 	time.AfterFunc(200*time.Millisecond, func() { close(f.remote.hold) })
 	f.stop()
 	var free int
-	if err := f.db.QueryRow("SELECT COUNT(*) FROM deliveries WHERE next_attempt_at <= UTC_TIMESTAMP(3)").Scan(&free); err != nil || free != 2 {
+	if err := f.db.QueryRow("SELECT COUNT(*) FROM deliveries WHERE next_attempt_at <= ?", time.Now().UTC()).Scan(&free); err != nil || free != 2 {
 		t.Errorf("%d are free, %v", free, err)
 	}
 	f.start()

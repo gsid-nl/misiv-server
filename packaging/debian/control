@@ -4,7 +4,7 @@ Architecture: @ARCH@
 Maintainer: Guido Smit <guido@gsid.nl>
 Installed-Size: @SIZE@
 Depends: adduser, ca-certificates
-Recommends: mariadb-server | virtual-mysql-server
+Recommends: mariadb-server | virtual-mysql-server | postgresql
 Suggests: certbot
 Provides: mail-transport-agent
 Conflicts: mail-transport-agent

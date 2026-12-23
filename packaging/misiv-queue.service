@@ -3,7 +3,7 @@ Description=Misiv mail server: queue, delivery and worker
 Documentation=https://github.com/gsid-nl/misiv-server/blob/main/docs/install.md
 # This is only the order, for what runs on the same machine. When the database is not there,
 # the server stops, and systemd starts it again until it is.
-After=network-online.target nss-lookup.target mariadb.service mysql.service lessormq.service
+After=network-online.target nss-lookup.target mariadb.service mysql.service postgresql.service lessormq.service
 Wants=network-online.target
 # A restart, stop or reload of misiv-server is one of this service too, so that both read new
 # settings. This one can still restart by itself while misiv-server works.

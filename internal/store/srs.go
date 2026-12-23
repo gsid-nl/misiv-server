@@ -100,7 +100,7 @@ func (s *Store) secret(ctx context.Context, name string, create func() ([]byte, 
 			return nil, err
 		}
 		// Another server can be doing the same: the first one wins.
-		if _, err := s.exec(ctx, "INSERT INTO secrets (name, value, created_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = name", name, made, s.now()); err != nil {
+		if _, err := s.exec(ctx, "INSERT INTO secrets (name, value, created_at) VALUES (?, ?, ?)"+s.dialect.OnDuplicate("name", ""), name, made, s.now()); err != nil {
 			return nil, fmt.Errorf("making the secret %s: %w", name, err)
 		}
 		if err := read(); err != nil {

@@ -528,19 +528,15 @@ type making struct {
 
 // begin starts a segment. end has to be called, also when it is ready.
 func (s *Store) begin(ctx context.Context, account uint64) (m *making, end func(), err error) {
-	result, err := s.db.ExecContext(ctx, `INSERT IGNORE INTO word_segments (account_id, version, making, touched_at, after_message, last_message, messages, message_ids)
+	id, err := s.dialect.Insert(ctx, s.db, `INSERT IGNORE INTO word_segments (account_id, version, making, touched_at, after_message, last_message, messages, message_ids)
 		SELECT id, ?, 1, ?, 0, 0, 0, '' FROM accounts WHERE id = ? AND removed_at IS NULL`, words.Version, s.now(), account)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, errBusy
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	if n, err := result.RowsAffected(); err != nil || n == 0 {
-		return nil, nil, errors.Join(err, errBusy)
-	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return nil, nil, err
-	}
-	m = &making{s: s, id: uint64(id), touched: s.now()}
+	m = &making{s: s, id: id, touched: s.now()}
 	return m, func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()

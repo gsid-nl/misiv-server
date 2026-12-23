@@ -124,7 +124,8 @@ func TestSharedFilterIsStrict(t *testing.T) {
 				if word == 0 {
 					c = bayes.Counts{Spam: 200, Ham: 200}
 				}
-				if _, err := f.db.Exec("REPLACE INTO spam_words (account_id, word, spam, ham, learned_on) VALUES (?, ?, ?, ?, ?)", account, word, c.Spam, c.Ham, f.clock); err != nil {
+				if _, err := f.db.Exec("INSERT INTO spam_words (account_id, word, spam, ham, learned_on) VALUES (?, ?, ?, ?, ?)"+
+					f.dialect.OnDuplicate("account_id, word", "spam = VALUES(spam), ham = VALUES(ham), learned_on = VALUES(learned_on)"), account, word, c.Spam, c.Ham, f.clock); err != nil {
 					t.Fatal(err)
 				}
 			}

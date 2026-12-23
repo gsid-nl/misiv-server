@@ -30,6 +30,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gsid-nl/misiv-server/internal/blob"
+	"github.com/gsid-nl/misiv-server/internal/db"
 	"github.com/gsid-nl/misiv-server/internal/objstore"
 	"github.com/gsid-nl/misiv-server/internal/segment"
 )
@@ -45,11 +46,12 @@ const (
 
 // Store keeps blobs in segments.
 type Store struct {
-	db     *sql.DB
-	dir    string
-	server string
-	log    *slog.Logger
-	now    func() time.Time
+	db      *sql.DB
+	dialect db.Dialect
+	dir     string
+	server  string
+	log     *slog.Logger
+	now     func() time.Time
 	// maxSize and maxAge are the constants, but smaller in tests.
 	maxSize int64
 	maxAge  time.Duration
@@ -101,7 +103,7 @@ func New(database *sql.DB, dir, server string, log *slog.Logger) (*Store, error)
 		return nil, errors.New("segstore: a server without a name")
 	}
 	return &Store{
-		db: database, dir: dir, server: server, log: log, now: func() time.Time { return time.Now().UTC() },
+		db: database, dialect: db.DialectOf(database), dir: dir, server: server, log: log, now: func() time.Time { return time.Now().UTC() },
 		maxSize: maxSize, maxAge: maxAge, active: map[uint64]*active{},
 	}, nil
 }
@@ -212,16 +214,12 @@ func (s *Store) open(ctx context.Context, a *active) error {
 		}
 	}
 	a.created = s.now()
-	res, err := s.db.ExecContext(ctx, "INSERT INTO segments (account_id, server, size, created_at) VALUES (?, ?, ?, ?)",
+	id, err := s.dialect.Insert(ctx, s.db, "INSERT INTO segments (account_id, server, size, created_at) VALUES (?, ?, ?, ?)",
 		a.account, s.server, segment.HeaderSize, a.created)
 	if err != nil {
 		return err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return err
-	}
-	a.id, a.path = uint64(id), s.path(a.account, uint64(id))
+	a.id, a.path = id, s.path(a.account, id)
 	w, err := segment.Create(a.path, segment.Info{ID: a.id, Account: a.account, Created: a.created.UnixNano()})
 	if err != nil {
 		s.db.ExecContext(ctx, "UPDATE segments SET sealed = 1 WHERE id = ?", a.id)
@@ -396,7 +394,7 @@ func (s *Store) recordTx(ctx context.Context, tx *sql.Tx, list []placed) error {
 		}
 	}
 	_, err := tx.ExecContext(ctx, "INSERT INTO blob_locations (hash, segment_id, position, length, size) VALUES "+
-		strings.Repeat("(?, ?, ?, ?, ?), ", len(list)-1)+"(?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE hash = hash", args...)
+		strings.Repeat("(?, ?, ?, ?, ?), ", len(list)-1)+"(?, ?, ?, ?, ?)"+s.dialect.OnDuplicate("hash", ""), args...)
 	return err
 }
 

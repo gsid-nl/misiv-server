@@ -48,11 +48,16 @@ func Empty(t testing.TB) string {
 		t.Fatal(err)
 	}
 	name := "misiv_test_" + strings.ToLower(rand.Text()[:12])
-	if _, err := root.ExecContext(ctx, "CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"); err != nil {
+	create, drop := "CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "DROP DATABASE "+name
+	if db.DialectOf(root).Name == "postgres" {
+		// A connection that a test left open does not keep it.
+		create, drop = "CREATE DATABASE "+name, "DROP DATABASE "+name+" WITH (FORCE)"
+	}
+	if _, err := root.ExecContext(ctx, create); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := root.Exec("DROP DATABASE " + name); err != nil {
+		if _, err := root.Exec(drop); err != nil {
 			t.Error(err)
 		}
 		root.Close()

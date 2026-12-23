@@ -20,8 +20,8 @@ type Identity struct {
 	TextSignature, HTMLSignature string
 }
 
-func addIdentity(ctx context.Context, tx *sql.Tx, account, modseq uint64, i Identity) (uint64, error) {
-	return insert(ctx, tx, `INSERT INTO identities (account_id, name, email, reply_to, bcc, text_signature, html_signature, created_modseq, modseq)
+func (s *Store) addIdentity(ctx context.Context, tx *sql.Tx, account, modseq uint64, i Identity) (uint64, error) {
+	return s.insert(ctx, tx, `INSERT INTO identities (account_id, name, email, reply_to, bcc, text_signature, html_signature, created_modseq, modseq)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, account, i.Name, i.Email, optional(i.ReplyTo), optional(i.Bcc), i.TextSignature, i.HTMLSignature, modseq, modseq)
 }
 
@@ -47,7 +47,7 @@ func (s *Store) Identities(ctx context.Context, account uint64) ([]Identity, err
 // AddIdentity adds one and gives its ID.
 func (s *Store) AddIdentity(ctx context.Context, account uint64, i Identity) (id uint64, err error) {
 	err = s.change(ctx, account, func(tx *sql.Tx, modseq uint64) (err error) {
-		id, err = addIdentity(ctx, tx, account, modseq, i)
+		id, err = s.addIdentity(ctx, tx, account, modseq, i)
 		return err
 	})
 	return id, err
@@ -102,7 +102,7 @@ func addSubmission(ctx context.Context, tx *sql.Tx, outgoing, account, modseq ui
 
 // submissionsChanged gives the submissions of some messages a new MODSEQ. It gives that for
 // each account.
-func submissionsChanged(ctx context.Context, tx *sql.Tx, outgoing []uint64) (map[uint64]uint64, error) {
+func (s *Store) submissionsChanged(ctx context.Context, tx *sql.Tx, outgoing []uint64) (map[uint64]uint64, error) {
 	if len(outgoing) == 0 {
 		return nil, nil
 	}
@@ -126,7 +126,7 @@ func submissionsChanged(ctx context.Context, tx *sql.Tx, outgoing []uint64) (map
 	}
 	changed := map[uint64]uint64{}
 	for _, account := range accounts {
-		modseq, err := next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account)
+		modseq, err := s.next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ?", account)
 		if err != nil {
 			return nil, err
 		}
@@ -284,7 +284,7 @@ func (s *Store) CancelSubmission(ctx context.Context, account, id uint64) error 
 			return ErrTooLate
 		}
 		for _, query := range []string{
-			fmt.Sprintf("UPDATE recipients r JOIN deliveries d ON d.id = r.delivery_id SET r.state = %d WHERE d.outgoing_id = ?", Canceled),
+			s.dialect.UpdateJoin("recipients r", "deliveries d", "d.id = r.delivery_id", fmt.Sprintf("r.state = %d", Canceled), "d.outgoing_id = ?"),
 			"UPDATE deliveries SET next_attempt_at = NULL, check_at = NULL WHERE outgoing_id = ?",
 		} {
 			if _, err := tx.ExecContext(ctx, query, id); err != nil {

@@ -22,7 +22,10 @@ import (
 // where they can. A column or key that exists already, or one to drop that is gone, is not an
 // error: MySQL has no IF NOT EXISTS for those.
 //
-//go:embed migrations/*.sql
+// PostgreSQL has migrations of its own, in migrations_postgres: the first is the schema as the 40
+// of MySQL left it, and each later change comes in both.
+//
+//go:embed migrations/*.sql migrations_postgres/*.sql
 var embedded embed.FS
 
 type migration struct {
@@ -34,7 +37,12 @@ type migration struct {
 // Migrate runs every migration that has not run on this database yet, in order. A lock
 // keeps two servers that start at the same time from doing it together.
 func Migrate(ctx context.Context, database *sql.DB, log *slog.Logger) error {
-	files, err := fs.Sub(embedded, "migrations")
+	dialect := DialectOf(database)
+	folder := "migrations"
+	if dialect.Postgres() {
+		folder = "migrations_postgres"
+	}
+	files, err := fs.Sub(embedded, folder)
 	if err != nil {
 		return err
 	}
@@ -48,23 +56,26 @@ func Migrate(ctx context.Context, database *sql.DB, log *slog.Logger) error {
 	}
 	defer conn.Close()
 
-	// A lock's name is of the whole server and has at most 64 characters.
-	const lock = "LEFT(CONCAT('misiv-server.', DATABASE()), 64)"
-	var locked sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK("+lock+", 60)").Scan(&locked); err != nil {
+	unlock, err := lockMigrations(ctx, conn, dialect)
+	if err != nil {
 		return err
 	}
-	if locked.Int64 != 1 {
-		return fmt.Errorf("migrations: another server holds the lock for over a minute")
-	}
-	defer conn.ExecContext(context.WithoutCancel(ctx), "DO RELEASE_LOCK("+lock+")")
+	defer unlock()
 
-	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+	table := `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INT UNSIGNED NOT NULL,
 		name VARCHAR(255) NOT NULL,
 		applied_at DATETIME(3) NOT NULL,
 		PRIMARY KEY (version)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`); err != nil {
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
+	if dialect.Postgres() {
+		table = `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER NOT NULL PRIMARY KEY,
+		name VARCHAR(255) NOT NULL,
+		applied_at TIMESTAMP(3) NOT NULL
+	)`
+	}
+	if _, err := conn.ExecContext(ctx, table); err != nil {
 		return err
 	}
 	var applied int
@@ -78,18 +89,67 @@ func Migrate(ctx context.Context, database *sql.DB, log *slog.Logger) error {
 		if m.version <= applied {
 			continue
 		}
-		for i, statement := range statements(m.body) {
-			if _, err := conn.ExecContext(ctx, statement); err != nil && !doneBefore(err) {
-				return fmt.Errorf("migration %s, statement %d: %w", m.name, i+1, err)
-			}
-		}
-		if _, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, time.Now().UTC()); err != nil {
+		if err := apply(ctx, conn, dialect, m); err != nil {
 			return err
 		}
 		log.Info("migration applied", "migration", m.name)
 	}
 	return nil
+}
+
+// apply runs one migration and notes that it did. In PostgreSQL DDL is part of a transaction,
+// so there it runs whole or not at all.
+func apply(ctx context.Context, conn *sql.Conn, dialect Dialect, m migration) error {
+	var exec Execer = conn
+	var tx *sql.Tx
+	if dialect.Postgres() {
+		var err error
+		if tx, err = conn.BeginTx(ctx, nil); err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		exec = tx
+	}
+	for i, statement := range statements(m.body) {
+		if _, err := exec.ExecContext(ctx, statement); err != nil && !doneBefore(err) {
+			return fmt.Errorf("migration %s, statement %d: %w", m.name, i+1, err)
+		}
+	}
+	if _, err := exec.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+		m.version, m.name, time.Now().UTC()); err != nil {
+		return err
+	}
+	if tx != nil {
+		return tx.Commit()
+	}
+	return nil
+}
+
+// lockMigrations takes the lock that keeps two servers from migrating at once, and gives what
+// lets it go. Its name is of the whole database.
+func lockMigrations(ctx context.Context, conn *sql.Conn, dialect Dialect) (unlock func(), err error) {
+	if dialect.Postgres() {
+		lock := pgLock("current_database()")
+		wait, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		if _, err := conn.ExecContext(wait, "SELECT pg_advisory_lock("+lock+")"); err != nil {
+			if wait.Err() != nil {
+				return nil, fmt.Errorf("migrations: another server holds the lock for over a minute")
+			}
+			return nil, err
+		}
+		return func() { conn.ExecContext(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock("+lock+")") }, nil
+	}
+	// A lock's name has at most 64 characters.
+	const lock = "LEFT(CONCAT('misiv-server.', DATABASE()), 64)"
+	var locked sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK("+lock+", 60)").Scan(&locked); err != nil {
+		return nil, err
+	}
+	if locked.Int64 != 1 {
+		return nil, fmt.Errorf("migrations: another server holds the lock for over a minute")
+	}
+	return func() { conn.ExecContext(context.WithoutCancel(ctx), "DO RELEASE_LOCK("+lock+")") }, nil
 }
 
 // readMigrations lists the migrations in order. Their numbers run from 1 without gaps, so

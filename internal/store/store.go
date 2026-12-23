@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,10 +45,13 @@ var (
 
 // Store is safe for use by many connections at once.
 type Store struct {
-	db    *sql.DB
-	blobs blob.Store
-	hub   *changes.Hub
-	now   func() time.Time
+	db *sql.DB
+	// dialect is that of db. The statements are those of MariaDB; one that is not the same in
+	// PostgreSQL asks it, or goes through next, insert or mayFail.
+	dialect db.Dialect
+	blobs   blob.Store
+	hub     *changes.Hub
+	now     func() time.Time
 
 	mu sync.Mutex
 	// secrets are those of secret that were read, by their name.
@@ -78,7 +82,7 @@ type Store struct {
 // New makes a store. Every change is signalled on hub after it is committed.
 func New(database *sql.DB, blobs blob.Store, hub *changes.Hub) *Store {
 	return &Store{
-		db: database, blobs: blobs, hub: hub, now: func() time.Time { return time.Now().UTC() },
+		db: database, dialect: db.DialectOf(database), blobs: blobs, hub: hub, now: func() time.Time { return time.Now().UTC() },
 		secrets: map[string][]byte{}, statements: map[string]*sql.Stmt{}, boot: bootID(),
 	}
 }
@@ -136,7 +140,7 @@ var errUnchanged = errors.New("unchanged")
 func (s *Store) change(ctx context.Context, account uint64, fn func(tx *sql.Tx, modseq uint64) error) error {
 	var modseq uint64
 	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
-		modseq, err = next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ? AND removed_at IS NULL", account)
+		modseq, err = s.next(ctx, tx, "UPDATE accounts SET modseq = LAST_INSERT_ID(modseq + 1) WHERE id = ? AND removed_at IS NULL", account)
 		if err != nil {
 			return err
 		}
@@ -228,9 +232,19 @@ func (s *Store) try(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	return tx.Commit()
 }
 
-// next runs an UPDATE of one row that passes a number to LAST_INSERT_ID, and returns that
-// number. It returns ErrNotFound when there is no such row.
-func next(ctx context.Context, tx *sql.Tx, query string, args ...any) (uint64, error) {
+// next runs an UPDATE of one row that sets a column to LAST_INSERT_ID(value), and returns
+// that value. It returns ErrNotFound when there is no such row. PostgreSQL gets the column
+// back with RETURNING instead, see returning.
+func (s *Store) next(ctx context.Context, tx *sql.Tx, query string, args ...any) (uint64, error) {
+	if s.dialect.Postgres() {
+		query, column, err := returning(query)
+		if err != nil {
+			return 0, err
+		}
+		var n uint64
+		err = tx.QueryRowContext(ctx, query+" RETURNING "+column, args...).Scan(&n)
+		return n, notFound(err)
+	}
 	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -244,17 +258,72 @@ func next(ctx context.Context, tx *sql.Tx, query string, args ...any) (uint64, e
 	return uint64(id), err
 }
 
+// returning makes "column = LAST_INSERT_ID(value)" of an UPDATE "column = value" and gives
+// the column, which then has the value. LAST_INSERT_ID has to be all that is set.
+func returning(query string) (string, string, error) {
+	const call = "LAST_INSERT_ID("
+	at := strings.Index(query, call)
+	if at < 0 || strings.Count(query, call) != 1 {
+		return "", "", fmt.Errorf("next: one %s expected in %q", call, query)
+	}
+	before := strings.TrimRight(query[:at], " ")
+	if !strings.HasSuffix(before, "=") {
+		return "", "", fmt.Errorf("next: no column = %s in %q", call, query)
+	}
+	before = strings.TrimRight(before[:len(before)-1], " ")
+	column := before[strings.LastIndexAny(before, " ,\n\t")+1:]
+	depth, end := 1, at+len(call)
+	for ; end < len(query) && depth > 0; end++ {
+		switch query[end] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+	}
+	rest := strings.TrimLeft(query[end:], " ")
+	if depth != 0 || rest != "" && !strings.HasPrefix(rest, ",") && !strings.HasPrefix(rest, "WHERE") && !strings.HasPrefix(rest, "\n") {
+		return "", "", fmt.Errorf("next: %s is not all that %s is set to in %q", call, column, query)
+	}
+	return query[:at] + query[at+len(call):end-1] + query[end:], column, nil
+}
+
+// mayFail runs a statement in a transaction that goes on when it fails. PostgreSQL ends the
+// transaction at an error, so there it goes back to a savepoint instead.
+func (s *Store) mayFail(ctx context.Context, tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+	if !s.dialect.Postgres() {
+		return tx.ExecContext(ctx, query, args...)
+	}
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT may_fail"); err != nil {
+		return nil, err
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		if _, back := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT may_fail"); back != nil {
+			return nil, errors.Join(err, back)
+		}
+		return nil, err
+	}
+	_, err = tx.ExecContext(ctx, "RELEASE SAVEPOINT may_fail")
+	return result, err
+}
+
+// addRow runs an INSERT of a row without an id. It returns ErrExists when the key is taken.
+func addRow(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
+	_, err := tx.ExecContext(ctx, query, args...)
+	if db.IsDuplicate(err) {
+		return ErrExists
+	}
+	return err
+}
+
 // insert runs an INSERT and returns the id of the row.
-func insert(ctx context.Context, tx *sql.Tx, query string, args ...any) (uint64, error) {
-	res, err := tx.ExecContext(ctx, query, args...)
+func (s *Store) insert(ctx context.Context, tx *sql.Tx, query string, args ...any) (uint64, error) {
+	id, err := s.dialect.Insert(ctx, tx, query, args...)
 	if db.IsDuplicate(err) {
 		return 0, ErrExists
 	}
-	if err != nil {
-		return 0, err
-	}
-	id, err := res.LastInsertId()
-	return uint64(id), err
+	return id, err
 }
 
 func notFound(err error) error {

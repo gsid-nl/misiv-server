@@ -87,7 +87,7 @@ func (s *Store) ImportMailbox(ctx context.Context, account uint64, m ImportedMai
 			if err := checkParent(ctx, tx, account, id, m.Parent); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, "UPDATE mailboxes SET parent_id = ?, name = ? WHERE id = ?", m.Parent, name, id)
+			_, err := s.mayFail(ctx, tx, "UPDATE mailboxes SET parent_id = ?, name = ? WHERE id = ?", m.Parent, name, id)
 			if err != nil && !db.IsDuplicate(err) {
 				return err
 			}

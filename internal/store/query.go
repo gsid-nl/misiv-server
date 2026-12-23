@@ -114,7 +114,7 @@ func (s *Store) email(ctx context.Context, account, id uint64, withContent bool)
 	if withContent {
 		columns, join = ", b.content_version, b.content", " JOIN blobs b ON b.hash = m.blob_hash"
 	}
-	statement, err := s.often(ctx, "SELECT "+messageColumns+", m.modseq, a.modseq, (SELECT GROUP_CONCAT(i.mailbox_id ORDER BY i.mailbox_id) FROM mailbox_messages i WHERE i.message_id = m.id)"+columns+
+	statement, err := s.often(ctx, "SELECT "+messageColumns+", m.modseq, a.modseq, (SELECT "+s.dialect.GroupConcat("i.mailbox_id", "i.mailbox_id", ",", false)+" FROM mailbox_messages i WHERE i.message_id = m.id)"+columns+
 		" FROM messages m JOIN accounts a ON a.id = m.account_id"+join+" WHERE m.account_id = ? AND m.id = ?")
 	if err != nil {
 		return now, e, err

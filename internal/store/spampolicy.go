@@ -191,7 +191,7 @@ func (s *Store) setSpamPolicy(ctx context.Context, column string, id uint64, p S
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO spam_policies ("+column+", action, level) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE action = VALUES(action), level = VALUES(level)",
+		if _, err := tx.ExecContext(ctx, "INSERT INTO spam_policies ("+column+", action, level) VALUES (?, ?, ?)"+s.dialect.OnDuplicate(column, "action = VALUES(action), level = VALUES(level)"),
 			id, p.Action, p.Level); err != nil {
 			return err
 		}
@@ -248,7 +248,7 @@ func (s *Store) rulesFor(ctx context.Context, account, domain uint64) (*spamRule
 	rows, err := s.db.QueryContext(ctx, `SELECT p.account_id IS NOT NULL, p.action, p.level, s.sender, s.allow
 		FROM spam_policies p LEFT JOIN spam_senders s ON s.policy_id = p.id
 		WHERE p.account_id = ? OR p.domain_id = ?
-		ORDER BY p.account_id IS NOT NULL DESC, LOCATE('@', s.sender) = 0, s.sender`, account, domain)
+		ORDER BY p.account_id IS NOT NULL DESC, POSITION('@' IN s.sender) = 0, s.sender`, account, domain)
 	if err != nil {
 		return nil, err
 	}
